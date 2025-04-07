@@ -4,55 +4,18 @@
 import pytest
 import argparse
 import sys
-
 import operator
-import functools
-import importlib
 
 import torch
 import triton
 import triton.language as tl
 
-from typing import Callable
-from packaging.version import Version
-
-
-def compare_version(package: str, operator: Callable, target: str):
-    try:
-        pkg = importlib.import_module(package)
-    except ImportError:
-        return False
-    pkg_version = Version(pkg.__version__)
-    return operator(pkg_version, Version(target))
-
+from utils import get_glu_block, ensure_contiguous, calculate_settings, compare_version
 
 if compare_version("triton", operator.ge, "3.0.0"):
     from triton.language.extra.libdevice import tanh
 else:
     from triton.language.math import tanh
-
-
-def ensure_contiguous(fn):
-
-    @functools.wraps(fn)
-    def wrapper(ctx, *args, **kwargs):
-
-        def maybe_to_contiguous(x):
-            return x.contiguous() if isinstance(x, torch.Tensor) else x
-
-        args = [maybe_to_contiguous(arg) for arg in args]
-        kwargs = {k: maybe_to_contiguous(v) for k, v in kwargs.items()}
-        return fn(ctx, *args, **kwargs)
-
-    return wrapper
-
-
-def get_block_size(n):
-    if n >= 65536:
-        return 4096
-
-    tmp = triton.next_power_of_2(n)
-    return tmp >> 4
 
 
 @triton.jit
@@ -137,7 +100,7 @@ def geglu_forward(a, b):
     ori_shape = a.shape
 
     n_elements = a.numel()
-    BLOCK_SIZE = get_block_size(n_elements)
+    BLOCK_SIZE, _ = get_glu_block(n_elements)
     align_m = n_elements // BLOCK_SIZE
 
     c = torch.empty_like(a)
@@ -170,7 +133,7 @@ def geglu_backward(a, b, dc):
     ori_shape = a.shape
 
     n_elements = a.numel()
-    BLOCK_SIZE = get_block_size(n_elements)
+    BLOCK_SIZE, _ = get_glu_block(n_elements)
     align_m = n_elements // BLOCK_SIZE
 
     _geglu_backward[(align_m, 1)](
@@ -212,29 +175,6 @@ class GELUMulFunction(torch.autograd.Function):
 
 
 # test code
-def is_hip() -> bool:
-    return torch.version.hip is not None
-
-
-def calculate_settings(n):
-    # reference: https://github.com/unslothai/unsloth/blob/fd753fed99ed5f10ef8a9b7139588d9de9ddecfb/unsloth/kernels/utils.py#L43
-
-    MAX_FUSED_SIZE = 65536
-    BLOCK_SIZE = triton.next_power_of_2(n)
-    if BLOCK_SIZE > MAX_FUSED_SIZE:
-        raise RuntimeError(
-            f"Cannot launch Triton kernel since n = {n} exceeds the recommended Triton blocksize = {MAX_FUSED_SIZE}.")
-
-    num_warps = 4
-    if BLOCK_SIZE >= 32768:
-        num_warps = 32 if not is_hip() else 16
-    elif BLOCK_SIZE >= 8192:
-        num_warps = 16
-    elif BLOCK_SIZE >= 2048:
-        num_warps = 8
-    return BLOCK_SIZE, num_warps
-
-
 # copy from:https://github.com/linkedin/Liger-Kernel/blob/v0.5.5/src/liger_kernel/ops/geglu.py#L26
 @triton.jit
 def _geglu_tanh_forward_kernel(a, b, c, stride, n_cols: tl.constexpr, BLOCK_SIZE: tl.constexpr):
@@ -342,23 +282,6 @@ def geglu_backward_Liger(a, b, dc):
     return a.view(*ori_shape), b.view(*ori_shape)
 
 
-class LigerGELUMulFunction(torch.autograd.Function):
-
-    @staticmethod
-    @ensure_contiguous
-    def forward(ctx, a, b):
-        a, b, c = geglu_forward(a, b)
-        ctx.save_for_backward(a, b)
-        return c
-
-    @staticmethod
-    @ensure_contiguous
-    def backward(ctx, dc):
-        a, b = ctx.saved_tensors
-        a, b = geglu_backward(a, b, dc)
-        return a, b
-
-
 # copy from: https://github.com/huggingface/transformers/blob/v4.50.3/src/transformers/activations.py#L126
 def geglu_golden_forward(a, b):
 
@@ -388,6 +311,7 @@ def geglu_golden_backward(a, b, dc):
         # weird shapes
         (366, 5631),
         (366, 6631),
+        (363, 6631),
     ],
 )
 @pytest.mark.parametrize(
@@ -413,19 +337,19 @@ def test_correctness(m, n, dtype, atol, rtol, device="cuda"):
     y1 = GELUMulFunction.apply(a0, b0)
     y1.backward(dc)
 
-    a1 = a.clone().requires_grad_(True)
-    b1 = b.clone().requires_grad_(True)
-    y2 = LigerGELUMulFunction.apply(a1, b1)
-    y2.backward(dc)
+    a1 = a.clone()
+    b1 = b.clone()
+    _, _, y2 = geglu_forward_Liger(a1, b1)
+    light_da, light_db = geglu_backward_Liger(a1, b1, dc)
 
     torch.testing.assert_close(golden_forward, y1, atol=atol, rtol=rtol)
     torch.testing.assert_close(y2, y1, atol=atol, rtol=rtol)
 
     torch.testing.assert_close(golden_da, a0.grad, atol=atol, rtol=rtol)
-    torch.testing.assert_close(a1.grad, a0.grad, atol=atol, rtol=rtol)
+    torch.testing.assert_close(light_da, a0.grad, atol=atol, rtol=rtol)
 
     torch.testing.assert_close(golden_db, b0.grad, atol=atol, rtol=rtol)
-    torch.testing.assert_close(b1.grad, b0.grad, atol=atol, rtol=rtol)
+    torch.testing.assert_close(light_db, b0.grad, atol=atol, rtol=rtol)
 
     return
 
@@ -438,38 +362,39 @@ def run_benchmark(args):
     config = []
 
     for mode in args.mode.split(','):
-        if (args.M_benchmark):
-            val = args.M_start
-            x_vals_list = []
-            while val <= args.M_end:
-                x_vals_list.append(val)
-                val += args.M_step
-            mn_args = {'N': args.N_start}
-            plot_name = str("gegle-performance_" + args.dtype + "_N" + str(args.N_start) + "_M" + str(args.M_start) +
-                            "-" + str(args.M_end) + "-" + str(args.M_step) + "_mode_" + mode)
-            x_names = ['M']
-        else:
-            x_vals_list = [i for i in range(args.N_start, args.N_end, args.N_step)]
-            mn_args = {'M': args.M_start}
-            x_names = ['N']
-            plot_name = str("gegle-performance_" + args.dtype + "_M" + str(args.M_start) + "_N" + str(args.N_start) +
-                            "-" + str(args.N_end) + "-" + str(args.N_step) + "_mode_" + mode)
-        mn_args['mode'] = mode
-        dtype = arg_to_torch_dtype[args.dtype]
+        for dataType in args.dtype.split(','):
+            if (args.M_benchmark):
+                val = args.M_start
+                x_vals_list = []
+                while val <= args.M_end:
+                    x_vals_list.append(val)
+                    val += args.M_step
+                mn_args = {'N': args.N_start}
+                plot_name = str("geglu-performance_" + dataType + "_N" + str(args.N_start) + "_M" + str(args.M_start) +
+                                "-" + str(args.M_end) + "-" + str(args.M_step) + "_mode_" + mode)
+                x_names = ['M']
+            else:
+                x_vals_list = [i for i in range(args.N_start, args.N_end, args.N_step)]
+                mn_args = {'M': args.M_start}
+                x_names = ['N']
+                plot_name = str("geglu-performance_" + dataType + "_M" + str(args.M_start) + "_N" + str(args.N_start) +
+                                "-" + str(args.N_end) + "-" + str(args.N_step) + "_mode_" + mode)
+            mn_args['mode'] = mode
+            dtype = arg_to_torch_dtype[dataType]
 
-        print(plot_name)
-        config.append(
-            triton.testing.Benchmark(
-                x_names=x_names,
-                x_vals=x_vals_list,
-                line_arg='provider',
-                line_vals=['triton', 'triton_Liger', 'torch_accurate'],
-                line_names=['Triton', 'Triton_Liger', 'Torch_accurate'],
-                styles=[('red', '-'), ('blue', '-'), ('green', '-'), ('yellow', '-')],
-                ylabel="ms",
-                plot_name=plot_name,
-                args=mn_args,
-            ))
+            config.append(
+                triton.testing.Benchmark(
+                    x_names=x_names,
+                    x_vals=x_vals_list,
+                    line_arg='provider',
+                    line_vals=['triton', 'triton_Liger', 'torch_accurate'],
+                    line_names=['Triton', 'Triton_Liger', 'Torch_accurate'],
+                    styles=[('red', '-'), ('blue', '-'), ('green', '-'), ('yellow', '-')],
+                    ylabel="ms",
+                    xlabel=f'N Size_{dataType}_{mode}',
+                    plot_name=plot_name,
+                    args=mn_args,
+                ))
 
     @triton.testing.perf_report(config)
     def benchmark(M, N, provider, mode, device='cuda'):
@@ -515,10 +440,10 @@ def parse_args():
 
     parser.add_argument('-N', "--N_start", default="8000", type=int)
     parser.add_argument('-Ns', "--N_step", default="1000", type=int)
-    parser.add_argument('-Ne', "--N_end", default="32000", type=int)
+    parser.add_argument('-Ne', "--N_end", default="37000", type=int)
 
     parser.add_argument('-Mb', "--M_benchmark", action='store_true')
-    parser.add_argument('-d', "--dtype", default="fp16")
+    parser.add_argument('-d', "--dtype", default="fp16,bf16,fp32")
     parser.add_argument("-mode", default='fwd,bwd', help="Pass mode: fwd, bwd or both(default).")
     return parser.parse_args()
 
