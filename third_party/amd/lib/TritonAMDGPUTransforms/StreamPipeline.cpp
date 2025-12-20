@@ -991,6 +991,16 @@ static bool checkPrecondition(scf::ForOp forOp) {
                    [](Value operand) { return !operand.getDefiningOp(); }))
     return false;
 
+  // HCU: Skip loop with matrix_load or matrix_load_to_local ops due to not support or already handled.
+  for (Operation &op : forOp.getBody()->without_terminator()) {
+    if (isa<tt::MatrixLoadOp,triton::amdgpu::MatrixLoadToLocalOp>(op)) {
+      if (isa<tt::MatrixLoadOp>(op)) {
+        LDBG("Skip loop with matrix_load ops due to not support.");
+      }
+      return false;
+    }
+  }
+
   auto hasInvalidOp = [forOp](Operation *op) {
     // Don't pipeline outer loops.
     if (op != forOp && isa<scf::ForOp, scf::WhileOp>(op))
