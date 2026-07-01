@@ -4,7 +4,6 @@
 #include "PatternTritonGPUOpToLLVM.h"
 #include "TargetInfo.h"
 #include "TritonAMDGPUToLLVM/MembarUtility.h"
-#include "TritonAMDGPUToLLVM/WaitCntHCUUtility.h"
 #include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
 #include "mlir/Conversion/ControlFlowToLLVM/ControlFlowToLLVM.h"
 #include "mlir/Conversion/GPUToNVVM/GPUToNVVMPass.h"
@@ -45,12 +44,6 @@ public:
     addLegalDialect<ROCDL::ROCDLDialect>();
     addLegalDialect<mlir::scf::SCFDialect>();
     addLegalOp<mlir::UnrealizedConversionCastOp>();
-
-    // Warp specialization is lowered later.
-    addLegalOp<triton::gpu::WarpSpecializeOp>();
-    addLegalOp<triton::gpu::WarpYieldOp>();
-    addLegalOp<triton::gpu::WarpSpecializePartitionsOp>();
-    addLegalOp<triton::gpu::WarpReturnOp>();
   }
 };
 
@@ -67,12 +60,6 @@ public:
     addIllegalDialect<mlir::gpu::GPUDialect>();
     addLegalOp<mlir::UnrealizedConversionCastOp>();
     addLegalOp<triton::amdgpu::InstructionSchedHint>();
-
-    // Warp specialization is lowered later.
-    addLegalOp<triton::gpu::WarpSpecializeOp>();
-    addLegalOp<triton::gpu::WarpYieldOp>();
-    addLegalOp<triton::gpu::WarpSpecializePartitionsOp>();
-    addLegalOp<triton::gpu::WarpReturnOp>();
   }
 };
 
@@ -148,8 +135,6 @@ struct ConvertTritonAMDGPUToLLVM
                                     mlir::triton::AMD::membarFilter);
     membarPass.run();
 
-    AMD::addWaitCntHCU(mod);
-
     // Lower functions
     {
       TritonLLVMFunctionConversionTarget funcTarget(*context);
@@ -224,9 +209,6 @@ struct ConvertTritonAMDGPUToLLVM
     AMD::populateBarrierOpToLLVMPatterns(typeConverter, patterns, AMDBenefit);
     AMD::populateTensorPtrOpsToLLVMPatterns(typeConverter, patterns,
                                             AMDBenefit);
-    int HCUBenefit = AMDBenefit + 10;
-    AMD::populateMLSOpToLLVMPatterns(typeConverter, targetInfo, patterns,
-                                     axisInfoAnalysis, HCUBenefit);
 
     populatePatterns7(mlir::triton::populateReduceOpToLLVMPatterns,
                       commonBenefit);
