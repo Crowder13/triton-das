@@ -869,7 +869,7 @@ class HCUDriver(GPUDriver):
         try:
             import torch
             return torch.cuda.is_available() and (torch.version.hip is not None)
-        except Exception:
+        except ImportError:
             return False
 
     def map_python_to_cpp_type(self, ty: str) -> str:

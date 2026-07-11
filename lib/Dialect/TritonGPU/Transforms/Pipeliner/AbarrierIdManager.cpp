@@ -108,8 +108,8 @@ void mlir::triton::createAbarrier(scf::ForOp forOp, int barId, int arriveCount) 
 
   ImplicitLocOpBuilder rewriter(forOp.getLoc(), forOp);
 
-  rewriter.create<ROCDL::HCUAbarrierInitOp>(forOp.getLoc(), barId, arriveCount);
+  ROCDL::HCUAbarrierInitOp::create(rewriter, forOp.getLoc(), barId, arriveCount);
 
   rewriter.setInsertionPointAfter(forOp);
-  rewriter.create<ROCDL::HCUAbarrierInvOp>(barId);
+  ROCDL::HCUAbarrierInvOp::create(rewriter, forOp.getLoc(), barId);
 }

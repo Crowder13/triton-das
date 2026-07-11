@@ -1,7 +1,7 @@
 import pytest
 from triton._internal_testing import is_cuda
 from triton_kernels.tensor import wrap_torch_tensor, convert_layout, FP4
-from triton_kernels.tensor_details.layout import HopperMXScaleLayout, HopperMXValueLayout
+from triton_kernels.tensor_details.layout import HopperMXScaleLayout, HopperMXValueLayout, StridedLayout
 from triton_kernels.numerics_details.mxfp import downcast_to_mxfp, upcast_from_mxfp
 from triton_kernels.tensor_details.layout_details.hopper_value import mxfp4_to_bf16_triton
 from triton_kernels.tensor_details.layout_details.hopper_scale import unswizzle_mxfp4_scale_hopper
@@ -14,6 +14,8 @@ import torch
 # Torch tests
 # ------------------------------------------------------------
 
+ZERO_SIZED_SHAPES = [(0, 64), (64, 0), (2, 0), (0, 2), (0, 64, 64)]
+
 
 @pytest.mark.parametrize("shape", [(16, 32), (16, 64), (32, 32), (32, 64), (64, 128), (128, 128)])
 @pytest.mark.parametrize("trans", [False, True])
@@ -25,9 +27,52 @@ def test_mxfp4_value_roundtrip(shape, trans, mx_axis, mma_version):
         x = x.mT
     if x.shape[1 - mx_axis] < 32:
         pytest.skip("Not enough elements along non-mx axis")
-    layout = HopperMXValueLayout(x.shape, mx_axis, mma_version)
-    res = layout.unswizzle_data(layout.swizzle_data(x))
+    layout = HopperMXValueLayout(mx_axis - 2, mma_version)
+    logical_shape = list(x.shape)
+    logical_shape[-1] *= 2
+    transformation = layout.make_transformation(logical_shape, is_fp4=True)
+    swizzled = transformation.swizzle_data(x)
+    assert list(swizzled.shape) == transformation.storage_shape
+    res = transformation.unswizzle_data(swizzled)
     assert (res == x).all()
+
+
+def test_mxfp4_value_storage_shape_matches_swizzle():
+    x = torch.randint(0, 256, (64, 128), dtype=torch.uint8)
+    transformation = HopperMXValueLayout(-1, 3).make_transformation([64, 256], is_fp4=True)
+
+    swizzled = transformation.swizzle_data(x)
+
+    assert swizzled.shape == (64, 512)
+    assert transformation.storage_shape == list(swizzled.shape)
+    assert torch.equal(transformation.unswizzle_data(swizzled), x)
+
+
+@pytest.mark.parametrize("shape", ZERO_SIZED_SHAPES)
+@pytest.mark.parametrize("mx_axis", [-2, -1])
+@pytest.mark.parametrize("mma_version", [2, 3])
+@pytest.mark.parametrize("device", ["cpu", "meta"])
+def test_mxfp4_value_zero_sized_roundtrip(shape, mx_axis, mma_version, device):
+    x = torch.empty(shape, dtype=torch.uint8, device=device)
+    src = wrap_torch_tensor(x, dtype=FP4)
+    layout = HopperMXValueLayout(mx_axis=mx_axis, mma_version=mma_version)
+
+    swizzled = convert_layout(src, layout)
+    roundtrip = convert_layout(swizzled, src.storage.layout)
+
+    assert roundtrip.storage.data.shape == x.shape
+
+
+@pytest.mark.parametrize("mx_axis", [-2, -1])
+def test_mxfp4_value_convert_layout_roundtrip(mx_axis):
+    x = torch.randint(0, 256, (64, 64), dtype=torch.uint8)
+    src = wrap_torch_tensor(x, dtype=FP4)
+    layout = HopperMXValueLayout(mx_axis=mx_axis, mma_version=3)
+
+    swizzled = convert_layout(src, layout)
+    roundtrip = convert_layout(swizzled, src.storage.layout)
+
+    assert torch.equal(roundtrip.storage.data, x)
 
 
 @pytest.mark.parametrize("mx_axis", [0, 1])
@@ -35,9 +80,25 @@ def test_mxfp4_value_roundtrip(shape, trans, mx_axis, mma_version):
 @pytest.mark.parametrize("shape", [(256, 64), (256, 128), (256, 256)])
 def test_mxfp4_scale_roundtrip(shape, mx_axis, num_warps):
     x = torch.randint(0, 256, shape, dtype=torch.uint8, device="cuda")
-    layout = HopperMXScaleLayout(x.shape, mx_axis=mx_axis, num_warps=num_warps)
-    res = layout.unswizzle_data(layout.swizzle_data(x))
+    layout = HopperMXScaleLayout(mx_axis=mx_axis - 2, num_warps=num_warps)
+    transformation = layout.make_transformation(x.shape, is_fp4=False)
+    res = transformation.unswizzle_data(transformation.swizzle_data(x))
     assert (res[:shape[0], :shape[1]] == x).all()
+
+
+@pytest.mark.parametrize("shape", ZERO_SIZED_SHAPES)
+@pytest.mark.parametrize("mx_axis", [-2, -1])
+@pytest.mark.parametrize("num_warps", [4, 8])
+@pytest.mark.parametrize("device", ["cpu", "meta"])
+def test_mxfp4_scale_zero_sized_roundtrip(shape, mx_axis, num_warps, device):
+    x = torch.empty(shape, dtype=torch.uint8, device=device)
+    src = wrap_torch_tensor(x)
+    layout = HopperMXScaleLayout(mx_axis=mx_axis, num_warps=num_warps)
+
+    swizzled = convert_layout(src, layout)
+    roundtrip = convert_layout(swizzled, StridedLayout(mx_axis))
+
+    assert roundtrip.storage.data.shape == x.shape
 
 
 # ------------------------------------------------------------
@@ -73,27 +134,30 @@ def _upcast_mxfp4_to_bf16(Y, X, XScale, x_stride_m, x_stride_n, x_scale_stride_m
 
 @pytest.mark.skipif(not is_cuda(), reason="Only supported on cuda")
 @pytest.mark.skipif(not cuda_capability_geq(9), reason="Only supported for capability >= 9")
-def test_upcast_mxfp4_to_bf16():
-    mx_axis = 0
-    num_warps = 4
+@pytest.mark.parametrize("num_warps", [4, 8])
+@pytest.mark.parametrize("mx_axis", [0, 1])
+def test_upcast_mxfp4_to_bf16(num_warps, mx_axis):
     torch.manual_seed(0)
     torch.cuda.manual_seed(0)
-    shape = (256, 128)
+    shape = [64, 64]
+    shape[1 - mx_axis] = 32 * num_warps
     x = torch.randn(shape, dtype=torch.bfloat16, device="cuda")
     x_fp4_val, x_fp4_scale = downcast_to_mxfp(x, torch.uint8, axis=mx_axis)
     x_bf16 = upcast_from_mxfp(x_fp4_val, x_fp4_scale, x.dtype, axis=mx_axis)
     x_fp4_val = wrap_torch_tensor(x_fp4_val, dtype=FP4)
     x_fp4_scale = wrap_torch_tensor(x_fp4_scale)
-    x_fp4_val = convert_layout(x_fp4_val, HopperMXValueLayout, mx_axis=mx_axis)
-    x_fp4_scale = convert_layout(x_fp4_scale, HopperMXScaleLayout, mx_axis=mx_axis, num_warps=num_warps)
+    x_fp4_val = convert_layout(x_fp4_val, HopperMXValueLayout(mx_axis=mx_axis - 2, mma_version=3))
+    x_fp4_scale = convert_layout(x_fp4_scale, HopperMXScaleLayout(mx_axis=mx_axis - 2, num_warps=num_warps))
     y = torch.empty_like(x_bf16)
+    scale_block = [s // 32 if i == mx_axis else s for i, s in enumerate(shape)]
+    scale_block = x_fp4_scale.storage.layout.swizzle_block_shape(scale_block)
+    value_block = [s // 2 if i == mx_axis else s for i, s in enumerate(shape)]
+    value_block = x_fp4_val.storage.layout.swizzle_block_shape(value_block)
     _upcast_mxfp4_to_bf16[(1, )](
         y, x_fp4_val.storage.data, x_fp4_scale.storage.data,  #
         x_fp4_val.storage.data.stride(0), x_fp4_val.storage.data.stride(1),  #
         x_fp4_scale.storage.data.stride(0), x_fp4_scale.storage.data.stride(1),  #
         y.stride(0), y.stride(1),  #
-        x_fp4_val.storage.data.shape[0], x_fp4_val.storage.data.shape[1],  #
-        shape[0], shape[1],  #
-        x_fp4_scale.storage.data.shape[0], x_fp4_scale.storage.data.shape[1],  #
-        mx_axis=mx_axis, num_warps=num_warps)
+        *value_block, *shape,  #
+        *scale_block, mx_axis=mx_axis, num_warps=num_warps)
     assert (y == x_bf16).all()

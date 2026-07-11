@@ -63,33 +63,33 @@ public:
     auto loc = matrixOp.getLoc();
     rewriter.setInsertionPoint(matrixOp);
     auto sharedMemorySpace = ttg::SharedMemorySpaceAttr::get(matrixTy.getContext());
-    auto ctaLayout = ttg::getCTALayout(matrixTy.getEncoding());
+    auto cgaLayout = ttg::getCGALayout(matrixTy.getEncoding());
     auto mlsSharedEncoding = ttg::AMDMlsSharedEncodingAttr::get(
                                   matrixOp.getContext(), mlsAttr.getOpIdx(), mlsAttr.getMlsTile(),
                                   mlsAttr.getElemBitWidth(),
                                   static_cast<ttg::MlsElemBitTyKind>(mlsAttr.getElemBitTyKind()),
                                   mlsAttr.getAlt2Kind(),
                                   mlsAttr.getVersion(), mlsAttr.getOrder(),
-                                  ctaLayout);
+                                  cgaLayout);
     auto sharedMemDescType = ttg::MemDescType::get(
                                   matrixTy.getShape(),
                                   matrixTy.getElementType(),
                                   mlsSharedEncoding,
                                   sharedMemorySpace,
                                   /*mutableMemory=*/true);
-    auto localAllocOp = rewriter.create<ttg::LocalAllocOp>(loc, sharedMemDescType);
+    auto localAllocOp = ttg::LocalAllocOp::create(rewriter, loc, sharedMemDescType);
 
 
     // 2. create matrix_load_to_local load op and insert synchronization primitives
-    auto matrixLoadToLocalOp = rewriter.create<tta::MatrixLoadToLocalOp>(
-        loc, matrixOp.getBase(), matrixOp.getShape(), matrixOp.getStrides(),
+    auto matrixLoadToLocalOp = tta::MatrixLoadToLocalOp::create(
+        rewriter, loc, matrixOp.getBase(), matrixOp.getShape(), matrixOp.getStrides(),
         matrixOp.getTensorShape(), matrixOp.getIndices(), matrixOp.getBoundaryCheck(), matrixOp.getCache(),
         matrixOp.getEvict(), matrixOp.getIsVolatile(), localAllocOp);
     matrixLoadToLocalOp->setAttr(tta::MlsEncodingAttr::getMnemonic(), mlsAttr);
 
-    auto commitOp = rewriter.create<ttg::AsyncCommitGroupOp>(loc,
-                                                            matrixLoadToLocalOp->getResult(0));
-    ttg::AsyncWaitOp waitOp = rewriter.create<ttg::AsyncWaitOp>(loc, commitOp->getResult(0), 0);
+    auto commitOp = ttg::AsyncCommitGroupOp::create(rewriter, loc,
+                                                    matrixLoadToLocalOp->getResult(0));
+    ttg::AsyncWaitOp waitOp = ttg::AsyncWaitOp::create(rewriter, loc, commitOp->getResult(0), 0);
 
     // 3. create local load op
     // note: if enter here, meaning num_stages = 1 and cur don't need local_load with token due to
@@ -100,8 +100,8 @@ public:
         matrixTy.getElementType(),
         matrixTy.getEncoding());
 
-    auto localLoadOp = rewriter.create<ttg::LocalLoadOp>(
-        matrixOp.getLoc(), localLoadResultType, localAllocOp/*, waitOp*/);
+    auto localLoadOp = ttg::LocalLoadOp::create(
+        rewriter, matrixOp.getLoc(), localLoadResultType, localAllocOp/*, waitOp*/);
 
     // 4. replace the original op
     rewriter.replaceOp(matrixOp, localLoadOp.getResult());
@@ -162,9 +162,9 @@ class MlsConvertOpCanonicalization : public OpRewritePattern<ttg::ConvertLayoutO
                                                       type::i8Ty(op.getContext()), srcType.getEncoding());
       auto convertedDstType = RankedTensorType::get(dstType.getShape(),
                                                       type::i8Ty(op.getContext()), dstType.getEncoding());
-      auto extuiOp = rewriter.create<arith::ExtUIOp>(loc, convertedSrcType, op.getSrc());
-      auto convertOp = rewriter.create<ttg::ConvertLayoutOp>(loc, convertedDstType, extuiOp.getResult());
-      auto truncOp = rewriter.create<arith::TruncIOp>(loc, dstType, convertOp.getResult());
+      auto extuiOp = arith::ExtUIOp::create(rewriter, loc, convertedSrcType, op.getSrc());
+      auto convertOp = ttg::ConvertLayoutOp::create(rewriter, loc, convertedDstType, extuiOp.getResult());
+      auto truncOp = arith::TruncIOp::create(rewriter, loc, dstType, convertOp.getResult());
       rewriter.replaceOp(op, truncOp.getResult());
       return success();
     }

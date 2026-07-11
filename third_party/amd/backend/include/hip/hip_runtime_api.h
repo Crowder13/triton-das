@@ -87,13 +87,10 @@ typedef struct {
   unsigned hasThreadFenceSystem : 1;  ///< __threadfence_system.
   unsigned hasSyncThreadsExt : 1;     ///< __syncthreads_count, syncthreads_and, syncthreads_or.
 
-    // Misc
-    unsigned hasSurfaceFuncs : 1;        ///< Surface functions.
-    unsigned has3dGrid : 1;              ///< Grid and group dims are 3D (rather than 2D).
-    unsigned hasDynamicParallelism : 1;  ///< Dynamic parallelism.
-
-    //Dp4x
-    unsigned hasDp4x : 1; ///< Dp4x status
+  // Misc
+  unsigned hasSurfaceFuncs : 1;        ///< Surface functions.
+  unsigned has3dGrid : 1;              ///< Grid and group dims are 3D (rather than 2D).
+  unsigned hasDynamicParallelism : 1;  ///< Dynamic parallelism.
 } hipDeviceArch_t;
 
 typedef struct hipUUID_t {
@@ -230,8 +227,7 @@ typedef struct hipDeviceProp_t {
   int unifiedFunctionPointers;           ///< Indicates device supports unified function pointers
   int reserved[63];                      ///< CUDA Reserved.
 
-  int deviceID;                          ///< HCU Device ID.
-  int hipReserved[31];  ///< Reserved for adding new entries for HIP/CUDA.
+  int hipReserved[32];  ///< Reserved for adding new entries for HIP/CUDA.
 
   /* HIP Only struct members */
   char gcnArchName[256];                    ///< AMD GCN Arch Name. HIP Only.
@@ -10156,8 +10152,8 @@ static inline __host__ hipError_t hipLaunchKernelEx(const hipLaunchConfig_t* con
   }(std::forward<Params>(args)...);
 }
 /**
-* @}
-*/
+ * @}
+ */
 
 
 #endif  // __cplusplus
@@ -10202,7 +10198,7 @@ template <class T> static inline hipError_t hipMalloc(T** devPtr, size_t size) {
  */
 template <class T>
 static inline hipError_t hipMallocPitch(T** devPtr, size_t* pitch, size_t width, size_t height) {
-    return hipMallocPitch((void**)devPtr, pitch, width, height);
+  return hipMallocPitch((void**)devPtr, pitch, width, height);
 }
 /**
  * @brief: C++ wrapper for hipHostMalloc
@@ -10234,8 +10230,8 @@ static inline hipError_t hipHostMalloc(T** ptr, size_t size,
  * @see hipHostAlloc
  */
 template <class T> static inline hipError_t hipHostAlloc(T** ptr, size_t size,
-                                       unsigned int flags = hipHostAllocDefault) {
-    return hipHostAlloc((void**)ptr, size, flags);
+                                                         unsigned int flags = hipHostAllocDefault) {
+  return hipHostAlloc((void**)ptr, size, flags);
 }
 /**
  * @brief: C++ wrapper for hipMallocManaged

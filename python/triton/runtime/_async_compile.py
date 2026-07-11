@@ -28,6 +28,11 @@ class FutureKernel:
         self.kernel = kernel
         return kernel
 
+    def __getattr__(self, name):
+        # Defer to the compiled kernel so users can interact with this object
+        # like a normal CompiledKernel without needing to call result() first.
+        return getattr(self.result(), name)
+
 
 class AsyncCompileMode:
 
@@ -56,7 +61,7 @@ class AsyncCompileMode:
         return self
 
     def __exit__(self, exc_type, exc_value, traceback):
+        active_mode.set(None)
         # Finalize any outstanding compiles
         for future in as_completed(self.raw_futures):
             self.future_kernels[future._key].result(self.ignore_errors)
-        active_mode.set(None)

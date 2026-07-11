@@ -1,4 +1,4 @@
-#include "Utility.h"
+#include "CodePartitionUtility.h"
 #include "mlir/Transforms/Passes.h"
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h"
 
@@ -25,10 +25,11 @@ namespace mlir {
 #define DBGS() (llvm::dbgs() << "[" DEBUG_TYPE "]: ")
 #define LDBG(X) LLVM_DEBUG(DBGS() << X << "\n")
 
+namespace {
+
 // Lower to use GetCanonicalWarpIdOp.
 // In Hopper, each task is a warpgroup consisting of 4 warps.
-static const int WARPS_PER_TASK = 4;
-static const int THREADS_PER_TASK = 128;
+const int THREADS_PER_TASK = 128;
 
 Value getMBarrierPhaseBit(OpBuilder &builder, Operation *op,
                           bool emptyBarrier) {
@@ -70,7 +71,7 @@ void processProducerCommitOp(OpBuilder &builder, ttnvws::ProducerCommitOp op,
     // then find the count from init_barrier
     arriveOp = ttng::ArriveBarrierOp::create(builder, loc, bufferFull, fullCnt);
   } else {
-    assert(false);
+    llvm::report_fatal_error("unsupported load type for producer commit");
   }
 
   assert(op.getOperation()->hasAttr("async_task_id"));
@@ -113,21 +114,25 @@ void lowerTokenOperations(Operation *parentOp, int numCTAs,
 
     Attribute sharedMemorySpace =
         triton::gpu::SharedMemorySpaceAttr::get(context);
-    auto barrierCTALayout = ttg::CTAEncodingAttr::getDefault(context, 1);
+    auto barrierCGALayout = ttg::CGAEncodingAttr::get1DLayout(context, numCTAs);
     auto barrierEncoding = ttg::SwizzledSharedEncodingAttr::get(
-        context, 1, 1, 1, {0}, barrierCTALayout);
+        context, 1, 1, 1, {0}, barrierCGALayout);
     Type barrierMemDescType = ttg::MemDescType::get(
-        {createTokenOp.getNumBuffers(), 1}, builder.getI64Type(),
+        {createTokenOp.getNumBuffers(), numCTAs}, builder.getI64Type(),
         barrierEncoding, sharedMemorySpace,
         /*mutableMemory=*/true);
     Type singleBarrierMemDescType =
-        ttg::MemDescType::get({1}, builder.getI64Type(), barrierEncoding,
+        ttg::MemDescType::get({numCTAs}, builder.getI64Type(), barrierEncoding,
                               sharedMemorySpace, /*mutableMemory=*/true);
     // These are created prior to warp_specialize.
     Value bufferFullArray = mlir::triton::gpu::LocalAllocOp::create(
         builder, loc, barrierMemDescType, Value());
     Value bufferEmptyArray = mlir::triton::gpu::LocalAllocOp::create(
         builder, loc, barrierMemDescType, Value());
+    bufferFullArray.getDefiningOp()->setAttr(
+        kWarpSpecializeGeneratedBarrierAttrName, builder.getUnitAttr());
+    bufferEmptyArray.getDefiningOp()->setAttr(
+        kWarpSpecializeGeneratedBarrierAttrName, builder.getUnitAttr());
     tokenToFull[createTokenOp.getOperation()] = bufferFullArray;
     tokenToEmpty[createTokenOp.getOperation()] = bufferEmptyArray;
 
@@ -150,7 +155,8 @@ void lowerTokenOperations(Operation *parentOp, int numCTAs,
     }
 
     assert(numCTAs == 1 && "remote CTA is not supported yet");
-    mlir::gpu::BarrierOp::create(builder, loc);
+    mlir::triton::gpu::BarrierOp::create(builder, loc,
+                                         triton::gpu::AddrSpace::Local);
 
     // Helper function for extracting one index from bufferFullArray.
     auto extractBufferFull = [&](Location loc, Value idx) -> Value {
@@ -169,7 +175,6 @@ void lowerTokenOperations(Operation *parentOp, int numCTAs,
       // We need bufferFullArray and bufferEmptyArray.
       if (auto op = dyn_cast<ttnvws::ProducerAcquireOp>(user)) {
         Value bufferEmpty = extractBufferEmpty(loc, op.getIdx());
-        auto pOp = user->getParentOp();
         assert(user->hasAttr("async_task_id"));
         setAsyncTaskIds(bufferEmpty.getDefiningOp(), getAsyncTaskIds(user));
         processProducerAcquireOp(builder, op, bufferEmpty);
@@ -206,16 +211,15 @@ void lowerTokenOperations(Operation *parentOp, int numCTAs,
     // and ConsumerReleaseOp.
     for (OpOperand &use : createTokenOp.getResult().getUses()) {
       Operation *user = use.getOwner();
-      auto loc = user->getLoc();
       builder.setInsertionPoint(user);
       bool handled = handleOneUser(user);
-      if (auto wsOp = dyn_cast<ttg::WarpSpecializeOp>(user)) {
+      if (auto wsOp = dyn_cast<ttg::WarpSpecializePartitionsOp>(user)) {
         unsigned opndNum = use.getOperandNumber();
         // Handle the regions. Trace uses of the argument corresponding to the
         // captured value.
-        for (Region *region : wsOp.getPartitionRegions()) {
-          LDBG("-- region " << region->getNumArguments());
-          auto tArg = region->getArgument(opndNum);
+        for (Region &region : wsOp.getPartitionRegions()) {
+          LDBG("-- region " << region.getNumArguments());
+          auto tArg = region.getArgument(opndNum);
           for (Operation *tUser : tArg.getUsers()) {
             builder.setInsertionPoint(tUser);
             // Use of TokenOp via capture of warp_specialize.
@@ -253,7 +257,7 @@ void lowerTokenOperations(Operation *parentOp, int numCTAs,
       // eraseArgument.
       for (OpOperand &use : llvm::make_early_inc_range(tokenOp->getUses())) {
         Operation *user = use.getOwner();
-        if (auto wsOp = dyn_cast<ttg::WarpSpecializeOp>(user)) {
+        if (auto wsOp = dyn_cast<ttg::WarpSpecializePartitionsOp>(user)) {
           unsigned opndNum = use.getOperandNumber();
           LDBG("wsOp user numOperands: " << wsOp->getNumOperands() << " idx "
                                          << opndNum);
@@ -268,22 +272,22 @@ void lowerTokenOperations(Operation *parentOp, int numCTAs,
           wsOp->insertOperands(wsOp.getNumOperands(), full);
           wsOp->insertOperands(wsOp.getNumOperands(), empty);
           // Handle the regions.
-          for (Region *region : wsOp.getPartitionRegions()) {
-            LDBG("-- region " << region->getNumArguments());
-            auto tArg = region->getArgument(opndNum);
+          for (Region &region : wsOp.getPartitionRegions()) {
+            LDBG("-- region " << region.getNumArguments());
+            auto tArg = region.getArgument(opndNum);
             for (Operation *tUser : tArg.getUsers()) {
               LLVM_DEBUG({
                 LDBG("user for arg");
                 tUser->dump();
               });
             }
-            region->eraseArgument(opndNum);
+            region.eraseArgument(opndNum);
             BlockArgument arg =
-                region->addArgument(full.getType(), full.getLoc());
-            replaceAllUsesInRegionWith(full, arg, *region);
+                region.addArgument(full.getType(), full.getLoc());
+            replaceAllUsesInRegionWith(full, arg, region);
             BlockArgument arg2 =
-                region->addArgument(empty.getType(), empty.getLoc());
-            replaceAllUsesInRegionWith(empty, arg2, *region);
+                region.addArgument(empty.getType(), empty.getLoc());
+            replaceAllUsesInRegionWith(empty, arg2, region);
           }
         }
       }
@@ -297,6 +301,8 @@ void lowerTokenOperations(Operation *parentOp, int numCTAs,
     parentOp->dump();
   });
 }
+
+} // namespace
 
 void doTokenLowering(triton::FuncOp &funcOp, unsigned numConsumerGroups) {
   ModuleOp mod = funcOp.getOperation()->getParentOfType<ModuleOp>();

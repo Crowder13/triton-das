@@ -32,9 +32,6 @@ SmallVector<unsigned, 3> mmaVersionToInstrShape(int version,
                                                 const ArrayRef<int64_t> &shape,
                                                 Type type, int numWarps);
 
-// Return true if the Load uses block pointer.
-bool isLoadFromTensorPtr(triton::LoadOp op);
-
 // Gets the order of a tensor from its contiguity. Places the dimensions with
 // the largest contiguity as the inner most dimension. If the contiguity is
 // all ones, returns the order {dim - 1, dim - 2, ..., 0}
@@ -52,7 +49,7 @@ unsigned getElementBitWidth(RankedTensorType type);
 unsigned
 getNumElementsPerThread(Operation *op, SmallVector<unsigned> order,
                         triton::ModuleAxisInfoAnalysis &axisInfoAnalysis,
-                        SmallVector<int64_t> &shapePerCTA);
+                        ArrayRef<int64_t> shape);
 
 // Returns whether the op is a "view op", i.e. doesn't move any data
 bool isView(Operation *op);
@@ -135,7 +132,8 @@ Attribute inferSrcEncoding(Operation *op, Attribute encoding);
 
 bool isExpensiveLoadOrStore(Operation *op);
 
-bool canFoldIntoConversion(Operation *op, Attribute targetEncoding);
+// Return true if the op can use the target encoding for its result.
+bool canUseResultEncoding(Operation *op, Attribute targetEncoding);
 
 // Replace ForOp with a new ForOp with extra operands. The YieldOp is not
 // updated and needs to be updated separately for the loop to be correct.
@@ -172,8 +170,16 @@ void appendToForOpYield(scf::ForOp forOp, ArrayRef<Value> newOperands);
 Operation *cloneWithInferType(mlir::OpBuilder &rewriter, Operation *op,
                               IRMapping &mapping);
 
-// Get backward slice of tensor values starting from the root node along with
-// encoding propagation.
+/// For a given \p root value with desired layout \p rootEncoding, get the
+/// backward slice of values that would have to be recreated to produce the
+/// value of \p root with that layout (without an intervening layout
+/// conversion). The traversal stops once we reach an operand that meets one of
+/// the following:
+///   1. has the desired layout
+///   2. \p getExistingConversion returns an existing converted value
+///   3. \p stopPropagation returns true for an op.
+/// The slice is returned in \p slice, and the desired layout of each value in
+/// the slice is stored in \p layouts.
 LogicalResult getConvertBackwardSlice(
     OpOperand &root, SetVector<Value> &slice, Attribute rootEncoding,
     DenseMap<Value, Attribute> &layout,
@@ -181,7 +187,10 @@ LogicalResult getConvertBackwardSlice(
     std::function<Value(OpOperand &, Attribute)> getExistingConversion =
         nullptr);
 
-// Populate pattern to remove dead cycles in ForOp.
+/// Run a dataflow analysis over \p top to identify block arguments to loops
+/// that are dead, and replace their usage with the corresponding init value.
+void runDeadIterArgElimination(Operation *top);
+
 void populateForOpDeadArgumentElimination(RewritePatternSet &patterns);
 
 // Convert an \param index to a multi-dim coordinate given \param shape and
@@ -285,6 +294,9 @@ SmallVector<Value> getTiedArgs(Operation *op, int resultIdx);
 // Verifies the provided memory descriptor type used for barrier allocation
 LogicalResult verifyBarrierType(Operation *op,
                                 mlir::triton::gpu::MemDescType barrierType);
+
+// Get a boolean if the Value is an arith::ConstantOp
+std::optional<bool> getBoolFromConstant(Value cst);
 
 } // namespace mlir::triton
 

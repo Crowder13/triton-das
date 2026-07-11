@@ -13,6 +13,7 @@
 #include "triton/Dialect/TritonGPU/Transforms/PipeliningUtility.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonGPU/Transforms/WarpSpecialization.h"
+#include "WarpSpecialization/PartitionAttrs.h"
 #include "llvm/ADT/SCCIterator.h"
 
 using namespace mlir;
@@ -201,7 +202,7 @@ void cloneForOp(scf::ForOp forOp, SmallVector<WarpGroupBuilder> &builders,
       initArgs.push_back(forOp.getInitArgs()[idx]);
     }
     auto newForOp =
-        b.create<scf::ForOp>(forOp.getLoc(), lb, ub, step, initArgs);
+        scf::ForOp::create(b, forOp.getLoc(), lb, ub, step, initArgs);
     newForOp->setAttrs(forOp->getAttrs());
     newForOps.push_back(newForOp);
 
@@ -234,7 +235,7 @@ void cloneIfOp(scf::IfOp ifOp, SmallVector<WarpGroupBuilder> &builders,
   for (size_t idx : partitionIndices) {
     auto &b = builders[idx];
     auto cond = b.mapping.lookupOrDefault(ifOp.getCondition());
-    auto newIfOp = b.create<scf::IfOp>(ifOp.getLoc(), ifOp.getResultTypes(),
+    auto newIfOp = scf::IfOp::create(b, ifOp.getLoc(), ifOp.getResultTypes(),
                                        cond, ifOp.elseBlock() ? true : false);
     newIfOp->setAttrs(ifOp->getAttrs());
     newIfOps.push_back(newIfOp);
@@ -281,7 +282,7 @@ void cloneReduceOp(triton::ReduceOp reduceOp,
     }
     auto axis = reduceOp.getAxis();
     auto newReduceOp =
-        b.create<triton::ReduceOp>(reduceOp.getLoc(), srcs, axis);
+        triton::ReduceOp::create(b, reduceOp.getLoc(), srcs, axis);
     newReduceOp->setAttrs(reduceOp->getAttrs());
     newReduceOps.push_back(newReduceOp);
 
@@ -357,7 +358,7 @@ void cloneOpsInBlock(Block *block, SmallVector<WarpGroupBuilder> &builders,
         }
 
         if (!newYieldOperands.empty()) {
-          builder.create<scf::YieldOp>(op->getLoc(), newYieldOperands);
+          scf::YieldOp::create(builder, op->getLoc(), newYieldOperands);
         }
       }
     } else {
@@ -439,8 +440,8 @@ LogicalResult partitionLoop(scf::ForOp loop) {
   }
 
   SmallVector<int32_t> numWarps(numPartitions, lookupNumWarps(loop));
-  auto wgOp = topBuilder.create<nvws::WarpGroupOp>(resultTypes, numWarps,
-                                                   numPartitions);
+  auto wgOp = nvws::WarpGroupOp::create(topBuilder, resultTypes, numWarps,
+                                        numPartitions);
 
   SmallVector<WarpGroupBuilder> builders;
   for (Region &region : wgOp.getPartitionRegions()) {
@@ -478,7 +479,7 @@ LogicalResult partitionLoop(scf::ForOp loop) {
     // Partition 0 is the default (root) partition that produces the final
     // results of the warp group.
     if (b.partitionId == 0) {
-      b.create<nvws::WarpGroupYieldOp>(wgOp.getLoc(), outputs);
+      nvws::WarpGroupYieldOp::create(b, wgOp.getLoc(), outputs);
     } else {
       // Tensor results computed by non-default partitions are communicated back
       // via SMEM.
@@ -499,7 +500,7 @@ LogicalResult partitionLoop(scf::ForOp loop) {
           tensorResults[i] = result;
         }
       }
-        b.create<nvws::WarpGroupReturnOp>(wgOp.getLoc());
+        nvws::WarpGroupReturnOp::create(b, wgOp.getLoc());
     }
 
     // Record partitions that contain MMA ops so we can later route epilogue

@@ -1,5 +1,6 @@
 #include "Utility.h"
 #include "mlir/Support/LLVM.h"
+#include "triton/Dialect/TritonNvidiaGPU/IR/NvmmaSmemAttrs.h"
 #include "triton/Tools/LayoutUtils.h"
 
 namespace mlir {
@@ -55,7 +56,7 @@ public:
   DotOpMmaSmemLoader(MMASMEMDescriptor desc, Value baseb128, LinearLayout llInv)
       : desc(desc), baseb128(baseb128), ll(std::move(llInv)) {}
 
-  static DotOpMmaSmemLoader
+  static FailureOr<DotOpMmaSmemLoader>
   build(Location loc, RewriterBase &rewriter, gpu::MemDescType memTy,
         Value smemBase, ArrayRef<unsigned> instrShape, unsigned MNdim,
         int mmaVersion, bool isFp4 = false,
@@ -82,9 +83,9 @@ public:
                  mmaVersion, mmaTy);
   }
 
-  static DotOpMmaSmemLoader
+  static FailureOr<DotOpMmaSmemLoader>
   build(Location loc, RewriterBase &rewriter, const LinearLayout &ll,
-        int bitwidth, Value smemBase, ArrayRef<unsigned> instrShapeArray,
+        int bitwidth, Value smemBase, ArrayRef<unsigned> instrShape,
         unsigned MNdim, int mmaVersion,
         std::optional<RankedTensorType> mmaTy = std::nullopt) {
     // ll is a map from two dimensions (dim0, dim1) or (row, col) into offsets
@@ -99,7 +100,6 @@ public:
     // Just needed for MMAv3
     assert(mmaTy.has_value() == (mmaVersion == 3));
     assert(MNdim < 2);
-    auto instrShape = to_vector(instrShapeArray);
     assert(instrShape.size() == 2);
     auto b = TritonLLVMOpBuilder(loc, rewriter);
 
@@ -128,9 +128,10 @@ public:
       assert(maybeWarpToOffsetb128->getNumOutDims() == 2);
       bases[kWarp][0] = {0, 0};
       bases[kWarp][1] = {0, 0};
-      auto warpGroupToOffsetb128 = LinearLayout(
-          bases, warpToOffset.getOutDims(), /*requireSurjective=*/false);
-      Value warpId = nvgpu::WarpIdOp::create(rewriter, loc);
+      auto warpGroupToOffsetb128 =
+          LinearLayout(std::move(bases), warpToOffset.getOutDims(),
+                       /*requireSurjective=*/false);
+      Value warpId = mlir::triton::gpu::WarpIdOp::create(rewriter, loc);
       Value warpStrideb128 =
           applyLinearLayout(loc, rewriter, warpGroupToOffsetb128,
                             {{kWarp, warpId}})[0]
@@ -139,14 +140,21 @@ public:
     }
 
     for (auto [dim, instrSize] : llvm::zip(ll.getInDimNames(), instrShape)) {
-      assert(instrSize <= ll.getInDimSize(dim) &&
-             "Instruction shape is too large for the layout");
+      if (instrSize <= ll.getInDimSize(dim))
+        continue;
+      auto inDims = ll.getInDims();
+      return mlir::emitError(loc)
+             << "instruction shape [" << instrShape[0] << ", " << instrShape[1]
+             << "] is too large for the layout with block size ["
+             << inDims[0].second << ", " << inDims[1].second << "]";
     }
 
-    auto desc = getDescriptor(ll, instrShape, bitwidth, MNdim, mmaVersion);
+    auto desc = getDescriptor(loc, ll, instrShape, bitwidth, MNdim, mmaVersion);
+    if (failed(desc))
+      return failure();
 
     Value baseb128 = b.zext(i64_ty, b.and_(baseSrcb128, b.i32_val(0x3FFF)));
-    return {desc, baseb128, ll};
+    return DotOpMmaSmemLoader{*desc, baseb128, ll};
   }
 
   Value smemLoad(int a, int b, ConversionPatternRewriter &rewriter,
@@ -157,8 +165,11 @@ public:
     assert(to_vector(ll.getOutDimNames()) ==
            llvm::to_vector(
                ArrayRef<StringAttr>{str_attr("offset"), str_attr("block")}));
-    int32_t totalOffElems = ll.apply({{dims[0], a}, {dims[1], b}})[0].second;
-    int32_t smemByteOffsetb8 = totalOffElems * desc.bitwidth / 8;
+    auto offsetBlock = ll.apply({{dims[0], a}, {dims[1], b}});
+    int32_t offsetElems = offsetBlock[0].second;
+    int32_t block = offsetBlock[1].second;
+    assert(block == 0);
+    int32_t smemByteOffsetb8 = offsetElems * desc.bitwidth / 8;
     auto currDesc = desc.descriptor;
     // Take the next 0/1/2/3 bits after the 128b tile
     uint32_t mask = (desc.swizzlingByteWidth >> 4) - 1;
@@ -182,165 +193,100 @@ private:
   Value baseb128;
   LinearLayout ll;
 
-  static MMASMEMDescriptor getDescriptor(const LinearLayout &ll,
-                                         ArrayRef<unsigned> instrShape,
-                                         int bitwidth, unsigned MNdim,
-                                         int mmaVersion) {
+  static FailureOr<MMASMEMDescriptor>
+  getDescriptor(Location loc, const LinearLayout &ll,
+                ArrayRef<unsigned> instrShape, int bitwidth, unsigned MNdim,
+                int mmaVersion) {
     // ll is a map from allocShape into offsets and blocks
     auto dims = to_vector(ll.getInDimNames());
     auto ctx = dims[0].getContext();
     auto kOffset = str_attr("offset");
+    auto attrsAndCandidate = nvidia_gpu::getNvmmaSmemAttrs(ll, bitwidth);
+    if (!attrsAndCandidate)
+      return failure();
 
-    // Any CTALayout, it's not really used within getCoreMatrixLinearLayout
-    auto CTALayout = triton::gpu::CTAEncodingAttr::getDefault(ctx, 2);
+    auto [attrs, shmemTileInv] = std::move(*attrsAndCandidate);
+    int swizzling = attrs.swizzlingByteWidth;
+    bool transposed = attrs.transposed;
+    bool fp4Padded = attrs.fp4Padded;
 
-    for (bool fp4Padded : (bitwidth == 4 ? SmallVector<bool>({false, true})
-                                         : SmallVector<bool>({false}))) {
-      for (auto transposed : {false, true}) {
-        for (int swizzling : {0, 32, 64, 128}) {
-          // FIXME: getCoreMatrixLinearLayout does not accept bitwidth < 8
-          auto shmemEnc = triton::gpu::NVMMASharedEncodingAttr::get(
-              ctx, swizzling, transposed, std::max(8, bitwidth), fp4Padded,
-              CTALayout);
-          auto shmemTile =
-              getCoreMatrixLinearLayout(shmemEnc, /*disableSwizzle=*/false);
-          // Rename out dims to match the original layout (in case the dims were
-          // (row, col))
-          auto outDims = to_vector(shmemTile.getOutDims());
-          outDims[0].first = dims[0];
-          outDims[1].first = dims[1];
-          shmemTile = LinearLayout(shmemTile.getBases(), outDims,
-                                   /*requireSurjective=*/false);
-          // unpack the fp4 layout
-          if (bitwidth == 4) {
-            shmemTile =
-                LinearLayout::identity1D(2, kOffset, dims[1]) * shmemTile;
-          }
+    // The PTX docs are wrong in subtle ways:
+    // 1) LBO can be specified for kContig && swizzled != 0
+    //    PTX says it's assumed to be 1, but  we can in fact use it
+    // 2) The Cute layouts for kContig && swizzled != 0 are wrong
+    int lbo = 0, sbo = 0;
+    int leadingDim = transposed ? 0 : 1;
+    int stridedDim = transposed ? 1 : 0;
+    // The lbo / sbo is swapped for swizzling == 0 and MNContig lol
+    bool MNContig = (MNdim == 0) == transposed;
+    if (swizzling == 0 && MNContig) {
+      std::swap(leadingDim, stridedDim);
+    }
+    auto log2RowsTile = shmemTileInv.getInDimSizeLog2(dims[leadingDim]);
+    if (llvm::Log2_32(instrShape[leadingDim]) > log2RowsTile) {
+      lbo = ll.getBasis(dims[leadingDim], log2RowsTile, kOffset);
+    }
 
-          // getCoreMatrixLinearLayout gives the k-contiguous tile
-          // shmemTile is a layout onto a matrix with shape
-          // If swizzling != 0: 8 x (8 * swizzling / bitwidth)
-          // If swizzling == 0: 8 x (8 * 16 / bitwidth)
-          assert(shmemTile.getOutDimSize(dims[0]) == 8);
-          // Multiply by 2 if fp4Padded as the matrix has half the core
-          // matrix has half the number of elements
-          assert(shmemTile.getOutDimSize(dims[1]) * (fp4Padded ? 2 : 1) ==
-                 8 * std::max(16, swizzling) / bitwidth);
+    auto log2ColsTile = shmemTileInv.getInDimSizeLog2(dims[stridedDim]);
+    if (llvm::Log2_32(instrShape[stridedDim]) > log2ColsTile) {
+      sbo = ll.getBasis(dims[stridedDim], log2ColsTile, kOffset);
+    }
 
-          if (transposed) {
-            shmemTile = transposeLinearLayout(shmemTile, {1, 0});
-          }
-          // Pseudoinvert as fp4 may have padding
-          auto shmemTileInv = shmemTile.pseudoinvert();
-
-          // The PTX docs are wrong in subtle ways:
-          // 1) LBO can be specified for kContig && swizzled != 0
-          //    PTX says it's assumed to be 1, but  we can in fact use it
-          // 2) The Cute layouts for kContig && swizzled != 0 are wrong
-          int lbo = 0, sbo = 0;
-          int leadingDim = transposed ? 0 : 1;
-          int stridedDim = transposed ? 1 : 0;
-          // The lbo / sbo is swapped for swizzling == 0 and MNContig lol
-          bool MNContig = (MNdim == 0) == transposed;
-          if (swizzling == 0 && MNContig) {
-            std::swap(leadingDim, stridedDim);
-          }
-          auto log2RowsTile = shmemTileInv.getInDimSizeLog2(dims[leadingDim]);
-          if (llvm::Log2_32(instrShape[leadingDim]) > log2RowsTile) {
-            lbo = ll.getBasis(dims[leadingDim], log2RowsTile, kOffset);
-          }
-
-          auto log2ColsTile = shmemTileInv.getInDimSizeLog2(dims[stridedDim]);
-          if (llvm::Log2_32(instrShape[stridedDim]) > log2ColsTile) {
-            sbo = ll.getBasis(dims[stridedDim], log2ColsTile, kOffset);
-          }
-
-          // Pad the tile up to the full instruction shape with the relevant
-          // stride if the instruction shape is larger than the tile
-          auto bases = shmemTileInv.getBases();
-          for (int d : {0, 1}) {
-            // 'tile' with the atom tile according to the lbo/sbo rules
-            for (int i = 1;
-                 i < instrShape[d] / shmemTileInv.getInDimSize(dims[d]);
-                 i *= 2) {
-              auto stride = ll.getBasis(
-                  dims[d], shmemTileInv.getInDimSizeLog2(dims[d]), kOffset);
-              bases[dims[d]].push_back({stride * i});
-            }
-          }
-          auto maxBasis = 0;
-          for (auto dimBases : llvm::make_second_range(bases)) {
-            for (auto basis : dimBases) {
-              maxBasis = std::max(maxBasis, basis[0]);
-            }
-          }
-          // Multiply by 2 or round up to the next power of 2
-          shmemTileInv =
-              LinearLayout(bases, {{kOffset, llvm::NextPowerOf2(maxBasis)}},
-                           /*requireSurjective=*/false);
-          // Add a trivial block dimension as getReps expects both layouts to
-          // have the same outdims
-          shmemTileInv *=
-              LinearLayout::identity1D(1, dims[0], str_attr("block"));
-
-          auto reps = getReps(ll, shmemTileInv);
-          if (reps.has_value()) {
-            SMEMDescriptor desc;
-            desc.descriptor = mmaVersion == 5 ? 1ULL << 46 : 0ULL;
-            // The lbo / sbo is defined wrt. the 128b elements
-            desc.leadDimensionBaseOffset = (lbo * bitwidth / 8) >> 4;
-            desc.strideDimensionBaseOffset = (sbo * bitwidth / 8) >> 4;
-            switch (swizzling) {
-            case 0:
-              desc.swizzlingMode = 0;
-              break;
-            case 32:
-              desc.swizzlingMode = 3;
-              break;
-            case 64:
-              desc.swizzlingMode = 2;
-              break;
-            case 128:
-              desc.swizzlingMode = 1;
-              break;
-            default:
-              llvm_unreachable("Unsupported swizzling size.");
-            }
-            return {/* .descriptor = */ desc,
-                    /* .swizzlingByteWidth = */ swizzling,
-                    /* .bitwidth = */ bitwidth,
-                    /* .transposed = */ transposed,
-                    /* .fp4Padded = */ fp4Padded};
-          }
-        }
+    // Pad the tile up to the full instruction shape with the relevant
+    // stride if the instruction shape is larger than the tile
+    auto bases = shmemTileInv.getBases();
+    for (int d : {0, 1}) {
+      // 'tile' with the atom tile according to the lbo/sbo rules
+      for (int i = 1; i < instrShape[d] / shmemTileInv.getInDimSize(dims[d]);
+           i *= 2) {
+        auto stride = ll.getBasis(
+            dims[d], shmemTileInv.getInDimSizeLog2(dims[d]), kOffset);
+        bases[dims[d]].push_back({stride * i});
       }
     }
-    llvm::report_fatal_error("Failed to find a valid layout");
+    auto maxBasis = 0;
+    for (auto dimBases : llvm::make_second_range(bases)) {
+      for (auto basis : dimBases) {
+        maxBasis = std::max(maxBasis, basis[0]);
+      }
+    }
+    // Multiply by 2 or round up to the next power of 2
+    shmemTileInv = LinearLayout(std::move(bases),
+                                {{kOffset, llvm::NextPowerOf2(maxBasis)}},
+                                /*requireSurjective=*/false);
+    // Add a trivial block dimension as getReps expects both layouts to
+    // have the same outdims
+    shmemTileInv *= LinearLayout::identity1D(1, dims[0], str_attr("block"));
+
+    assert(getReps(ll, shmemTileInv).has_value());
+
+    SMEMDescriptor desc;
+    desc.descriptor = mmaVersion == 5 ? 1ULL << 46 : 0ULL;
+    // The lbo / sbo is defined wrt. the 128b elements
+    desc.leadDimensionBaseOffset = (lbo * bitwidth / 8) >> 4;
+    desc.strideDimensionBaseOffset = (sbo * bitwidth / 8) >> 4;
+    switch (swizzling) {
+    case 0:
+      desc.swizzlingMode = 0;
+      break;
+    case 32:
+      desc.swizzlingMode = 3;
+      break;
+    case 64:
+      desc.swizzlingMode = 2;
+      break;
+    case 128:
+      desc.swizzlingMode = 1;
+      break;
+    default:
+      llvm_unreachable("Unsupported swizzling size.");
+    }
+    return MMASMEMDescriptor{/* .descriptor = */ desc,
+                             /* .swizzlingByteWidth = */ swizzling,
+                             /* .bitwidth = */ bitwidth,
+                             /* .transposed = */ transposed,
+                             /* .fp4Padded = */ fp4Padded};
   }
-};
-
-// Helper class to load tensor memory following MMAv5 layout.
-class DotOpMmaV5TmemLoader : public DotOpMmaMemLoader {
-public:
-  DotOpMmaV5TmemLoader() {}
-  static DotOpMmaV5TmemLoader build(Location loc, RewriterBase &rewriter,
-                                    gpu::MemDescType memTy, Value tmemBase);
-
-  MemDescOperand tmemLoad(int a, int b, ConversionPatternRewriter &rewriter,
-                          Location loc) const;
-
-  MemDescOperand memLoad(int a, int b, ConversionPatternRewriter &rewriter,
-                         Location loc) const override {
-    return tmemLoad(a, b, rewriter, loc);
-  }
-
-private:
-  DotOpMmaV5TmemLoader(LinearLayout ll, Value address, int bitwidth)
-      : ll(std::move(ll)), address(address), bitwidth(bitwidth) {}
-
-  LinearLayout ll;
-  Value address;
-  int bitwidth;
 };
 
 static Value getOffsetedBase(Value v, gpu::MemDescType memDescTy,

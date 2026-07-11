@@ -165,7 +165,7 @@ Value convertAndCastTensor(OpBuilder &builder, Value value,
       RankedTensorType::get(oldType.getShape(), oldElemType, newEncoding);
 
   Value convertedTensor =
-      builder.create<ttg::ConvertLayoutOp>(loc, convertedType, value);
+      ttg::ConvertLayoutOp::create(builder, loc, convertedType, value);
 
   return convertedTensor;
 }
@@ -214,7 +214,8 @@ public:
         newEncoding = ttg::DotOperandEncodingAttr::get(matrixOp.getContext(),
                                                        opIdx,
                                                        dyn_cast<ttg::DotOperandEncodingAttr>(newEncoding).getParent(),
-                                                       mlsInsn->getDotLayoutKWidth());
+                                                       mlsInsn->getDotLayoutKWidth(),
+                                                       /*mlsScaledExt=*/0);
       }
 
       auto oldResultType = cast<RankedTensorType>(matrixOp.getResult().getType());
@@ -222,12 +223,12 @@ public:
                                                                    oldResultType.getElementType(),
                                                                    newEncoding);
 
-      auto newMatrixOp = rewriter.create<triton::MatrixLoadOp>(
-                              matrixOp.getLoc(), newResultType,
-                              matrixOp.getBase(), matrixOp.getShape(),
-                              matrixOp.getStrides(), matrixOp.getTensorShape(), matrixOp.getIndices(),
-                              matrixOp.getBoundaryCheck(), matrixOp.getCache(), matrixOp.getEvict(),
-                              matrixOp.getIsVolatile());
+      auto newMatrixOp = triton::MatrixLoadOp::create(
+          rewriter, matrixOp.getLoc(), newResultType,
+          matrixOp.getBase(), matrixOp.getShape(),
+          matrixOp.getStrides(), matrixOp.getTensorShape(), matrixOp.getIndices(),
+          matrixOp.getBoundaryCheck(), matrixOp.getCache(), matrixOp.getEvict(),
+          matrixOp.getIsVolatile());
       auto mlsEncoding = triton::amdgpu::MlsEncodingAttr::get(
                                                           matrixOp.getContext(),
                                                           opIdx,
@@ -333,13 +334,14 @@ public:
         /*instrShape=*/SmallVector<unsigned>{maybeMfmaInsn->mDim, maybeMfmaInsn->nDim,
                                              maybeMfmaInsn->kDim},
         /*isTransposed=*/false,
-        ttg::getCTALayout(matrixOp.getType().getEncoding()),
+        ttg::getCGALayout(matrixOp.getType().getEncoding()),
         tilesPerWarp,
         mfmaElementBitWidth,
         ttg::MmacLayout::INTERLEAVE_TRANSPOSE);
       auto dotAEncoding = ttg::DotOperandEncodingAttr::get(matrixOp.getContext(),
                                                           0, mfmaEnc,
-                                                          maybeMfmaInsn->kBase);
+                                                          maybeMfmaInsn->kBase,
+                                                          /*mlsScaledExt=*/0);
 
       // 4. create new matrix load op with new encoding and mls attr
       auto newEncoding = dotAEncoding;
@@ -349,12 +351,12 @@ public:
                                                                    oldResultType.getElementType(),
                                                                    newEncoding);
 
-      auto newMatrixOp = rewriter.create<triton::MatrixLoadOp>(
-                              matrixOp.getLoc(), newResultType,
-                              matrixOp.getBase(), matrixOp.getShape(),
-                              matrixOp.getStrides(), matrixOp.getTensorShape(), matrixOp.getIndices(),
-                              matrixOp.getBoundaryCheck(), matrixOp.getCache(), matrixOp.getEvict(),
-                              matrixOp.getIsVolatile());
+      auto newMatrixOp = triton::MatrixLoadOp::create(
+          rewriter, matrixOp.getLoc(), newResultType,
+          matrixOp.getBase(), matrixOp.getShape(),
+          matrixOp.getStrides(), matrixOp.getTensorShape(), matrixOp.getIndices(),
+          matrixOp.getBoundaryCheck(), matrixOp.getCache(), matrixOp.getEvict(),
+          matrixOp.getIsVolatile());
       auto mlsEncoding = triton::amdgpu::MlsEncodingAttr::get(
                                                           matrixOp.getContext(), opIdx, mlsTile,
                                                           elemBitWidth, mlsInsn->getElemBitTyKind(),

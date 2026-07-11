@@ -1,11 +1,14 @@
 #include "mlir/IR/BuiltinOps.h" // mlir::ModuleOp
 #include "mlir/Target/LLVMIR/LLVMTranslationInterface.h"
 #include "mlir/Target/LLVMIR/ModuleTranslation.h"
-#include "triton/Tools/Sys/GetEnv.hpp"
+#include "triton/Tools/Sys/GetEnv.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Analysis/ScopedNoAliasAA.h"
+#include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/CodeGen/MIRParser/MIRParser.h"
 #include "llvm/CodeGen/MachineModuleInfo.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
+#include "llvm/IR/DebugInfo.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
@@ -17,9 +20,10 @@
 #include "llvm/Pass.h"
 #include "llvm/Passes/OptimizationLevel.h"
 #include "llvm/Passes/PassBuilder.h"
-#include "llvm/Passes/PassPlugin.h"
 #include "llvm/Passes/StandardInstrumentations.h"
+#include "llvm/Plugins/PassPlugin.h"
 #include "llvm/Support/CodeGen.h"
+#include "llvm/Support/Parallel.h"
 #include "llvm/Support/Signals.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/TargetSelect.h"
@@ -28,6 +32,7 @@
 #include "llvm/Transforms/InstCombine/InstCombine.h"
 #include "llvm/Transforms/Instrumentation/AddressSanitizer.h"
 #include "llvm/Transforms/Instrumentation/AddressSanitizerOptions.h"
+#include "llvm/Transforms/Scalar.h"
 #include <csignal>
 #include <cstdio>
 #include <memory>
@@ -47,6 +52,82 @@ struct BreakStructPhiNodesPass : PassInfoMixin<BreakStructPhiNodesPass> {
 
 using namespace llvm;
 
+namespace {
+
+// Set an LLVM command-line option using addOccurrence (simulates command-line)
+// and return its original value. Using addOccurrence instead of setValue is
+// necessary because some LLVM passes (like schedulers) check whether the option
+// was explicitly set on the command line.
+template <typename T> T setLLVMOption(const std::string &name, T value);
+
+template <> bool setLLVMOption<bool>(const std::string &name, bool value) {
+  auto options = llvm::cl::getRegisteredOptions();
+  auto it = options.find(name);
+  if (it == options.end())
+    return false;
+  auto *opt = static_cast<llvm::cl::opt<bool> *>(it->second);
+  bool original = opt->getValue();
+  // Use addOccurrence to mark the option as explicitly set on command line.
+  // This is important for options like enable-misched where LLVM checks
+  // getNumOccurrences() to determine if the option was explicitly set.
+  // See: llvm/lib/CodeGen/MachineScheduler.cpp -
+  // enableMachineSchedDefaultSched() checks
+  // "EnableMachineSched.getNumOccurrences()" to decide behavior.
+  it->second->addOccurrence(1, name, value ? "true" : "false");
+  return original;
+}
+
+template <>
+std::string setLLVMOption<std::string>(const std::string &name,
+                                       std::string value) {
+  auto options = llvm::cl::getRegisteredOptions();
+  auto it = options.find(name);
+  if (it == options.end())
+    return "";
+  auto *opt = static_cast<llvm::cl::opt<std::string> *>(it->second);
+  std::string original = opt->getValue();
+  it->second->addOccurrence(1, name, value);
+  return original;
+}
+
+// Restore an LLVM command-line option to a previous value
+template <typename T> void restoreLLVMOption(const std::string &name, T value);
+
+template <> void restoreLLVMOption<bool>(const std::string &name, bool value) {
+  auto options = llvm::cl::getRegisteredOptions();
+  auto it = options.find(name);
+  if (it != options.end()) {
+    auto *opt = static_cast<llvm::cl::opt<bool> *>(it->second);
+    opt->setValue(value);
+  }
+}
+
+template <>
+void restoreLLVMOption<std::string>(const std::string &name,
+                                    std::string value) {
+  auto options = llvm::cl::getRegisteredOptions();
+  auto it = options.find(name);
+  if (it != options.end()) {
+    it->second->addOccurrence(1, name, value);
+  }
+}
+
+// RAII guard that sets an LLVM option and restores it on destruction
+template <typename T> class ScopedLLVMOption {
+  std::string name;
+  T originalValue;
+
+public:
+  ScopedLLVMOption(const std::string &n, T newValue) : name(n) {
+    originalValue = setLLVMOption<T>(name, newValue);
+  }
+  ~ScopedLLVMOption() { restoreLLVMOption<T>(name, originalValue); }
+
+  // Non-copyable
+  ScopedLLVMOption(const ScopedLLVMOption &) = delete;
+  ScopedLLVMOption &operator=(const ScopedLLVMOption &) = delete;
+};
+
 std::unique_ptr<TargetMachine>
 createTargetMachine(llvm::Module *module, std::string proc,
                     bool enable_fp_fusion, const std::string &features) {
@@ -57,9 +138,6 @@ createTargetMachine(llvm::Module *module, std::string proc,
   bool disableLLVMOpt = mlir::triton::tools::getBoolEnv("DISABLE_LLVM_OPT");
   if (enable_fp_fusion)
     opt.AllowFPOpFusion = llvm::FPOpFusion::Fast;
-  opt.UnsafeFPMath = false;
-  opt.NoInfsFPMath = false;
-  opt.NoNaNsFPMath = true;
   opt.TrapUnreachable = true;
   opt.MCOptions.AsmVerbose = true;
   opt.MCOptions.PreserveAsmComments = true;
@@ -84,13 +162,11 @@ void dumpSchedulingDAG(llvm::Module &module, const std::string &triple,
     return;
   }
 
-  // options
-  auto options = llvm::cl::getRegisteredOptions();
-  for (std::string flag : flags) {
-    auto *shortPtr = static_cast<llvm::cl::opt<bool> *>(options[flag]);
-    assert(shortPtr);
-    shortPtr->setValue(true);
+  // Apply flags
+  for (const std::string &flag : flags) {
+    setLLVMOption<bool>(flag, true);
   }
+
   bool disableLLVMOpt = triton::tools::getBoolEnv("DISABLE_LLVM_OPT");
   if (!disableLLVMOpt) {
     // Check to see if we are passing a list of flags to disable optimizations.
@@ -98,15 +174,18 @@ void dumpSchedulingDAG(llvm::Module &module, const std::string &triple,
     if (!flagList.empty()) {
       llvm::SmallVector<StringRef, 3> split;
       StringRef(flagList.c_str()).split(split, ',');
-      for (auto flag : split) {
-        auto optIt = options.find(flag);
-        if (optIt != options.end()) {
-          auto optPtr = static_cast<llvm::cl::opt<bool> *>(optIt->second);
-          *optPtr = true;
-        }
+      for (const auto &flag : split) {
+        setLLVMOption<bool>(flag.str(), true);
       }
     }
   }
+
+  std::string dumpFilename = dumpMirBase + "/" + dumpFileId + ".txt";
+
+  // Use RAII to set options and restore them when scope exits
+  ScopedLLVMOption<std::string> stopAfterGuard("stop-after",
+                                               "machine-scheduler");
+  ScopedLLVMOption<bool> mischedPrintGuard("misched-print-dags", true);
 
   // inline everything
   for (llvm::Function &f : module.functions())
@@ -125,28 +204,8 @@ void dumpSchedulingDAG(llvm::Module &module, const std::string &triple,
   // set data layout
   module.setDataLayout(machine->createDataLayout());
 
-  int saved_stderr_fd = -1;
-  std::string dumpFilename = dumpMirBase + "/" + dumpFileId + ".txt";
-
-  // Save and set stop-after
-  std::string originalStopAfter;
-  auto stopAfterOpt = options.find("stop-after");
-  if (stopAfterOpt != options.end()) {
-    auto *optPtr =
-        static_cast<llvm::cl::opt<std::string> *>(stopAfterOpt->second);
-    originalStopAfter = optPtr->getValue();
-    optPtr->setValue("machine-scheduler");
-  }
-
-  // Enable misched-print-dags for DAG
-  auto mischedPrintOpt = options.find("misched-print-dags");
-  if (mischedPrintOpt != options.end()) {
-    auto *optPtr = static_cast<llvm::cl::opt<bool> *>(mischedPrintOpt->second);
-    optPtr->setValue(true);
-  }
-
   // Save original stderr file descriptor
-  saved_stderr_fd = dup(fileno(stderr));
+  int saved_stderr_fd = dup(fileno(stderr));
 
   // Redirect stderr to append to dump file
   FILE *redirected = freopen(dumpFilename.c_str(), "a", stderr);
@@ -167,7 +226,7 @@ void dumpSchedulingDAG(llvm::Module &module, const std::string &triple,
     pass.run(module);
   }
 
-  // Restore stderr and reset options
+  // Restore stderr
   fflush(stderr);
   if (saved_stderr_fd != -1) {
     dup2(saved_stderr_fd, fileno(stderr));
@@ -175,18 +234,8 @@ void dumpSchedulingDAG(llvm::Module &module, const std::string &triple,
     clearerr(stderr);
   }
 
-  if (stopAfterOpt != options.end()) {
-    auto *optPtr =
-        static_cast<llvm::cl::opt<std::string> *>(stopAfterOpt->second);
-    optPtr->setValue(originalStopAfter);
-  }
-
-  if (mischedPrintOpt != options.end()) {
-    auto *optPtr = static_cast<llvm::cl::opt<bool> *>(mischedPrintOpt->second);
-    optPtr->setValue(false);
-  }
-
-  llvm::errs() << "MIR and DAG dumped to: " << dumpFilename << "\n";
+  llvm::errs() << "DAG dumped to: " << dumpFilename << "\n";
+  // LLVM options are automatically restored when scope exits via RAII
 }
 
 std::string
@@ -203,13 +252,13 @@ translateLLVMIRToMIR(llvm::Module &module, const std::string &triple,
     return "";
   }
 
-  // options
-  auto options = llvm::cl::getRegisteredOptions();
-  for (std::string flag : flags) {
-    auto *shortPtr = static_cast<llvm::cl::opt<bool> *>(options[flag]);
-    assert(shortPtr);
-    shortPtr->setValue(true);
+  llvm::StripDebugInfo(module);
+
+  // Apply flags
+  for (const std::string &flag : flags) {
+    setLLVMOption<bool>(flag, true);
   }
+
   bool disableLLVMOpt = triton::tools::getBoolEnv("DISABLE_LLVM_OPT");
   if (!disableLLVMOpt) {
     // Check to see if we are passing a list of flags to disable optimizations.
@@ -217,25 +266,19 @@ translateLLVMIRToMIR(llvm::Module &module, const std::string &triple,
     if (!flagList.empty()) {
       llvm::SmallVector<StringRef, 3> split;
       StringRef(flagList.c_str()).split(split, ',');
-      for (auto flag : split) {
-        auto optIt = options.find(flag);
-        if (optIt != options.end()) {
-          auto optPtr = static_cast<llvm::cl::opt<bool> *>(optIt->second);
-          *optPtr = true;
-        }
+      for (const auto &flag : split) {
+        setLLVMOption<bool>(flag.str(), true);
       }
     }
   }
 
-  // Save and set stop-before if needed (for MIR output or custom stop point)
-  std::string originalStopBefore;
-  auto stopBeforeOpt = options.find("stop-before");
-  if (stopBeforeOpt != options.end()) {
-    auto *optPtr =
-        static_cast<llvm::cl::opt<std::string> *>(stopBeforeOpt->second);
-    originalStopBefore = optPtr->getValue();
-    optPtr->setValue("machine-scheduler");
+  if (triton::tools::getBoolEnv("LLVM_IR_ENABLE_DUMP")) {
+    setLLVMOption<bool>("print-after-all", true);
   }
+
+  // Use RAII to set stop-before and restore it when scope exits
+  ScopedLLVMOption<std::string> stopBeforeGuard("stop-before",
+                                                "machine-scheduler");
 
   // inline everything
   for (llvm::Function &f : module.functions())
@@ -266,12 +309,6 @@ translateLLVMIRToMIR(llvm::Module &module, const std::string &triple,
     pass.run(module);
   }
 
-  if (stopBeforeOpt != options.end()) {
-    auto *optPtr =
-        static_cast<llvm::cl::opt<std::string> *>(stopBeforeOpt->second);
-    optPtr->setValue(originalStopBefore);
-  }
-
   std::string dumpFilename = dumpMirBase + "/" + dumpFileId + ".txt";
   {
     std::error_code EC;
@@ -284,32 +321,27 @@ translateLLVMIRToMIR(llvm::Module &module, const std::string &triple,
       outFile << "---";
       outFile << "\n========== SCHEDULING DAG ==========\n";
     }
+    llvm::errs() << "MIR dumped to: " << dumpFilename << "\n";
   }
 
   return result;
 }
 
-std::string translateLLVMIRToASM(llvm::Module &module,
-                                 const std::string &triple,
-                                 const std::string &proc,
-                                 const std::string &features,
-                                 const std::vector<std::string> &flags,
-                                 bool enable_fp_fusion, bool isObject) {
+std::string translateLLVMIRToASM(
+    llvm::Module &module, const std::string &triple, const std::string &proc,
+    const std::string &features, const std::vector<std::string> &flags,
+    bool enable_fp_fusion, bool isObject, bool canonicalizeGEP) {
   using namespace mlir;
-  // options
-  auto options = llvm::cl::getRegisteredOptions();
-  for (std::string flag : flags) {
-    auto *shortPtr = static_cast<llvm::cl::opt<bool> *>(options[flag]);
-    assert(shortPtr);
-    shortPtr->setValue(true);
+
+  // Apply flags
+  for (const std::string &flag : flags) {
+    setLLVMOption<bool>(flag, true);
   }
+
   if (triton::tools::getBoolEnv("LLVM_IR_ENABLE_DUMP")) {
-    auto optIt = options.find("print-after-all");
-    if (optIt != options.end()) {
-      auto optPtr = static_cast<llvm::cl::opt<bool> *>(optIt->second);
-      *optPtr = true;
-    }
+    setLLVMOption<bool>("print-after-all", true);
   }
+
   bool disableLLVMOpt = triton::tools::getBoolEnv("DISABLE_LLVM_OPT");
   if (!disableLLVMOpt) {
     // Check to see if we are passing a list of flags to disable optimizations.
@@ -317,12 +349,8 @@ std::string translateLLVMIRToASM(llvm::Module &module,
     if (!flagList.empty()) {
       llvm::SmallVector<StringRef, 3> split;
       StringRef(flagList.c_str()).split(split, ',');
-      for (auto flag : split) {
-        auto optIt = options.find(flag);
-        if (optIt != options.end()) {
-          auto optPtr = static_cast<llvm::cl::opt<bool> *>(optIt->second);
-          *optPtr = true;
-        }
+      for (const auto &flag : split) {
+        setLLVMOption<bool>(flag.str(), true);
       }
     }
   }
@@ -358,6 +386,16 @@ std::string translateLLVMIRToASM(llvm::Module &module,
   auto machine = createTargetMachine(&module, proc, enable_fp_fusion, features);
   // set data layout
   module.setDataLayout(machine->createDataLayout());
+  if (canonicalizeGEP && !disableLLVMOpt) {
+    // The NVPTX pipeline otherwise exposes many equivalent GEPs to SLSR
+    // without eliminating them first.
+    llvm::legacy::PassManager cleanup;
+    cleanup.add(llvm::createTargetTransformInfoWrapperPass(
+        machine->getTargetIRAnalysis()));
+    cleanup.add(llvm::createSeparateConstOffsetFromGEPPass());
+    cleanup.add(llvm::createEarlyCSEPass());
+    cleanup.run(module);
+  }
   // emit machine code
   std::string result;
   {
@@ -379,7 +417,109 @@ std::string translateLLVMIRToASM(llvm::Module &module,
   return result;
 }
 
+std::string
+translateMIRToASM(const std::string &mirPath, const std::string &triple,
+                  const std::string &proc, const std::string &features,
+                  const std::vector<std::string> &flags, bool enable_fp_fusion,
+                  bool isObject, bool enableMISched) {
+  using namespace mlir;
+
+  // We need to start before machine-scheduler and disable it instead of simply
+  // start after it because machine-scheduler is used as anchor point to insert
+  // some passes. Starting after machine-scheduler would also not insert these
+  // passes to the pipeline.
+  // Use RAII to set options and restore them when scope exits
+  ScopedLLVMOption<std::string> startBeforeGuard("start-before",
+                                                 "machine-scheduler");
+  ScopedLLVMOption<bool> enableMISchedGuard("enable-misched", enableMISched);
+  ScopedLLVMOption<bool> enablePostMISchedGuard("enable-post-misched",
+                                                enableMISched);
+
+  if (triton::tools::getBoolEnv("LLVM_IR_ENABLE_DUMP")) {
+    setLLVMOption<bool>("print-after-all", true);
+  }
+
+  // Apply other flags
+  for (const std::string &flag : flags) {
+    setLLVMOption<bool>(flag, true);
+  }
+
+  // Parse MIR into LLVM Module
+  llvm::LLVMContext context;
+  llvm::SMDiagnostic error;
+
+  // Load MIR file into memory
+  llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>> buffer =
+      llvm::MemoryBuffer::getFile(mirPath);
+
+  if (!buffer) {
+    llvm::report_fatal_error(llvm::Twine("failed to open MIR file: ") +
+                             mirPath + " " + buffer.getError().message());
+  }
+
+  std::unique_ptr<llvm::MIRParser> mirParser =
+      llvm::createMIRParser(std::move(buffer.get()), context);
+
+  if (!mirParser) {
+    llvm::report_fatal_error("failed to create MIR parser");
+  }
+
+  std::unique_ptr<llvm::Module> module = mirParser->parseIRModule();
+  if (!module) {
+    llvm::report_fatal_error("failed to parse MIR IR module");
+  }
+
+  // Setup target machine
+  module->setTargetTriple(Triple(triple));
+  auto machine =
+      createTargetMachine(module.get(), proc, enable_fp_fusion, features);
+  module->setDataLayout(machine->createDataLayout());
+
+  // Create PassManager
+  llvm::legacy::PassManager pass;
+
+  // IMPORTANT: Add ScopedNoAliasAAWrapperPass to ensure alias analysis
+  // understands !alias.scope and !noalias metadata during machine scheduling.
+  //
+  // When loading MIR directly (swap path), we skip the normal IR optimization
+  // passes that would register ScopedNoAliasAA. Without this, the machine
+  // scheduler cannot prove that async buffer loads (BUFFER_LOAD_DWORDX4_LDS)
+  // don't alias with LDS reads (DS_READ), resulting in unnecessary memory
+  // dependencies and ~30% performance regression.
+  pass.add(llvm::createScopedNoAliasAAWrapperPass());
+
+  // Emit code from MIR
+  std::string result;
+  {
+    llvm::raw_string_ostream stream(result);
+    llvm::buffer_ostream pstream(stream);
+
+    auto fileType = isObject ? llvm::CodeGenFileType::ObjectFile
+                             : llvm::CodeGenFileType::AssemblyFile;
+
+    // Create MachineModuleInfoWrapperPass FIRST
+    llvm::MachineModuleInfoWrapperPass *MMIWP =
+        new llvm::MachineModuleInfoWrapperPass(machine.get());
+
+    // This will run the remaining machine passes and emit assembly/object
+    machine->addPassesToEmitFile(pass, pstream, nullptr, fileType,
+                                 /*NoVerify*/ false, MMIWP);
+
+    // Now parse machine functions
+    if (mirParser->parseMachineFunctions(*module, MMIWP->getMMI())) {
+      llvm::report_fatal_error("Failed to parse machine functions from MIR");
+    }
+
+    pass.run(*module);
+  }
+
+  // LLVM options are automatically restored when scope exits via RAII
+  return result;
+}
+
 using ret = py::return_value_policy;
+
+} // namespace
 
 void init_triton_llvm(py::module &&m) {
 
@@ -439,8 +579,15 @@ void init_triton_llvm(py::module &&m) {
       .def_property_readonly(
           "name", [](llvm::Function *fn) { return fn->getName().str(); })
       .def("set_calling_conv", &llvm::Function::setCallingConv)
-      .def("add_fn_attr", [](llvm::Function *fn, std::string &name,
-                             std::string &val) { fn->addFnAttr(name, val); })
+      .def(
+          "add_fn_attr",
+          [](llvm::Function *fn, std::string &name, std::string &val) {
+            if (val.empty())
+              fn->addFnAttr(name);
+            else
+              fn->addFnAttr(name, val);
+          },
+          py::arg("name"), py::arg("val") = "")
       .def("remove_fn_attr", [](llvm::Function *fn,
                                 std::string &name) { fn->removeFnAttr(name); })
       .def("add_fn_asan_attr",
@@ -480,8 +627,6 @@ void init_triton_llvm(py::module &&m) {
   m.attr("OPTIMIZE_O1") = llvm::OptimizationLevel::O1;
   m.attr("OPTIMIZE_O2") = llvm::OptimizationLevel::O2;
   m.attr("OPTIMIZE_O3") = llvm::OptimizationLevel::O3;
-  m.attr("OPTIMIZE_Os") = llvm::OptimizationLevel::Os;
-  m.attr("OPTIMIZE_Oz") = llvm::OptimizationLevel::Oz;
 
   m.def(
       "to_module",
@@ -517,22 +662,18 @@ void init_triton_llvm(py::module &&m) {
       "optimize_module",
       [](llvm::Module *mod, const llvm::OptimizationLevel &opt,
          std::string arch, std::string features, std::vector<std::string> flags,
-         bool enable_fp_fusion) {
+         bool enable_fp_fusion, bool disable_slp_vectorizer,
+         bool disable_vector_combine) {
         if (mlir::triton::tools::getBoolEnv("DISABLE_LLVM_OPT"))
           return;
         // Check to see if we are passing a list of flags to disable
         // optimizations.
         auto flagList = mlir::triton::tools::getStrEnv("DISABLE_LLVM_OPT");
         if (!flagList.empty()) {
-          auto options = llvm::cl::getRegisteredOptions();
           llvm::SmallVector<StringRef, 3> split;
           StringRef(flagList.c_str()).split(split, ',');
-          for (auto flag : split) {
-            auto optIt = options.find(flag);
-            if (optIt != options.end()) {
-              auto optPtr = static_cast<llvm::cl::opt<bool> *>(optIt->second);
-              *optPtr = true;
-            }
+          for (const auto &flag : split) {
+            setLLVMOption<bool>(flag.str(), true);
           }
         }
         using namespace llvm;
@@ -553,16 +694,24 @@ void init_triton_llvm(py::module &&m) {
         PassInstrumentationCallbacks passInstrCb;
         StandardInstrumentations standardInstr(mod->getContext(),
                                                /*DebugLogging*/ true);
-        if (mlir::triton::tools::getBoolEnv("LLVM_IR_ENABLE_DUMP")) {
-          auto optMap = llvm::cl::getRegisteredOptions();
-          auto optIt = optMap.find("print-after-all");
-          if (optIt != optMap.end()) {
-            auto optPtr = static_cast<llvm::cl::opt<bool> *>(optIt->second);
-            *optPtr = true;
-          }
-          standardInstr.registerCallbacks(passInstrCb, &mam);
-          instrCbPtr = &passInstrCb;
+        bool enablePassInstrumentation = false;
+        if (disable_vector_combine) {
+          // VectorCombinePass::name() returns the C++ class name, not the
+          // registry name "vector-combine".
+          const StringRef kVectorCombinePassName = "VectorCombinePass";
+          passInstrCb.registerShouldRunOptionalPassCallback(
+              [kVectorCombinePassName](StringRef passName, Any) {
+                return passName != kVectorCombinePassName;
+              });
+          enablePassInstrumentation = true;
         }
+        if (mlir::triton::tools::getBoolEnv("LLVM_IR_ENABLE_DUMP")) {
+          setLLVMOption<bool>("print-after-all", true);
+          standardInstr.registerCallbacks(passInstrCb, &mam);
+          enablePassInstrumentation = true;
+        }
+        if (enablePassInstrumentation)
+          instrCbPtr = &passInstrCb;
 
         PipelineTuningOptions tuningOptions;
         tuningOptions.LoopUnrolling = true;
@@ -574,7 +723,7 @@ void init_triton_llvm(py::module &&m) {
         // applies some scheduling that helps performance in some cases. We
         // should work on using NVPTX target instead and address the performance
         // regressions with some scheduling solution.
-        tuningOptions.SLPVectorization = true;
+        tuningOptions.SLPVectorization = !disable_slp_vectorizer;
 
         std::string pluginFile =
             mlir::triton::tools::getStrEnv("LLVM_PASS_PLUGIN_PATH");
@@ -640,13 +789,16 @@ void init_triton_llvm(py::module &&m) {
       py::arg("arch") = "", py::arg("features") = "",
       py::arg("flags") = std::vector<std::string>{},
       py::arg("enable_fp_fusion") = false,
+      py::arg("disable_slp_vectorizer") = false,
+      py::arg("disable_vector_combine") = false,
       py::call_guard<py::gil_scoped_release>());
 
   m.def(
       "translate_to_asm",
       [](std::string llvmIR, std::string triple, std::string proc,
          std::string features, std::vector<std::string> flags,
-         bool enable_fp_fusion, bool isObject) -> py::object {
+         bool enable_fp_fusion, bool isObject,
+         bool canonicalizeGEP) -> py::object {
         std::string obj;
         {
           // when allow_threads goes out of scope, gil will be released
@@ -663,8 +815,9 @@ void init_triton_llvm(py::module &&m) {
                 "failed to parse IR: " + error.getMessage() +
                 "lineno: " + std::to_string(error.getLineNo()));
           }
-          obj = translateLLVMIRToASM(*module, triple, proc, features, flags,
-                                     enable_fp_fusion, isObject);
+          obj =
+              translateLLVMIRToASM(*module, triple, proc, features, flags,
+                                   enable_fp_fusion, isObject, canonicalizeGEP);
         }
         if (isObject)
           return py::bytes(obj);
@@ -722,6 +875,28 @@ void init_triton_llvm(py::module &&m) {
       },
       ret::take_ownership);
 
+  m.def(
+      "translate_mir_to_asm",
+      [](std::string mirPath, std::string triple, std::string proc,
+         std::string features, std::vector<std::string> flags,
+         bool enable_fp_fusion, bool isObject,
+         bool enableMISched) -> py::object {
+        std::string result;
+        {
+          py::gil_scoped_release allow_threads;
+          result = translateMIRToASM(mirPath, triple, proc, features, flags,
+                                     enable_fp_fusion, isObject, enableMISched);
+        }
+        if (isObject)
+          return py::bytes(result);
+        else
+          return py::str(result);
+      },
+      py::arg("mirPath"), py::arg("triple"), py::arg("proc"),
+      py::arg("features"), py::arg("flags"), py::arg("enable_fp_fusion"),
+      py::arg("isObject"), py::arg("enableMISched") = false,
+      ret::take_ownership);
+
   m.def("init_targets", []() {
     static std::once_flag init_flag;
     std::call_once(init_flag, []() {
@@ -731,6 +906,11 @@ void init_triton_llvm(py::module &&m) {
       llvm::InitializeAllAsmParsers();
       llvm::InitializeAllAsmPrinters();
     });
+    // Disable LLVM's internal parallelism. Triton kernels produce small LLVM
+    // modules where pass-level parallelism is not beneficial, and LLVM's global
+    // thread pool is not fork-safe: a forked child inherits the pool's state
+    // but not its threads, causing SIGABRT on use or cleanup.
+    llvm::parallel::strategy = llvm::hardware_concurrency(1);
   });
 
   m.def("link_extern_libs", [](llvm::Module *dstMod,
@@ -773,7 +953,7 @@ void init_triton_llvm(py::module &&m) {
   });
 }
 
-void triton_stacktrace_signal_handler(void *) {
+static void triton_stacktrace_signal_handler(void *) {
   llvm::sys::PrintStackTrace(llvm::errs());
   raise(SIGABRT);
 }

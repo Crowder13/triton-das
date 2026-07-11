@@ -4,7 +4,6 @@
 #include "TritonAMDGPUTransforms/Passes.h"
 #include "TritonHCU/WaitCntHCUUtility.h"
 #include "TritonHCU/Passes.h"
-#include "third_party/amd/lib/TritonAMDGPUToLLVM/TargetInfo.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Target/LLVMIR/Dialect/ROCDL/ROCDLToLLVMIRTranslation.h"
 #include "passes.h"
@@ -13,6 +12,7 @@
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/Module.h"
 #include "llvm/TargetParser/TargetParser.h"
+#include "llvm/TargetParser/AMDGPUTargetParser.h"
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 

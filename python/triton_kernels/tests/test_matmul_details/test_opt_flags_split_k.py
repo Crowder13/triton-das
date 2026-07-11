@@ -5,15 +5,16 @@ import types
 
 import torch
 
-import triton_kernels.matmul_ogs_details.opt_flags as opt_flags
-
+import triton_kernels.matmul_details.opt_flags as opt_flags
+from triton_kernels.matmul import FusedActivation, PrecisionConfig, init_allocation
+from triton_kernels.tensor_details.dtype import BF16, FP16, FP32
 
 class _DummyPrecisionConfig:
     def __init__(self):
-        self.weight_scale = None
+        self.b_mx_scale = None
         self.max_num_imprecise_acc = None
-        self.act_scale = None
-        self.out_scale = None
+        self.a_mx_scale = None
+        self.c_mx_scale = None
         self.enforce_bitwise_invariance = False
 
 
@@ -23,6 +24,7 @@ def _stub_cuda_props(*_args, **_kwargs):
 
 def setup_amd(monkeypatch):
     monkeypatch.setattr(opt_flags, "get_cdna_version", lambda: 3)
+    monkeypatch.setattr(opt_flags, "get_rdna_version", lambda: -1)
     monkeypatch.setattr(opt_flags.torch.cuda, "get_device_properties", _stub_cuda_props)
     monkeypatch.setattr(
         opt_flags.opt_flags_amd,
@@ -30,7 +32,7 @@ def setup_amd(monkeypatch):
         lambda *args, **kwargs: (64, 32),
     )
 
-    fake_target = types.SimpleNamespace(backend="hip")
+    fake_target = types.SimpleNamespace(backend="hip", arch=0)
     monkeypatch.setattr(
         "triton.runtime.driver.active.get_current_target",
         lambda: fake_target,
@@ -68,10 +70,10 @@ def setup_nvidia(monkeypatch):
     monkeypatch.setattr(
         opt_flags.opt_flags_nvidia,
         "compute_num_warps",
-        lambda block_m, block_n, is_persistent, precision_config: 4,
+        lambda block_m, block_n, is_persistent, precision_config, constraints: 4,
     )
 
-    fake_target = types.SimpleNamespace(backend="cuda")
+    fake_target = types.SimpleNamespace(backend="cuda", arch=100)
     monkeypatch.setattr(
         "triton.runtime.driver.active.get_current_target",
         lambda: fake_target,
@@ -83,9 +85,9 @@ def test_make_default_opt_flags_amd_split_k_constraint(monkeypatch):
 
     precision_config = _DummyPrecisionConfig()
     flags = opt_flags.make_default_opt_flags_amd(
-        torch.float16,
-        torch.float16,
-        torch.float16,
+        FP16,
+        FP16,
+        FP16,
         precision_config,
         2,
         128,
@@ -125,14 +127,53 @@ def test_make_default_opt_flags_nvidia_split_k_constraint(monkeypatch):
         False,
         False,
         {"split_k": 3},
+        torch.float32,
     )
 
     assert flags.split_k == 3
 
+
+def test_split_k_uses_intermediate_out_dtype(monkeypatch):
+    setup_nvidia(monkeypatch)
+
+    x = torch.empty((7, 11), dtype=torch.bfloat16)
+    w = torch.empty((11, 13), dtype=torch.bfloat16)
+    seen = {}
+
+    def capture_num_stages(*args, **kwargs):
+        seen["out_dtype"] = args[5]
+        return 2
+
+    monkeypatch.setattr(opt_flags.opt_flags_nvidia, "compute_num_stages", capture_num_stages)
+
+    cases = [
+        (PrecisionConfig(), torch.float32, FP32),
+        (
+            PrecisionConfig(intermediate_out_dtype=torch.bfloat16),
+            torch.bfloat16,
+            BF16,
+        ),
+    ]
+    for precision_config, scratch_dtype, opt_dtype in cases:
+        allocation = init_allocation(
+            x, w, precision_config, FusedActivation(), None, None, 1, 1,
+            types.SimpleNamespace(split_k=3), scratch_dtype,
+        )
+        assert allocation.scratchpads["matmul"] == ((3, 1, 7, 13), scratch_dtype)
+
+        opt_flags.make_default_opt_flags_nvidia(
+            torch.float16, torch.float16, torch.float16, _DummyPrecisionConfig(),
+            4, 256, 128, 64, None, False, False, False, 0, False, False,
+            {"split_k": 3, "epilogue_subtile": 1},
+            scratch_dtype,
+        )
+        assert seen["out_dtype"] == opt_dtype
+
+
 def test_max_allowable_mn_and_split_k_constraints(monkeypatch):
     setup_nvidia(monkeypatch)
 
-    opt_flags._opt_flags = None
+    opt_flags.reset_opt_flags()
     opt_flags.reset_opt_flags_constraints()
     opt_flags.update_opt_flags_constraints(
         {
@@ -158,6 +199,7 @@ def test_max_allowable_mn_and_split_k_constraints(monkeypatch):
                     0,
                     False,
                     None,
+                    torch.float32,
                 )
 
 def test_max_allowable_mn(monkeypatch):
@@ -166,7 +208,7 @@ def test_max_allowable_mn(monkeypatch):
     batch_size, m, n, k = 1, 256, 256, 256
 
     def get_flags(split_k, max_mn):
-        opt_flags._opt_flags = None
+        opt_flags.reset_opt_flags()
         opt_flags.reset_opt_flags_constraints()
         opt_flags.update_opt_flags_constraints(
             {
@@ -190,6 +232,7 @@ def test_max_allowable_mn(monkeypatch):
             0,
             False,
             None,
+            torch.float32,
         )
 
     split_k = 6

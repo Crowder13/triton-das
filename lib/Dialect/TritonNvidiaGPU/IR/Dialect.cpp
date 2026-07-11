@@ -24,7 +24,7 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/TritonGPUInterfaces.h"
-#include "triton/Tools/Sys/GetEnv.hpp"
+#include "triton/Tools/Sys/GetEnv.h"
 
 #include <numeric>
 
@@ -49,7 +49,22 @@ namespace mlir {
 namespace triton {
 namespace nvidia_gpu {
 
-static constexpr int numTmemRows = 128;
+namespace {
+
+FailureOr<gpu::CGAEncodingAttr> parseCGALayoutRankTwo(AsmParser &parser) {
+  Attribute attr;
+  if (parser.parseAttribute(attr).failed())
+    return failure();
+  if (auto cgaAttr = gpu::parseCGAAttr(parser, attr, /*rank=*/2))
+    return *cgaAttr;
+  return failure();
+}
+
+void printCGALayoutRankTwo(AsmPrinter &printer, gpu::CGAEncodingAttr cgaAttr) {
+  gpu::printCGAAttr(printer, cgaAttr);
+}
+
+} // namespace
 
 TMemAllocation getTmemAllocSizes(MemDescType memDescType) {
   auto *ctx = memDescType.getContext();
@@ -69,21 +84,28 @@ TMemAllocation getTmemAllocSizes(MemDescType memDescType) {
   if (ll.getBasis(kRow, llvm::Log2_32(16)) == ArrayRef{0, 0}) {
     nRow /= 2;
   }
-
-  // Hack: We should represent this in the LL. Remove the block dimension
-  if (auto tmemEnc =
-          dyn_cast<TensorMemoryEncodingAttr>(memDescType.getEncoding())) {
-    nCol /= tmemEnc.getCTASplitM() * tmemEnc.getCTASplitN();
-  } else if (auto tmemScaleEnc = dyn_cast<TensorMemoryScalesEncodingAttr>(
-                 memDescType.getEncoding())) {
-    nCol /= tmemScaleEnc.getCTASplitM() * tmemScaleEnc.getCTASplitN();
-  }
   // If multibuffering is present, we need to allocate more cols
   if (memDescType.getRank() > 2) {
     assert(memDescType.getRank() == 3);
     nCol *= memDescType.getDimSize(0);
   }
   return {nRow, nCol};
+}
+
+uint32_t getTMemSubSliceOffset(MemDescType memDescType, int32_t nOffset) {
+  auto llInv = toLinearLayout(memDescType).pseudoinvert();
+  auto dimNames = llvm::to_vector(llInv.getInDimNames());
+  SmallVector<std::pair<StringAttr, int32_t>> logicalOffsets;
+  logicalOffsets.reserve(dimNames.size());
+  for (auto dim : dimNames)
+    logicalOffsets.push_back({dim, 0});
+  logicalOffsets.back().second = nOffset;
+
+  auto rowCol = llInv.apply(logicalOffsets);
+  uint32_t bitwidth = memDescType.getElementTypeBitWidth();
+  uint32_t offsetRow = rowCol[0].second;
+  uint32_t offsetCol = rowCol[1].second * bitwidth / 32;
+  return offsetCol | offsetRow << 16;
 }
 
 LinearLayout getTileLayout(MLIRContext *ctx, TMemAccessAtom atom, bool unpacked,
@@ -108,7 +130,7 @@ LinearLayout getTileLayout(MLIRContext *ctx, TMemAccessAtom atom, bool unpacked,
     LinearLayout::BasesT bases;
     bases[kLane] = std::vector<std::vector<int32_t>>{
         {8, 0}, {0, 1}, {1, 0}, {2, 0}, {4, 0}};
-    tile *= LinearLayout(bases, {kRow, kCol});
+    tile *= LinearLayout(std::move(bases), {kRow, kCol});
   } else if (atom == TMemAccessAtom::I16x128b) {
     tile *= LinearLayout::identity1D(4, kLane, kCol) *
             LinearLayout::identity1D(8, kLane, kRow) *
@@ -126,38 +148,18 @@ LinearLayout getTileLayout(MLIRContext *ctx, TMemAccessAtom atom, bool unpacked,
     auto bases = tile.getBases();
     bases[kWarp].push_back({32, 0});
     bases[kWarp].push_back({64, 0});
-    tile = LinearLayout(bases, {{kRow, 128}, {kCol, nCol}}, false);
+    tile = LinearLayout(std::move(bases), {{kRow, 128}, {kCol, nCol}}, false);
   }
   return tile;
 }
 
-static std::optional<LinearLayout> getDistributedLayoutForTmemLdSt(
-    const LinearLayout &ll, TMemAccessAtom atom, unsigned numWarps,
-    int bitwidth,
-    std::optional<gpu::CTAEncodingAttr> ctaLayout = std::nullopt) {
+static std::optional<LinearLayout>
+getDistributedLayoutForTmemLdSt(const LinearLayout &ll, TMemAccessAtom atom,
+                                unsigned numWarps, int bitwidth) {
   auto dims = to_vector(ll.getOutDimNames());
   assert(dims.size() == 2);
   auto rowColDims = to_vector(ll.getInDimNames());
   auto *ctx = dims[0].getContext();
-  // Add block dimension
-  if (ctaLayout) {
-    // Get CTALayout without broadcasting to divide the ll
-    // as the TMEM layout does not reflect CTA broadcasting
-    auto cgaShape = to_vector(ctaLayout->getLinearLayout().getOutDimSizes());
-    auto kBlock = StringAttr::get(ctx, "block");
-    // The cta order in TMEM is always [0, 1]
-    auto ctaCol =
-        LinearLayout::identity1D(cgaShape[0], rowColDims[1], dims[0]) *
-        LinearLayout::identity1D(cgaShape[1], rowColDims[1], dims[1]);
-    auto quot = divideRight(ll, ctaCol);
-    assert(quot.has_value());
-    auto maybeRet =
-        getDistributedLayoutForTmemLdSt(*quot, atom, numWarps, bitwidth);
-    if (!maybeRet)
-      return maybeRet;
-    // Add the full ctaBlock layout (with broadcasting)
-    return *maybeRet * ctaLayout->getLinearLayout();
-  }
   // This code is dual to the one in lowerTMemLdSt
   if (bitwidth != 32) {
     // TODO move this to a helper function
@@ -204,7 +206,9 @@ static std::optional<LinearLayout> getDistributedLayoutForTmemLdSt(
       // Software padding with just one column
       return getDistributedLayoutForTmemLdSt(ll, atom, numWarps, 32);
     } else {
-      assert(false && "Should not happen");
+      // This can fail for fp4_padded layouts as we don't support implicit
+      // padding and unpadding upon load yet.
+      return std::nullopt;
     }
   }
   // getTileLayout returns the layout for a bitwidth of 32
@@ -226,6 +230,7 @@ static std::optional<LinearLayout> getDistributedLayoutForTmemLdSt(
   auto kReg = StringAttr::get(ctx, "register");
   auto kLane = StringAttr::get(ctx, "lane");
   auto kWarp = StringAttr::get(ctx, "warp");
+  auto kBlock = StringAttr::get(ctx, "block");
   bool instr32Rows = atom == TMemAccessAtom::I32x32b;
   bool layout16Rows =
       ll.getBasis(rowColDims[0], llvm::Log2_32(16)) == ArrayRef{0, 0};
@@ -237,8 +242,10 @@ static std::optional<LinearLayout> getDistributedLayoutForTmemLdSt(
   // In less fancy words, we look for the `comp` layout not to have any zero
   // basis as that would disallow the resulting layout to be left-divisible by
   // the tile
-  auto comp =
-      tile.compose(ll).sublayout({kReg, kLane}, to_vector(ll.getOutDimNames()));
+  auto trivialBlock = LinearLayout::identity1D(1, kBlock, kBlock);
+  auto comp = (tile * trivialBlock)
+                  .compose(ll)
+                  .sublayout({kReg, kLane}, to_vector(ll.getOutDimNames()));
   if (instr32Rows) {
     // We will use 16x32bx2 instruction for lane=16 so we remove the last lane
     // basis
@@ -290,12 +297,15 @@ static std::optional<LinearLayout> getDistributedLayoutForTmemLdSt(
   if (row16) {
     bases[row16].push_back({16, 0});
   }
-  tile = LinearLayout(bases,
+  tile = LinearLayout(std::move(bases),
                       {{rowColDims[0], 128},
                        {rowColDims[1], tile.getOutDimSize(rowColDims[1])}},
                       false);
   tile *= LinearLayout::identity1D(warpsToTile, kWarp, rowColDims[1]);
   tile *= LinearLayout::zeros1D(warpBroadcast, kWarp, rowColDims[1]);
+  // Add CTAs as a trivial map
+  auto nCTAs = ll.getInDimSize(kBlock);
+  tile *= LinearLayout::identity1D(nCTAs, kBlock, kBlock);
   assert(tile.getOutDimSize(rowColDims[1]) == ll.getInDimSize(rowColDims[1]));
 
   auto ret = tile.compose(ll);
@@ -304,8 +314,7 @@ static std::optional<LinearLayout> getDistributedLayoutForTmemLdSt(
 
 std::optional<LinearLayout>
 getDistributedLayoutForTmemLdSt(gpu::MemDescType memType, TMemAccessAtom atom,
-                                unsigned numWarps,
-                                gpu::CTAEncodingAttr ctaLayout) {
+                                unsigned numWarps) {
   assert(memType.getMemorySpace() ==
          TensorMemorySpaceAttr::get(memType.getContext()));
   assert(numWarps >= 4 && llvm::isPowerOf2_32(numWarps) &&
@@ -314,27 +323,16 @@ getDistributedLayoutForTmemLdSt(gpu::MemDescType memType, TMemAccessAtom atom,
          "This layout is inferred sometimes for the 32x32b atom");
   auto ll = toLinearLayout(memType.getShape(), memType.getEncoding());
   auto bitwidth = memType.getElementTypeBitWidth();
-  return getDistributedLayoutForTmemLdSt(ll, atom, numWarps, bitwidth,
-                                         ctaLayout);
+  return getDistributedLayoutForTmemLdSt(ll, atom, numWarps, bitwidth);
 }
 
-DistributedEncodingTrait
-getDefaultLayoutForTmemLdSt(gpu::MemDescType memType, unsigned numWarps,
-                            gpu::CTAEncodingAttr ctaLayout) {
+DistributedEncodingTrait getDefaultLayoutForTmemLdSt(gpu::MemDescType memType,
+                                                     unsigned numWarps) {
   auto *ctx = memType.getContext();
-  bool prefer16x256 =
-      triton::tools::getBoolEnv("TRITON_PREFER_TMEM_16x256_LAYOUT");
-  if (prefer16x256) {
-    auto layout = getDistributedLayoutForTmemLdSt(
-        memType, TMemAccessAtom::I16x256b, numWarps, ctaLayout);
-    if (layout) {
-      return LinearEncodingAttr::get(ctx, *layout);
-    }
-  }
   auto layout = getDistributedLayoutForTmemLdSt(
-      memType, TMemAccessAtom::I32x32b, numWarps, ctaLayout);
+      memType, TMemAccessAtom::I32x32b, numWarps);
   assert(layout);
-  return LinearEncodingAttr::get(ctx, *layout);
+  return LinearEncodingAttr::get(ctx, std::move(*layout));
 }
 
 std::optional<DistributedEncodingTrait>
@@ -343,12 +341,11 @@ getTmemLoadLayoutSplitLongM(RankedTensorType tensorType, MemDescType memType,
   if (numWarps != 8)
     return std::nullopt;
 
-  auto ctaLayout = getCTALayout(tensorType.getEncoding());
   std::optional<LinearLayout> layout = getDistributedLayoutForTmemLdSt(
-      memType, TMemAccessAtom::I32x32b, numWarps, ctaLayout);
+      memType, TMemAccessAtom::I32x32b, numWarps);
   if (!layout)
     return std::nullopt;
-  auto ret = *layout;
+  auto ret = std::move(*layout);
 
   // Optimisation for reductions:
   // We can map lane=16 to any dimension, and it will be lowered to 32x16bx2.
@@ -375,7 +372,7 @@ getTmemLoadLayoutSplitLongM(RankedTensorType tensorType, MemDescType memType,
       std::swap(bases[kWarp][2], bases[kLane][4]);
       return LinearEncodingAttr::get(
           tensorType.getContext(),
-          LinearLayout(bases, ret.getOutDims(), ret.isSurjective()));
+          LinearLayout(std::move(bases), ret.getOutDims(), ret.isSurjective()));
     }
   }
   return std::nullopt;
@@ -386,15 +383,13 @@ getTmemCompatibleLayouts(Operation *op, RankedTensorType tensorType,
                          MemDescType memType) {
   int numWarps = lookupNumWarps(op);
   assert(numWarps % 4 == 0);
-  auto ctaLayout = getCTALayout(tensorType.getEncoding());
   SmallVector<DistributedEncodingTrait> layouts;
   for (auto atom : {TMemAccessAtom::I32x32b, TMemAccessAtom::I16x256b,
                     TMemAccessAtom::I16x128b, TMemAccessAtom::I16x64b}) {
-    auto ll =
-        getDistributedLayoutForTmemLdSt(memType, atom, numWarps, ctaLayout);
+    auto ll = getDistributedLayoutForTmemLdSt(memType, atom, numWarps);
     if (ll) {
-      layouts.push_back(
-          LinearEncodingAttr::get(tensorType.getContext(), ll.value()));
+      layouts.push_back(LinearEncodingAttr::get(tensorType.getContext(),
+                                                std::move(ll.value())));
     }
   }
   // Small hack until we generalise isDistributedLayoutTMemCompatible
@@ -413,15 +408,21 @@ bool isDistributedLayoutTMemCompatible(Operation *op,
   return succeeded(computeTMemLdStEncodingInfo(tensorType, memType, maxnreg));
 }
 
-LogicalResult
-TensorMemoryEncodingAttr::verify(function_ref<InFlightDiagnostic()> emitError,
-                                 unsigned blockM, unsigned blockN,
-                                 unsigned colStride, unsigned CTASplitM,
-                                 unsigned CTASplitN, bool) {
-  if (!(CTASplitM >= 1 && CTASplitN >= 1 && llvm::isPowerOf2_32(CTASplitM) &&
-        llvm::isPowerOf2_32(CTASplitN))) {
-    return emitError()
-           << "CTASplitM and CTASplitN must be greater than 0 and a power of 2";
+LogicalResult TensorMemoryEncodingAttr::verify(
+    function_ref<InFlightDiagnostic()> emitError, unsigned blockM,
+    unsigned blockN, unsigned colStride, gpu::CGAEncodingAttr cgaLayout,
+    bool twoCTAs, bool fp4Padded) {
+  if (cgaLayout.getRank() != 2) {
+    return emitError() << "CGALayout must have rank 2";
+  }
+  if (twoCTAs) {
+    auto kBlock = StringAttr::get(cgaLayout.getContext(), "block");
+    auto cgaLL = cgaLayout.getLinearLayout();
+    if (cgaLL.getBasis(kBlock, 0) != ArrayRef{1, 0}) {
+      return emitError()
+             << "twoCTAs layout requires the first CGALayout block basis to "
+                "be [1, 0]";
+    }
   }
   if (blockM != 64 && blockM != 128) {
     return emitError() << "blockM must be 64 or 128 but got " << blockM;
@@ -436,6 +437,20 @@ TensorMemoryEncodingAttr::verify(function_ref<InFlightDiagnostic()> emitError,
   if (!(colStride == 1 || colStride == 2 || colStride == 4)) {
     return emitError() << "colStride must be 1, 2, or 4 but got "
                        << "but got " << colStride;
+  }
+  if (fp4Padded && colStride != 1) {
+    return emitError() << "fp4Padded tensor memory layout requires colStride "
+                          "1 but got "
+                       << colStride;
+  }
+  return success();
+}
+
+LogicalResult TensorMemoryScalesEncodingAttr::verify(
+    function_ref<InFlightDiagnostic()> emitError,
+    gpu::CGAEncodingAttr cgaLayout) {
+  if (cgaLayout.getRank() != 2) {
+    return emitError() << "CGALayout must have rank 2";
   }
   return success();
 }
@@ -464,12 +479,110 @@ LogicalResult impl::verifyMMAv5Op(Operation *op) {
 // Attribute methods
 //===----------------------------------------------------------------------===//
 #define GET_ATTRDEF_CLASSES
+#include "triton/Dialect/TritonNvidiaGPU/IR/OpsEnums.cpp.inc"
 #include "triton/Dialect/TritonNvidiaGPU/IR/TritonNvidiaGPUAttrDefs.cpp.inc"
+
+//===----------------------------------------------------------------------===//
+// Type methods
+//===----------------------------------------------------------------------===//
+#define GET_TYPEDEF_CLASSES
+#include "triton/Dialect/TritonNvidiaGPU/IR/Types.cpp.inc"
+
+//===----------------------------------------------------------------------===//
+// TensorDescIm2ColType Printer/Parser
+//===----------------------------------------------------------------------===//
+// Format: !ttng.tensordesc_im2col<64x128xf16>
+//         !ttng.tensordesc_im2col<64x128xf16, #shared>
+Type TensorDescIm2ColType::parse(AsmParser &parser) {
+  if (failed(parser.parseLess()))
+    return Type();
+
+  SmallVector<int64_t> shape;
+  if (failed(parser.parseDimensionList(shape, /*allowDynamic=*/false)))
+    return Type();
+
+  Type elementType;
+  if (failed(parser.parseType(elementType)))
+    return Type();
+
+  Attribute sharedLayout;
+  if (succeeded(parser.parseOptionalComma())) {
+    if (failed(parser.parseAttribute(sharedLayout)))
+      return Type();
+  }
+
+  if (failed(parser.parseGreater()))
+    return Type();
+
+  Location loc = parser.getEncodedSourceLoc(parser.getCurrentLocation());
+  return TensorDescIm2ColType::getChecked(loc, parser.getContext(), shape,
+                                          elementType, sharedLayout);
+}
+
+void TensorDescIm2ColType::print(AsmPrinter &printer) const {
+  printer << "<";
+  for (auto dim : getShape())
+    printer << dim << "x";
+  printer << getElementType();
+  if (getSharedLayout())
+    printer << ", " << getSharedLayout();
+  printer << ">";
+}
+
+//===----------------------------------------------------------------------===//
+// TensorDescIm2ColType Verifier
+//===----------------------------------------------------------------------===//
+LogicalResult
+TensorDescIm2ColType::verify(function_ref<InFlightDiagnostic()> emitError,
+                             ArrayRef<int64_t> shape, Type elementType,
+                             Attribute sharedLayout) {
+  if (shape.size() != 2) {
+    return emitError()
+           << "TensorDescIm2ColType requires rank-2 shape, got rank "
+           << shape.size();
+  }
+  return success();
+}
+
+namespace {
+//===----------------------------------------------------------------------===//
+// Verify Tensor/MemDesc Layout Interface
+//===----------------------------------------------------------------------===//
+class TritonNvidiaGPUVerifyTensorLayoutInterface
+    : public triton::DialectVerifyTensorLayoutInterface {
+public:
+  using DialectVerifyTensorLayoutInterface::DialectVerifyTensorLayoutInterface;
+
+  LogicalResult verifyTensorLayout(
+      Attribute layout, RankedTensorType rankedTy, Operation *op,
+      function_ref<InFlightDiagnostic()> makeErr) const override {
+    Dialect *dialect =
+        op->getContext()->getOrLoadDialect<triton::gpu::TritonGPUDialect>();
+    auto *verifyLayoutInterface =
+        dyn_cast<triton::DialectVerifyTensorLayoutInterface>(dialect);
+    if (!verifyLayoutInterface)
+      return makeErr() << "Could not access TritonGPU layout verifier.";
+    return verifyLayoutInterface->verifyTensorLayout(layout, rankedTy, op,
+                                                     makeErr);
+  }
+
+  LogicalResult verifyMemDescLayout(
+      Attribute layout, Type type, Operation *op,
+      function_ref<InFlightDiagnostic()> makeErr) const override {
+    Dialect *dialect =
+        op->getContext()->getOrLoadDialect<triton::gpu::TritonGPUDialect>();
+    auto *verifyLayoutInterface =
+        dyn_cast<triton::DialectVerifyTensorLayoutInterface>(dialect);
+    if (!verifyLayoutInterface)
+      return makeErr() << "Could not access TritonGPU layout verifier.";
+    return verifyLayoutInterface->verifyMemDescLayout(layout, type, op,
+                                                      makeErr);
+  }
+};
 
 //===----------------------------------------------------------------------===//
 // ASM Interface (i.e.: alias)
 //===----------------------------------------------------------------------===//
-namespace {
 class TritonGPUOpAsmInterface : public OpAsmDialectInterface {
 public:
   using OpAsmDialectInterface::OpAsmDialectInterface;
@@ -499,6 +612,11 @@ void TritonNvidiaGPUDialect::initialize() {
 #define GET_OP_LIST
 #include "triton/Dialect/TritonNvidiaGPU/IR/Ops.cpp.inc"
       >();
+  addTypes<
+#define GET_TYPEDEF_LIST
+#include "triton/Dialect/TritonNvidiaGPU/IR/Types.cpp.inc"
+      >();
+  addInterfaces<TritonNvidiaGPUVerifyTensorLayoutInterface>();
   addInterfaces<TritonGPUOpAsmInterface>();
   addInterfaces<TritonInlinerInterface>();
 }

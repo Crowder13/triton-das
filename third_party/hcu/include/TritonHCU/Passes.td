@@ -41,8 +41,9 @@ def TritonHCUMlsLowering: Pass<"tritonhcu-mls-lowering", "mlir::ModuleOp"> {
   let dependentDialects = ["mlir::triton::amdgpu::TritonAMDGPUDialect"];
 }
 
+// HCU wasp LLVM lowering.
 def HCUConvertWarpSpecializeToLLVM : Pass<"triton-hcu-convert-warp-specialize-to-llvm", "mlir::ModuleOp"> {
-  let summary = "lower `ttg.warp_specialize` to LLVM";
+  let summary = "lower `ttg.warp_specialize` to LLVM (HCU)";
   let constructor = "mlir::triton::createHCUConvertWarpSpecializeToLLVM(\"\", 4, 8, true, 32, 32, 32)";
   let dependentDialects = ["mlir::LLVM::LLVMDialect", "mlir::ROCDL::ROCDLDialect", "mlir::triton::amdgpu::TritonAMDGPUDialect"];
   let options = [

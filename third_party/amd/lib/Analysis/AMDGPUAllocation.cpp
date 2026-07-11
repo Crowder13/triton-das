@@ -6,150 +6,28 @@
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
+#include "triton/Dialect/TritonInstrument/IR/ConSanConstants.h"
 
 #include "third_party/amd/include/Dialect/TritonAMDGPU/Utility/CommonUtils.h"
 
 namespace mlir::triton::AMD {
 
-// Max shmem instruction in bits
-constexpr int kMaxShmemVecBitLength = 128;
-
-unsigned getNumScratchElemsPaddedCvt(RankedTensorType srcTy,
-                                     RankedTensorType dstTy) {
-  auto scratchConfig = getScratchConfigForCvt(srcTy, dstTy);
-  return getNumScratchElements(scratchConfig.paddedRepShape);
-}
-
-static int32_t getMaxPreferredScratchBytes(Operation *op) {
-  auto mod = op->getParentOfType<ModuleOp>();
-  if (!mod)
-    return 0;
-  auto target = mod->getAttrOfType<StringAttr>(gpu::AttrTargetName);
-  if (!target)
-    return 0;
-  auto arch = target.strref();
-  if (!arch.consume_front("hip:"))
-    return 0;
-  if (arch == "gfx1250")
-    return 320 * 1024;
-  if (arch == "gfx946" || arch == "gfx950")
-    return 160 * 1024;
-  return 64 * 1024;
-}
-
-SmallVector<unsigned> getRepShapeForCvt(RankedTensorType srcTy,
-                                        RankedTensorType dstTy) {
-  Attribute srcLayout = srcTy.getEncoding();
-  Attribute dstLayout = dstTy.getEncoding();
-
-  if (!cvtNeedsSharedMemory(srcTy, dstTy)) {
-    return {};
-  }
-
-  if (shouldUseDistSmem(srcLayout, dstLayout)) {
-    // TODO: padding to avoid bank conflicts
-    return convertType<unsigned, int64_t>(gpu::getShapePerCTA(srcTy));
-  }
-
-  assert(srcLayout && dstLayout && "Unexpected layout in getRepShapeForCvt()");
-
-  auto srcShapePerCTA = gpu::getShapePerCTA(srcTy);
-  auto dstShapePerCTA = gpu::getShapePerCTA(dstTy);
-  auto srcShapePerCTATile = ::mlir::triton::AMD::getShapePerCTATile(srcTy);
-  auto dstShapePerCTATile = ::mlir::triton::AMD::getShapePerCTATile(dstTy);
-
-  assert(srcTy.getRank() == dstTy.getRank() &&
-         "src and dst must have the same rank");
-
-  unsigned rank = dstTy.getRank();
-  SmallVector<unsigned> repShape(rank);
-  for (unsigned d = 0; d < rank; ++d) {
-    repShape[d] =
-        std::max(std::min<unsigned>(srcShapePerCTA[d], srcShapePerCTATile[d]),
-                 std::min<unsigned>(dstShapePerCTA[d], dstShapePerCTATile[d]));
-  }
-  return repShape;
-}
-
-std::pair<unsigned, unsigned>
-getScratchCvtInOutVecLengths(RankedTensorType srcTy, RankedTensorType dstTy) {
-  Attribute srcLayout = srcTy.getEncoding();
-  Attribute dstLayout = dstTy.getEncoding();
-
-  auto srcLinAttr = gpu::toLinearEncoding(srcTy);
-  auto dstLinAttr = gpu::toLinearEncoding(dstTy);
-  auto inOrd = srcLinAttr.getOrder();
-  auto outOrd = dstLinAttr.getOrder();
-
-  unsigned rank = srcTy.getRank();
-
-  unsigned srcContigPerThread = srcLinAttr.getContigPerThread()[inOrd[0]];
-  unsigned dstContigPerThread = dstLinAttr.getContigPerThread()[outOrd[0]];
-  unsigned innerDim = rank - 1;
-  unsigned inVec = outOrd[0] != innerDim  ? 1
-                   : inOrd[0] != innerDim ? 1
-                                          : srcContigPerThread;
-  unsigned outVec = outOrd[0] != innerDim ? 1 : dstContigPerThread;
-
-  return {inVec, outVec};
-}
-
-ScratchConfig getScratchConfigForCvt(RankedTensorType srcTy,
-                                     RankedTensorType dstTy) {
-  // Initialize vector sizes and stride
-  auto repShape = getRepShapeForCvt(srcTy, dstTy);
-  if (repShape.empty())
-    return ScratchConfig({}, {});
-  ScratchConfig scratchConfig(repShape, repShape);
-  auto rank = repShape.size();
-  Attribute srcLayout = srcTy.getEncoding();
-  Attribute dstLayout = dstTy.getEncoding();
-
-  assert(cvtNeedsSharedMemory(srcTy, dstTy));
-  auto outOrd = gpu::getOrder(dstTy);
-  scratchConfig.order = outOrd;
-
-  std::tie(scratchConfig.inVec, scratchConfig.outVec) =
-      getScratchCvtInOutVecLengths(srcTy, dstTy);
-  // We can't write a longer vector than the shape of shared memory.
-  // This shape might be smaller than the tensor shape in case we decided to
-  // do the conversion in multiple iterations.
-  unsigned contiguousShapeDim = scratchConfig.repShape[scratchConfig.order[0]];
-  scratchConfig.inVec = std::min(scratchConfig.inVec, contiguousShapeDim);
-  scratchConfig.outVec = std::min(scratchConfig.outVec, contiguousShapeDim);
-  // Clamp the vector length to kMaxShmemVecBitLength / element bitwidth as this
-  // is the max vectorisation
-  auto inBitWidth = getBitwidth(srcTy);
-  auto outBitWidth = getBitwidth(dstTy);
-  scratchConfig.inVec =
-      std::min(scratchConfig.inVec, kMaxShmemVecBitLength / inBitWidth);
-  scratchConfig.outVec =
-      std::min(scratchConfig.outVec, kMaxShmemVecBitLength / outBitWidth);
-
-  // No padding is required if the tensor is 1-D, or if all dimensions except
-  // the first accessed dimension have a size of 1.
-  if (rank <= 1 || product(repShape) == repShape[outOrd[0]])
-    return scratchConfig;
-
-  auto paddedSize = std::max(scratchConfig.inVec, scratchConfig.outVec);
-  scratchConfig.paddedRepShape[outOrd[0]] += paddedSize;
-  return scratchConfig;
-}
-
 unsigned getConvertLayoutScratchInBytes(RankedTensorType srcTy,
                                         RankedTensorType dstTy,
-                                        bool usePadding,
-                                        int32_t maxPreferredScratchBytes) {
+                                        TargetInfoBase &targetInfo) {
   if (!cvtNeedsSharedMemory(srcTy, dstTy))
     return 0;
-  unsigned elems = 0;
-  if (usePadding) {
-    elems = getNumScratchElemsPaddedCvt(srcTy, dstTy);
-  } else {
-    elems = getNumScratchElemsSwizzledCvt(srcTy, dstTy,
-                                          maxPreferredScratchBytes);
-  }
-  return elems * getBitwidth(srcTy) / 8;
+  int numBanks = targetInfo.getSharedMemoryBanks();
+  auto srcLayout = gpu::toLinearLayout(srcTy);
+  auto dstLayout = gpu::toLinearLayout(dstTy);
+  auto bitwidth = getBitwidth(srcTy);
+  auto vecBitwidth =
+      triton::gpu::getVecBitwidthLdSt(srcLayout, dstLayout, bitwidth);
+  auto [dstTile, srcTile] = targetInfo.getSharedLdStTiles(vecBitwidth);
+  unsigned elems = getNumScratchElemsSwizzledCvt(
+      srcLayout, dstLayout, bitwidth, numBanks, srcTile, dstTile,
+      targetInfo.getMaxPreferredScratchBytes());
+  return elems * bitwidth / 8;
 }
 
 static unsigned getBufferAtomicScratchSizeInBytes(Operation *op) {
@@ -172,14 +50,47 @@ static unsigned getBufferAtomicScratchSizeInBytes(Operation *op) {
   return elems * std::max<int>(8, elemTy.getIntOrFloatBitWidth()) / 8;
 }
 
-unsigned AMDAllocationAnalysisScratchSizeFn(Operation *op) {
+unsigned AMDAllocationAnalysisScratchSizeFn(Operation *op,
+                                            TargetInfoBase &targetInfo) {
+
+  if (auto reduceOp = dyn_cast<ReduceOp>(op)) {
+    ReduceOpHelper::GetNumScratchElemsFn AMDGetNumScratchElemsFn =
+        [&targetInfo](const triton::LinearLayout &src,
+                      const triton::LinearLayout &dst, unsigned bitwidth) {
+          int numBanks = targetInfo.getSharedMemoryBanks();
+          auto vecBitwidth =
+              triton::gpu::getVecBitwidthLdSt(src, dst, bitwidth);
+          auto [dstTile, srcTile] = targetInfo.getSharedLdStTiles(vecBitwidth);
+          return getNumScratchElemsSwizzledCvt(
+              src, dst, bitwidth, numBanks, srcTile, dstTile,
+              targetInfo.getMaxPreferredScratchBytes());
+        };
+    return ReduceOpHelper(reduceOp).getScratchSizeInBytes(
+        AMDGetNumScratchElemsFn);
+  }
 
   if (auto cvtLayout = dyn_cast<mlir::triton::gpu::ConvertLayoutOp>(op)) {
     auto srcTy = cvtLayout.getSrc().getType();
     auto dstTy = cvtLayout.getType();
-    return getConvertLayoutScratchInBytes(
-        srcTy, dstTy, op->hasAttr(AttrSharedMemPadded),
-        getMaxPreferredScratchBytes(op));
+    return getConvertLayoutScratchInBytes(srcTy, dstTy, targetInfo);
+  }
+
+  if (auto ws = dyn_cast<mlir::triton::gpu::WarpSpecializeOp>(op)) {
+    uint64_t captureSize = 0;
+    // Tightly pack the captures in memory.
+    for (Type type : ws.getPartitionOp().getOperandTypes()) {
+      if (auto descType = dyn_cast<TensorDescType>(type))
+        captureSize +=
+            mlir::triton::amdgpu::getTensorDescNumDwords(descType) * 4;
+      else
+        captureSize += mlir::triton::gpu::getSharedMemorySize(type);
+    }
+    // ConSan adds captures after allocation; reserve space pre-computed by the
+    // common TritonInstrumentPrepareConSanCaptures pass.
+    if (auto extra = ws->getAttrOfType<IntegerAttr>(
+            mlir::triton::instrument::kConSanExtraCaptureBytesAttr))
+      captureSize += extra.getInt();
+    return captureSize;
   }
 
   if (isa<amdgpu::BufferAtomicCASOp, amdgpu::BufferAtomicRMWOp>(op))

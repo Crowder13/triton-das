@@ -35,7 +35,7 @@ static void convertOpTypes(Operation *op, const TypeConverter &typeConverter) {
     Type type = typeConverter.convertType(operand.getType());
     if (type != operand.getType()) {
       operand =
-          b.create<UnrealizedConversionCastOp>(type, operand).getResult(0);
+          UnrealizedConversionCastOp::create(b, b.getLoc(), type, operand).getResult(0);
     }
   }
   op->setOperands(operands);
@@ -45,7 +45,7 @@ static void convertOpTypes(Operation *op, const TypeConverter &typeConverter) {
     for (BlockArgument arg : llvm::to_vector(region.getArguments())) {
       Type type = typeConverter.convertType(arg.getType());
       BlockArgument newArg = region.addArgument(type, arg.getLoc());
-      auto cast = b.create<UnrealizedConversionCastOp>(arg.getType(), newArg);
+      auto cast = UnrealizedConversionCastOp::create(b, b.getLoc(), arg.getType(), newArg);
       arg.replaceAllUsesWith(cast.getResult(0));
       region.eraseArgument(0);
     }
@@ -65,7 +65,7 @@ static void convertOpTypes(Operation *op, const TypeConverter &typeConverter) {
   SmallVector<Value> results;
   for (auto [i, result, type] :
        llvm::enumerate(newOp->getResults(), op->getResultTypes())) {
-    auto cast = b.create<UnrealizedConversionCastOp>(type, result);
+    auto cast = UnrealizedConversionCastOp::create(b, b.getLoc(), type, result);
     op->getResult(i).replaceAllUsesWith(cast.getResult(0));
   }
   op->erase();
@@ -92,9 +92,9 @@ static void createBarrier(TritonLLVMIRRewriter &b, unsigned barIdx,
                           std::optional<unsigned> numWarps) {
   assert(barIdx < 16 && "not enough barriers");
   if (numWarps.has_value()) {
-    b.create<ROCDL::HCUEbarrierSyncOp>(barIdx, numWarps.value());
+    ROCDL::HCUEbarrierSyncOp::create(b, b.getLoc(), barIdx, numWarps.value());
   } else {
-    b.create<ROCDL::HCUEbarrierSyncOp>(barIdx, 0);
+    ROCDL::HCUEbarrierSyncOp::create(b, b.getLoc(), barIdx, 0);
   }
 }
 
@@ -111,7 +111,7 @@ static void rewriteBarrierOp(Operation *op, unsigned barIdx,
 
 static void lowerHCUAbarrierArriveOp(ROCDL::HCUAbarrierArriveOp bar, unsigned barIdx, unsigned warpStartId, unsigned numWarps) {
   TritonLLVMIRRewriter b(bar.getLoc(), bar);
-  Value warpId = b.create<ROCDL::HCUGetWaveIdOp>();
+  Value warpId = ROCDL::HCUGetWaveIdOp::create(b, b.getLoc());
   Value zero = b.i32_val(warpStartId);
   Value isWarpZero = b.icmp_eq(warpId, zero);
   Block *currentBlock = bar->getBlock();
@@ -119,10 +119,10 @@ static void lowerHCUAbarrierArriveOp(ROCDL::HCUAbarrierArriveOp bar, unsigned ba
   Block *barrierBlock = b.createBlock(afterBlock);
   b.setInsertionPointToEnd(currentBlock);
   createBarrier(b, barIdx, numWarps);
-  b.create<LLVM::CondBrOp>(isWarpZero, barrierBlock, afterBlock);
+  LLVM::CondBrOp::create(b, b.getLoc(), isWarpZero, barrierBlock, afterBlock);
   bar->moveBefore(barrierBlock, barrierBlock->begin());
   b.setInsertionPointToEnd(barrierBlock);
-  b.create<LLVM::BrOp>(afterBlock);
+  LLVM::BrOp::create(b, b.getLoc(), afterBlock);
 }
 
 //===----------------------------------------------------------------------===//
@@ -171,8 +171,10 @@ static void elideTrivialCaptures(LLVM::LLVMFuncOp func,
   // once, we will rely on CSE to clean them up.
   SetVector<Operation *> subgraph;
   for (WarpSpecializeOp wsOp : wsOps) {
-    llvm::BitVector toErase(wsOp.getNumOperands());
-    for (auto [i, capture] : llvm::enumerate(wsOp.getExplicitCaptures())) {
+    auto partOp = wsOp.getPartitionOp();
+    llvm::BitVector toErase(partOp.getNumOperands());
+    for (auto [i, capture] :
+         llvm::enumerate(partOp.getExplicitCaptures())) {
       subgraph.clear();
       if (failed(findTrivialSubcomputation(func, capture, subgraph)))
         continue;
@@ -194,7 +196,7 @@ static void elideTrivialCaptures(LLVM::LLVMFuncOp func,
       }
     }
 
-    wsOp->eraseOperands(toErase);
+    partOp->eraseOperands(toErase);
     for (Region *region : wsOp.getPartitionRegions()) {
       region->front().eraseArguments(toErase);
     }
@@ -390,7 +392,7 @@ static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
   // Allocate vgprs for the first mma partition.
   b.setInsertionPointToStart(entry);
   if (wdraEnabled)
-    b.create<ROCDL::HCUSetVgprSizeOp>(wdraNumMmaRegsMain);
+    ROCDL::HCUSetVgprSizeOp::create(b, b.getLoc(), wdraNumMmaRegsMain);
 
   // Forward arguments from the header into the old entry block.
   for (auto [arg, oldArg] :
@@ -409,7 +411,7 @@ static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
   createBarrier(b, kSwitchLoopBarrierIdx, /*numWarps=*/std::nullopt);
   createBarrier(b, kPartitionEndBarrierIdx, /*numWarps=*/std::nullopt);
   createBarrier(b, kReturnBarrierIdx, /*numWarps=*/std::nullopt);
-  b.create<LLVM::ReturnOp>(ValueRange());
+  LLVM::ReturnOp::create(b, b.getLoc(), ValueRange());
 
   // Create the switch op in the first block.
   b.setInsertionPointToStart(header);
@@ -420,9 +422,9 @@ static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
   // ordered by ascending wave id: branch1=mma main (wave 0-3), branch2=load
   // (wave 4-7), branch3=mma tail (wave 8-11), branch4=unused (wave 12-15).
   if (wdraEnabled)
-    b.create<ROCDL::HCUWdraInitOp>(wdraNumMmaRegsMain, wdraNumLoadRegs,
+    ROCDL::HCUWdraInitOp::create(b, b.getLoc(), wdraNumMmaRegsMain, wdraNumLoadRegs,
                                    wdraNumMmaRegsTail, /*branch4=*/0);
-  Value wid = b.create<ROCDL::HCUGetWaveIdOp>();
+  Value wid = ROCDL::HCUGetWaveIdOp::create(b, b.getLoc());
 
   // The number of warps in each partition is limited to 4 if wdra is enabled.
   auto mmaNumWarps = wdraEnabled ? 4 : waspNumMmaWarps;
@@ -450,9 +452,9 @@ static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
       Block *vgprSettingBlock = b.createBlock(entry);
       b.setInsertionPointToStart(vgprSettingBlock);
       int numRegs = (idx == 1) ? wdraNumLoadRegs : wdraNumMmaRegsTail;
-      auto vgprOp = b.create<ROCDL::HCUSetVgprSizeOp>(numRegs);
+      auto vgprOp = ROCDL::HCUSetVgprSizeOp::create(b, b.getLoc(), numRegs);
       vgprOp->setAttr("block_id", b.getI32IntegerAttr(blockCounter));
-      auto brOp = b.create<LLVM::BrOp>(&partition->front());
+      auto brOp = LLVM::BrOp::create(b, b.getLoc(), &partition->front());
       brOp->setAttr("block_id", b.getI32IntegerAttr(blockCounter));
       blockCounter++;
       // idx 1 = load partition; idx 2+ = additional MMA partitions
@@ -469,7 +471,7 @@ static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
     }
   }
 
-  b.create<LLVM::SwitchOp>(wid, defaultBlock, ValueRange(), caseValues, switchBlocks,
+  LLVM::SwitchOp::create(b, b.getLoc(), wid, defaultBlock, ValueRange(), caseValues, switchBlocks,
                            SmallVector<ValueRange>(switchBlocks.size()));
 
   for (auto [idx, ws] : llvm::enumerate(wsOps)) {
@@ -481,21 +483,22 @@ static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
     TritonLLVMIRRewriter b(ws.getLoc(), OpBuilder::atBlockEnd(before));
 
     // Store the captures if there are any.
-    if (ws.getNumOperands()) {
+    auto partOp = ws.getPartitionOp();
+    if (partOp.getNumOperands()) {
       auto captureType = LLVM::LLVMStructType::getLiteral(
-          b.getContext(), llvm::to_vector(ws.getOperandTypes()),
+          b.getContext(), llvm::to_vector(partOp.getOperandTypes()),
           /*isPacked=*/true);
       Value capturePtr =
           LLVM::getSharedMemoryBase(b.getLoc(), b, targetInfo, ws);
-      for (auto [i, arg] : llvm::zip(llvm::seq<int32_t>(ws.getNumOperands()),
-                                     ws.getOperands())) {
-        Value ptr =
-            b.gep(ptrTy, captureType, capturePtr, ArrayRef<LLVM::GEPArg>{0, i});
+      for (auto [i, arg] : llvm::zip(llvm::seq<int32_t>(partOp.getNumOperands()),
+                                     partOp.getOperands())) {
+        Value ptr = b.gep(ptrTy, captureType, capturePtr,
+                          ArrayRef<LLVM::GEPArg>{0, LLVM::GEPArg(i)});
         b.store(arg, ptr, /*align=*/1);
       }
     }
 
-    b.create<LLVM::BrOp>(&ws.getPartitionRegions()[0]->front());
+    LLVM::BrOp::create(b, b.getLoc(), &ws.getPartitionRegions()[0]->front());
 
     ws.getDefaultRegion().walk([&, ws = ws](WarpYieldOp op) mutable {
       TritonLLVMIRRewriter b(op.getLoc(), op);
@@ -544,8 +547,7 @@ static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
           auto *ctx = markerBuilder.getContext();
           std::string asmStr = "; mma_epilogue_partition_" + std::to_string(partitionId);
           auto asmDialect = LLVM::AsmDialectAttr::get(ctx, LLVM::AsmDialect::AD_ATT);
-          markerBuilder.create<LLVM::InlineAsmOp>(
-              ret.getLoc(),
+          LLVM::InlineAsmOp::create(markerBuilder, ret.getLoc(),
               TypeRange(),          // no results
               ValueRange(),         // no operands
               asmStr,               // asm string

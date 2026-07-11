@@ -244,6 +244,9 @@ def compile(src, target=None, options=None, _env_vars=None):
     # create cache manager
     env_vars = get_cache_invalidating_env_vars() if _env_vars is None else _env_vars
     key = get_cache_key(src, backend, options, env_vars=env_vars)
+    if knobs.runtime.add_stages_inspection_hook is not None:
+        inspect_stages_key, inspect_stages_hash = knobs.runtime.add_stages_inspection_hook()
+        key += inspect_stages_key
     hash = hashlib.sha256(key.encode("utf-8")).hexdigest()
     fn_cache_manager = get_cache_manager(hash)
     # For dumping/overriding only hash the source as we want it to be independent of triton
@@ -440,7 +443,15 @@ class CompiledKernel:
         self.module = None
         self.function = None
         self._run = None
-        self.perf_ir_path = os.path.dirname(str(asm_files[0]))
+
+    def __del__(self):
+
+        if self.module is not None:
+            if knobs.runtime.kernel_unload_hook is not None:
+                knobs.runtime.kernel_unload_hook(self.module, self.function, self.name, self.metadata_group, self.hash)
+
+            driver.active.utils.unload_module(self.module)
+            self.module = None
 
     def _init_handles(self):
         if self.module is not None:
@@ -479,12 +490,12 @@ class CompiledKernel:
         if knobs.runtime.kernel_load_end_hook is not None:
             knobs.runtime.kernel_load_end_hook(self.module, self.function, self.name, self.metadata_group, self.hash)
 
-        if hasattr(self.metadata, 'use_nvshmem'):
+        if hasattr(self.metadata, "use_nvshmem"):
             if self.metadata.use_nvshmem:
                 # patch function with nvshmem
                 import pynvshmem
                 pynvshmem.nvshmemx_cumodule_init(self.module)
-        elif hasattr(self.metadata, 'use_rocshmem'):
+        elif hasattr(self.metadata, "use_rocshmem"):
             assert False, "currently only supports pynvshmem, please use pynvshmem.xxx instead"
             if self.metadata.use_rocshmem:
                 pass

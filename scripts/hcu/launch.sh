@@ -270,6 +270,7 @@ function build_llvm() {
   popd
 }
 
+
 function usage() {
   echo "Usage:"
   echo "Firstly:"

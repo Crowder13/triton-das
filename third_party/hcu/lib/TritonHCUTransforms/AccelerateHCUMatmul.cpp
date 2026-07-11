@@ -19,7 +19,7 @@ using namespace ::mlir::triton::HCU;
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Tools/LayoutUtils.h"
 #include "triton/Tools/LinearLayout.h"
-#include "triton/Tools/Sys/GetEnv.hpp"
+#include "triton/Tools/Sys/GetEnv.h"
 #include "llvm/ADT/TypeSwitch.h"
 #include "llvm/Support/LogicalResult.h"
 #include "llvm/Support/raw_ostream.h"
@@ -874,12 +874,12 @@ SmallVector<unsigned, 2> deduceTilesPerWarpForScale(
                << "inferred load layout: " << inferredLayout << "\n");
     auto loadType = cast<RankedTensorType>(loadOp.getType());
     auto loadOrder = ttg::getOrder(loadType);
-    auto loadCTALayout = ttg::getCTALayout(loadType.getEncoding());
+    auto loadCGALayout = ttg::getCGALayout(loadType.getEncoding());
     // Reuse existing shared memory vectorization utilities by constructing a
     // pass through layout that does linear element mapping.
     MLIRContext *context = scale.getContext();
     auto passThruShared = ttg::SwizzledSharedEncodingAttr::get(
-        context, 1, 1, 1, loadOrder, loadCTALayout);
+        context, 1, 1, 1, loadOrder, loadCGALayout);
     auto sharedLL =
         triton::gpu::toLinearLayout(loadType.getShape(), passThruShared);
     auto composedLL = inferredLayout.invertAndCompose(sharedLL).flattenOuts();
@@ -946,7 +946,7 @@ public:
     if (!isa_and_nonnull<BlockedEncodingAttr>(dotOp.getType().getEncoding()))
       return rewriter.notifyMatchFailure(
           dotOp, "expected blocked encoding result tensor");
-    auto CTALayout = ttg::getCTALayout(oldRetType.getEncoding());
+    auto CGALayout = ttg::getCGALayout(oldRetType.getEncoding());
     // get MFMA encoding for the given number of warps
     auto retShape = oldRetType.getShape();
     int numWarps = ttg::lookupNumWarps(dotOp);
@@ -1079,7 +1079,7 @@ public:
             : mmacLayout;
     ttg::AMDMfmaEncodingAttr mfmaEnc = ttg::AMDMfmaEncodingAttr::get(
         oldRetType.getContext(), /*verison=*/mfmaVersion, warpsPerTile,
-        {mDim, nDim, kDim}, /*isTransposed=*/false, CTALayout,
+        {mDim, nDim, kDim}, /*isTransposed=*/false, CGALayout,
         tilesPerWarp, mfmaAccType.getIntOrFloatBitWidth(),
         effectiveMmacLayout);
     // convert accumulator
@@ -1175,9 +1175,9 @@ public:
                                mfmaInstr->aElementType, compatibleAEncoding);
       b = convertAndCastTensor(rewriter, b, newBEncoding,
                                mfmaInstr->bElementType, compatibleBEncoding);
-      newDot = rewriter.create<tt::DotOp>(dotOp.getLoc(), newAcc.getType(), a,
-                                          b, newAcc, dotOp.getInputPrecision(),
-                                          dotOp.getMaxNumImpreciseAcc());
+      newDot = tt::DotOp::create(rewriter, dotOp.getLoc(), newAcc.getType(), a,
+                                 b, newAcc, dotOp.getInputPrecision(),
+                                 dotOp.getMaxNumImpreciseAcc());
     }
     Value dotOutput =
         convertAndCastTensor(rewriter, newDot, oldRetType.getEncoding(),
@@ -1232,7 +1232,7 @@ public:
     MLIRContext *ctx = dotOp.getContext();
     auto moduleOp = dotOp->getParentOfType<ModuleOp>();
     int numWarps = ttg::lookupNumWarps(dotOp);
-    ttg::CTAEncodingAttr ctaLayout = ttg::getCTALayout(oldRetType.getEncoding());
+    ttg::CGAEncodingAttr cgaLayout = ttg::getCGALayout(oldRetType.getEncoding());
     int numThreads = ttg::TritonGPUDialect::getThreadsPerWarp(moduleOp);
     // Choose a suitable MFMA instruction for this scaled dot op.
     bool useFp16 = aElemType == ScaleDotElemType::FP16 ||
@@ -1277,13 +1277,13 @@ public:
             : mmacLayout;
     auto mfmaEnc = ttg::AMDMfmaEncodingAttr::get(
         ctx, /*version=*/mfmaVersion, mfmaWarpsPerCTA, {mDim, nDim, kDim},
-        /*isTransposed=*/false, ctaLayout, {},
+        /*isTransposed=*/false, cgaLayout, {},
         oldRetType.getElementType().getIntOrFloatBitWidth(),
         effectiveMmacLayout);
     auto newRetType = RankedTensorType::get(
         oldRetType.getShape(), oldRetType.getElementType(), mfmaEnc);
-    auto newAcc = rewriter.create<ttg::ConvertLayoutOp>(
-        dotOp.getC().getLoc(), newRetType, dotOp.getC());
+    auto newAcc = ttg::ConvertLayoutOp::create(rewriter, dotOp.getC().getLoc(),
+                                              newRetType, dotOp.getC());
     auto upcastForMMA = [&](TensorValue v, int idx,
                             ScaleDotElemType type) -> TensorValue {
       auto vType = v.getType();
@@ -1291,7 +1291,7 @@ public:
           ctx, idx, newRetType.getEncoding(), kWidths[idx]);
       auto newVType = RankedTensorType::get(
           vType.getShape(), vType.getElementType(), newVEncoding);
-      v = rewriter.create<ttg::ConvertLayoutOp>(v.getLoc(), newVType, v);
+      v = ttg::ConvertLayoutOp::create(rewriter, v.getLoc(), newVType, v);
       // Don't need to covert int8 holding mxfp4--the upcast_mxfp op can
       // take int8 tensor as input.
       if (type == ScaleDotElemType::BF16 || type == ScaleDotElemType::FP16 ||
@@ -1304,7 +1304,7 @@ public:
           useFp16 ? rewriter.getF16Type() : rewriter.getBF16Type(),
           newVEncoding);
       return cast<TensorValue>(
-          rewriter.create<FpToFpOp>(v.getLoc(), upcastedType, v).getResult());
+          FpToFpOp::create(rewriter, v.getLoc(), upcastedType, v).getResult());
     };
     a = upcastForMMA(a, 0, aElemType);
     b = upcastForMMA(b, 1, bElemType);
@@ -1323,30 +1323,40 @@ public:
     SmallVector<unsigned, 2> blockWarpsPerCTA(rank, 1);
     blockWarpsPerCTA[0] = numWarps;
     auto newScaleEncoding = triton::gpu::BlockedEncodingAttr::get(
-        ctx, {1, 1}, threadsPerWarp, blockWarpsPerCTA, {1, 0}, ctaLayout);
+        ctx, {1, 1}, threadsPerWarp, blockWarpsPerCTA, {1, 0}, cgaLayout);
     auto upcastMXFP = [&](TensorValue v, TensorValue scale,
-                          ScaleDotElemType elemType, bool fastMath) -> Value {
+                          ScaleDotElemType elemType, bool /*fastMath*/) -> Value {
       if (!scale)
         return v;
       auto newScaleType = RankedTensorType::get(
           scale.getType().getShape(), scale.getType().getElementType(),
           newScaleEncoding);
-      auto convOp = rewriter.create<ttg::ConvertLayoutOp>(scale.getLoc(),
-                                                          newScaleType, scale);
+      auto convOp = ttg::ConvertLayoutOp::create(rewriter, scale.getLoc(),
+                                                 newScaleType, scale);
       Builder b(v.getContext());
-      // TODO: Emit device assert to check scale tensor range fitting into fp16?
       Type outputElemType = useFp16 ? b.getF16Type() : b.getBF16Type();
-      auto outputType =
-          amdgpu::UpcastMXFPOp::deduceOutputType(v, elemType, outputElemType);
-      return rewriter.create<amdgpu::UpcastMXFPOp>(
-          dotOp.getLoc(), outputType, v, convOp, elemType, fastMath);
+      auto vTy = cast<RankedTensorType>(v.getType());
+      Location loc = dotOp.getLoc();
+
+      if (elemType == ScaleDotElemType::E2M1) {
+        int32_t axis = vTy.getRank() - 1;
+        auto outputType = ttg::inferFp4ToFpResultType(vTy, outputElemType,
+                                                        axis, loc);
+        assert(succeeded(outputType));
+        return triton::amdgpu::ScaledUpcastFp4Op::create(
+            rewriter, loc, *outputType, v, convOp, axis);
+      }
+      auto outputType = RankedTensorType::get(vTy.getShape(), outputElemType,
+                                              vTy.getEncoding());
+      return triton::amdgpu::ScaledUpcastFp8Op::create(rewriter, loc,
+                                                       outputType, v, convOp);
     };
     Value scaledA =
         upcastMXFP(a, aScale, dotOp.getAElemType(), dotOp.getFastMath());
     Value scaledB =
         upcastMXFP(b, bScale, dotOp.getBElemType(), dotOp.getFastMath());
-    auto newDot = rewriter.create<DotOp>(dotOp.getLoc(), newRetType, scaledA,
-                                         scaledB, newAcc);
+    auto newDot = DotOp::create(rewriter, dotOp.getLoc(), newRetType, scaledA,
+                                scaledB, newAcc);
     rewriter.replaceOpWithNewOp<ttg::ConvertLayoutOp>(dotOp, oldRetType,
                                                       newDot);
     return success();
@@ -1453,7 +1463,7 @@ public:
       return success();
     }
     MLIRContext *ctx = dotOp.getContext();
-    ttg::CTAEncodingAttr ctaLayout = ttg::getCTALayout(oldRetType.getEncoding());
+    ttg::CGAEncodingAttr cgaLayout = ttg::getCGALayout(oldRetType.getEncoding());
     unsigned numWarps = ttg::lookupNumWarps(dotOp);
     // if (numWarps == 1)
     //   return rewriter.notifyMatchFailure(dotOp,
@@ -1516,20 +1526,20 @@ public:
     if (llvm::any_of(tilesPerWarp, [](int x) { return x != 1; })) {
       mfmaEnc = ttg::AMDMfmaEncodingAttr::get(
           ctx, /*verison=*/mfmaVersion, warpsPerTile, {mDim, nDim, kDim},
-          /*isTransposed=*/false, ctaLayout, tilesPerWarp,
+          /*isTransposed=*/false, cgaLayout, tilesPerWarp,
           oldRetType.getElementType().getIntOrFloatBitWidth(),
           effectiveMmacLayout);
     } else {
       mfmaEnc = ttg::AMDMfmaEncodingAttr::get(
           ctx, /*verison=*/mfmaVersion, warpsPerTile, {mDim, nDim, kDim},
-          /*isTransposed=*/false, ctaLayout, {},
+          /*isTransposed=*/false, cgaLayout, {},
           oldRetType.getElementType().getIntOrFloatBitWidth(),
           effectiveMmacLayout);
     }
     auto newRetType =
         RankedTensorType::get(oldShape, oldRetType.getElementType(), mfmaEnc);
-    auto newAcc = rewriter.create<ttg::ConvertLayoutOp>(
-        dotOp.getC().getLoc(), newRetType, dotOp.getC());
+    auto newAcc = ttg::ConvertLayoutOp::create(rewriter, dotOp.getC().getLoc(),
+                                              newRetType, dotOp.getC());
     auto order = ttg::getMatrixOrder(rank, /*rowMajor=*/true);
     auto standardOutDims = standardOutDimNames(ctx, rank);
     // B4: For the mfma_scale_f32_*_f8f6f4 instructions, each thread consumes 16
@@ -1555,12 +1565,12 @@ public:
         aEncLL *= newEncA.toLinearLayout(aShape);
         auto newVType = RankedTensorType::get(vType.getShape(),
         vType.getElementType(), newEncA);
-        return rewriter.create<ttg::ConvertLayoutOp>(v.getLoc(), newVType, v);
+        return ttg::ConvertLayoutOp::create(rewriter, v.getLoc(), newVType, v);
       } else if (bMatInfo.has_value() && opIdx == 1) {
         bEncLL *= newEncB.toLinearLayout(bShape);
         auto newVType = RankedTensorType::get(vType.getShape(),
         vType.getElementType(), newEncB);
-        return rewriter.create<ttg::ConvertLayoutOp>(v.getLoc(), newVType, v);
+        return ttg::ConvertLayoutOp::create(rewriter, v.getLoc(), newVType, v);
       } else {
         bool kPacked = opIdx == 0 ? dotOp.getLhsKPack() : dotOp.getRhsKPack();
         if (kPacked == false) {
@@ -1588,13 +1598,13 @@ public:
               vType.getShape(), vType.getElementType(),
               triton::gpu::SwizzledSharedEncodingAttr::get(
                   v.getContext(), newEnc, vType.getShape(), newOrder,
-                  triton::gpu::getCTALayout(srcEncoding), vType.getElementType()),
+                  triton::gpu::getCGALayout(srcEncoding), vType.getElementType()),
               sharedMemorySpace);
-          auto tmp = builder.create<triton::gpu::LocalAllocOp>(dotOp.getLoc(),
-                                                               tmpType, v);
+          auto tmp = triton::gpu::LocalAllocOp::create(builder, dotOp.getLoc(),
+                                                       tmpType, v);
           auto newConvert =
-              builder.create<triton::amdgpu::LocalLoadPackedTransposedOp>(
-                  dotOp.getLoc(), newVType, tmp);
+              triton::amdgpu::LocalLoadPackedTransposedOp::create(
+                  builder, dotOp.getLoc(), newVType, tmp);
           if (opIdx == 0) {
             aShape = newConvert.getType().getShape();
             aEncLL *= newEnc.toLinearLayout(aShape);
@@ -1610,7 +1620,7 @@ public:
             bEncLL *= newEnc.toLinearLayout(bShape);
           auto newVType = RankedTensorType::get(vType.getShape(),
           vType.getElementType(), newEnc);
-          return rewriter.create<ttg::ConvertLayoutOp>(v.getLoc(), newVType, v);
+          return ttg::ConvertLayoutOp::create(rewriter, v.getLoc(), newVType, v);
         }
       }
     };
@@ -1639,21 +1649,22 @@ public:
       auto newScaleType = RankedTensorType::get(shape, i8_ty, newScaleEncoding);
       if (!scale) {
         // 0x7F is 1.0 in E8M0
-        return rewriter.create<arith::ConstantOp>(
-            dotOp->getLoc(), newScaleType,
-            DenseElementsAttr::get(newScaleType, llvm::APInt(8, 0x7F)));
+        return arith::ConstantOp::create(rewriter, dotOp->getLoc(), newScaleType,
+                                         DenseElementsAttr::get(newScaleType,
+                                                                llvm::APInt(8, 0x7F)));
       } else {
-        return rewriter.create<ttg::ConvertLayoutOp>(scale.getLoc(),
-                                                     newScaleType, scale);
+        return ttg::ConvertLayoutOp::create(rewriter, scale.getLoc(), newScaleType,
+                                          scale);
       }
     };
     auto newAScale =
         convertScaleLayout(aScale, aShape, aEncLL, /*dotOperandIdx=*/0);
     auto newBScale =
         convertScaleLayout(bScale, bShape, bEncLL, /*dotOperandIdx=*/1);
-    auto newDot = rewriter.create<triton::DotScaledOp>(
-        dotOp.getLoc(), newRetType, a, b, newAcc, newAScale, newBScale,
-        aElemType, bElemType, dotOp.getFastMath(), dotOp.getLhsKPack(), dotOp.getRhsKPack());
+    auto newDot = triton::DotScaledOp::create(
+        rewriter, dotOp.getLoc(), newRetType, a, b, newAcc, newAScale, newBScale,
+        aElemType, bElemType, dotOp.getFastMath(), dotOp.getLhsKPack(),
+        dotOp.getRhsKPack());
     rewriter.replaceOpWithNewOp<ttg::ConvertLayoutOp>(dotOp, oldRetType,
                                                       newDot);
     return success();
@@ -1663,7 +1674,7 @@ static Value promoteOperand(OpBuilder &builder, Location loc, Value operand,
                             Type promotedType) {
   Type tensorPromotedType = cast<RankedTensorType>(operand.getType())
                                 .cloneWith(std::nullopt, promotedType);
-  return builder.create<triton::FpToFpOp>(loc, tensorPromotedType, operand);
+  return triton::FpToFpOp::create(builder, loc, tensorPromotedType, operand);
 }
 // promote operands of dot op if the existing combination is not natively
 // supported.
@@ -1793,11 +1804,14 @@ public:
     ttg::AMDWmmaEncodingAttr wmmaEnc;
     auto warpsPerTile =
         warpsPerTileWMMA(dotOp, retShape, numWarps, {mDim, nDim});
-    auto CTALayout = ttg::getCTALayout(oldRetEncoding);
+    auto CGALayout = ttg::getCGALayout(oldRetEncoding);
     // TODO implement heuristic/option for this parameter
     bool isTransposed = false;
-    wmmaEnc = ttg::AMDWmmaEncodingAttr::get(ctx, wmmaVersion, isTransposed,
-                                            warpsPerTile, CTALayout,
+    SmallVector<unsigned> tilesPerWarp(retShape.size(), 1u);
+    auto ctaLayout = ttg::chooseWmmaCTALinearLayout(ctx, retShape.size(),
+                                                    warpsPerTile, tilesPerWarp);
+    wmmaEnc = ttg::AMDWmmaEncodingAttr::get(ctx, wmmaVersion, ctaLayout,
+                                            isTransposed, CGALayout,
                                             {mDim, nDim, kDim});
     auto newRetType = RankedTensorType::get(retShape, operandTypes[3], wmmaEnc);
     // convert accumulator
@@ -1817,9 +1831,9 @@ public:
                                          operandTypes[0]);
     Value castedB = convertAndCastTensor(rewriter, b, newBType.getEncoding(),
                                          operandTypes[1]);
-    auto newDot = rewriter.create<tt::DotOp>(
-        dotOp.getLoc(), newRetType, castedA, castedB, newAcc,
-        dotOp.getInputPrecision(), dotOp.getMaxNumImpreciseAcc());
+    auto newDot = tt::DotOp::create(rewriter, dotOp.getLoc(), newRetType, castedA,
+                                    castedB, newAcc, dotOp.getInputPrecision(),
+                                    dotOp.getMaxNumImpreciseAcc());
     Value dotOutput = convertAndCastTensor(rewriter, newDot, oldRetEncoding,
                                            oldRetType.getElementType());
     rewriter.replaceOp(dotOp, dotOutput);
@@ -1844,12 +1858,12 @@ public:
     if (isFloat(srcElTy) && isFloat(dstElTy)) {
       auto rmode =
           RoundingModeAttr::get(rewriter.getContext(), RoundingMode::RTNE);
-      return rewriter.create<FpToFpOp>(loc, dstTy, v, rmode);
+      return FpToFpOp::create(rewriter, loc, dstTy, v, rmode);
     }
     if (!isFloat(srcElTy) && isFloat(dstElTy))
-      return rewriter.create<arith::SIToFPOp>(loc, dstTy, v);
+      return arith::SIToFPOp::create(rewriter, loc, dstTy, v);
     if (isFloat(srcElTy) && !isFloat(dstElTy))
-      return rewriter.create<arith::FPToSIOp>(loc, dstTy, v);
+      return arith::FPToSIOp::create(rewriter, loc, dstTy, v);
     assert(false && "int -> int cast is unexpected in FMA legalization");
     return Value();
   }
@@ -1910,9 +1924,10 @@ public:
     if (dotTypes.a.isF16() && dotTypes.b.isF16() && dotTypes.c.isF16() &&
         dotTypes.d.isF16() && k % 2 == 0) {
       auto newC = castToElTy(rewriter, dotOp.getC(), f32_ty);
-      auto newDot = rewriter.create<DotOp>(
-          dotOp.getLoc(), newC.getType(), dotOp.getA(), dotOp.getB(), newC,
-          dotOp.getInputPrecision(), dotOp.getMaxNumImpreciseAcc());
+      auto newDot = DotOp::create(rewriter, dotOp.getLoc(), newC.getType(),
+                                  dotOp.getA(), dotOp.getB(), newC,
+                                  dotOp.getInputPrecision(),
+                                  dotOp.getMaxNumImpreciseAcc());
       auto newD = castToElTy(rewriter, newDot.getResult(), f16_ty);
       rewriter.replaceOp(dotOp, newD);
       return success();
@@ -1946,9 +1961,9 @@ public:
     auto newA = castToElTy(rewriter, dotOp.getA(), commonTy);
     auto newB = castToElTy(rewriter, dotOp.getB(), commonTy);
     auto newC = castToElTy(rewriter, dotOp.getC(), commonTy);
-    auto newDot = rewriter.create<DotOp>(dotOp.getLoc(), newC.getType(), newA,
-                                         newB, newC, dotOp.getInputPrecision(),
-                                         dotOp.getMaxNumImpreciseAcc());
+    auto newDot = DotOp::create(rewriter, dotOp.getLoc(), newC.getType(), newA,
+                                newB, newC, dotOp.getInputPrecision(),
+                                dotOp.getMaxNumImpreciseAcc());
     auto newD = castToElTy(rewriter, newDot.getResult(), dotTypes.d);
     rewriter.replaceOp(dotOp, newD);
     return success();

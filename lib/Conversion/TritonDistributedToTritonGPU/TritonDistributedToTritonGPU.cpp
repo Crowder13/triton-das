@@ -21,6 +21,7 @@
  * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 #include "triton/Conversion/TritonDistributedToTritonGPU/TritonDistributedToTritonGPUPass.h"
+#include "triton/Conversion/TritonDistributedToTritonGPU/Passes.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
@@ -43,8 +44,11 @@
 #include "triton/Dialect/Distributed/IR/Dialect.h"
 #include "triton/Dialect/SIMT/IR/Dialect.h"
 
-#define GEN_PASS_CLASSES
+namespace mlir::triton {
+#define GEN_PASS_DEF_CONVERTTRITONDISTRIBUTEDTOTRITONGPU
 #include "triton/Conversion/TritonDistributedToTritonGPU/Passes.h.inc"
+} // namespace mlir::triton
+
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 
 #include "third_party/proton/Dialect/include/Dialect/Proton/IR/Dialect.h"
@@ -194,14 +198,14 @@ struct TritonExpandDimsPattern
     SmallVector<unsigned, 4> retOrder(retShape.size());
     std::iota(retOrder.begin(), retOrder.end(), 0);
 
-    auto argCTALayout = argEncoding.getCTALayout();
+    auto argCTALayout = argEncoding.getCGALayout();
     auto retCTAsPerCGA =
         insertOne(ArrayRef<unsigned>(argCTALayout.getCTAsPerCGA()), op.getAxis());
     auto retCTASplitNum =
         insertOne(ArrayRef<unsigned>(argCTALayout.getCTASplitNum()), op.getAxis());
     auto retCTAOrder =
         insertOrder(ArrayRef<unsigned>(argCTALayout.getCTAOrder()), op.getAxis());
-    auto retCTALayout = triton::gpu::CTAEncodingAttr::fromSplitParams(
+    auto retCTALayout = triton::gpu::CGAEncodingAttr::fromSplitParams(
         getContext(), retCTAsPerCGA, retCTASplitNum, retCTAOrder);
 
     triton::gpu::BlockedEncodingAttr retEncoding =
@@ -214,8 +218,8 @@ struct TritonExpandDimsPattern
     RankedTensorType newArgType = RankedTensorType::get(
         argType.getShape(), argType.getElementType(), newArgEncoding);
     // construct new op
-    auto newSrc = rewriter.create<triton::gpu::ConvertLayoutOp>(
-        op.getLoc(), newArgType, adaptor.getSrc());
+    auto newSrc = triton::gpu::ConvertLayoutOp::create(
+        rewriter, op.getLoc(), newArgType, adaptor.getSrc());
     addNamedAttrs(rewriter.replaceOpWithNewOp<triton::ExpandDimsOp>(
                       op, newSrc, adaptor.getAxis()),
                   adaptor.getAttributes());
@@ -296,16 +300,16 @@ struct TritonDotPattern : public OpConversionPattern<triton::DotOp> {
           getContext(), 0, dEncoding, aEltType);
       auto dstType =
           RankedTensorType::get(aType.getShape(), aEltType, encoding);
-      a = rewriter.create<triton::gpu::ConvertLayoutOp>(a.getLoc(), dstType, a);
+      a = triton::gpu::ConvertLayoutOp::create(rewriter, a.getLoc(), dstType, a);
     }
     if (!mlir::isa<triton::gpu::DotOperandEncodingAttr>(bEncoding)) {
       Attribute encoding = triton::gpu::DotOperandEncodingAttr::get(
           getContext(), 1, dEncoding, bEltType);
       auto dstType =
           RankedTensorType::get(bType.getShape(), bEltType, encoding);
-      b = rewriter.create<triton::gpu::ConvertLayoutOp>(b.getLoc(), dstType, b);
+      b = triton::gpu::ConvertLayoutOp::create(rewriter, b.getLoc(), dstType, b);
     }
-    c = rewriter.create<triton::gpu::ConvertLayoutOp>(c.getLoc(), retType, c);
+    c = triton::gpu::ConvertLayoutOp::create(rewriter, c.getLoc(), retType, c);
 
     addNamedAttrs(rewriter.replaceOpWithNewOp<triton::DotOp>(
                       op, retType, a, b, c, adaptor.getInputPrecision(),
@@ -351,7 +355,7 @@ struct TritonCatPattern : public OpConversionPattern<triton::CatOp> {
     triton::gpu::BlockedEncodingAttr newRetEncoding =
         triton::gpu::BlockedEncodingAttr::get(
             getContext(), newRetSizePerThread, retThreadsPerWarp,
-            retWarpsPerCTA, retOrder, retEncoding.getCTALayout());
+            retWarpsPerCTA, retOrder, retEncoding.getCGALayout());
     auto newRetType = RankedTensorType::get(retShape, retType.getElementType(),
                                             newRetEncoding);
     addNamedAttrs(rewriter.replaceOpWithNewOp<triton::CatOp>(
@@ -417,19 +421,19 @@ struct TritonSplitOpPattern : public OpConversionPattern<triton::SplitOp> {
         return res;
       };
 
-      auto defaultCTALayout = defaultEnc.getCTALayout();
+      auto defaultCTALayout = defaultEnc.getCGALayout();
       srcEnc = BlockedEncodingAttr::get(
           getContext(), append(defaultEnc.getSizePerThread(), 2),
           append(defaultEnc.getThreadsPerWarp(), 1),
           append(defaultEnc.getWarpsPerCTA(), 1),
           prepend(defaultEnc.getOrder(), rank - 1),
-          CTAEncodingAttr::fromSplitParams(
+          CGAEncodingAttr::fromSplitParams(
               getContext(), append(defaultCTALayout.getCTAsPerCGA(), 1),
               append(defaultCTALayout.getCTASplitNum(), 1),
               prepend(defaultCTALayout.getCTAOrder(), rank - 1)));
       srcTy = RankedTensorType::get(srcTy.getShape(), srcTy.getElementType(),
                                     srcEnc);
-      src = rewriter.create<ConvertLayoutOp>(op.getLoc(), srcTy, src);
+      src = ConvertLayoutOp::create(rewriter, op.getLoc(), srcTy, src);
     }
 
     addNamedAttrs(rewriter.replaceOpWithNewOp<triton::SplitOp>(op, src),
@@ -457,7 +461,7 @@ static RankedTensorType getNewIndicesType(RankedTensorType type,
   std::array<unsigned, 2> warpsPerCta = {1, numWarps};
 
   MLIRContext *ctx = type.getContext();
-  auto ctaLayout = CTAEncodingAttr::getDefault(ctx, /*rank=*/2);
+  auto ctaLayout = CGAEncodingAttr::get1CTALayout(ctx, /*rank=*/2);
   auto parentEncoding = BlockedEncodingAttr::get(
       ctx, sizePerThread, threadsPerWarp, warpsPerCta, order, ctaLayout);
   auto newEncoding = SliceEncodingAttr::get(ctx, /*dim=*/0, parentEncoding);
@@ -483,8 +487,8 @@ struct TritonDescriptorGatherPattern
     if (!newType)
       return failure();
 
-    Value newInd = rewriter.create<ConvertLayoutOp>(op.getLoc(), newType,
-                                                    adaptor.getXOffsets());
+    Value newInd = ConvertLayoutOp::create(rewriter, op.getLoc(), newType,
+                                           adaptor.getXOffsets());
     rewriter.replaceOpWithNewOp<triton::DescriptorGatherOp>(
         op, getTypeConverter()->convertType(op.getType()), adaptor.getDesc(),
         newInd, adaptor.getYOffset());
@@ -507,8 +511,8 @@ struct TritonDescriptorScatterPattern
     if (!newType)
       return failure();
 
-    Value newInd = rewriter.create<ConvertLayoutOp>(op.getLoc(), newType,
-                                                    adaptor.getXOffsets());
+    Value newInd = ConvertLayoutOp::create(rewriter, op.getLoc(), newType,
+                                           adaptor.getXOffsets());
     rewriter.replaceOpWithNewOp<triton::DescriptorScatterOp>(
         op, adaptor.getDesc(), newInd, adaptor.getYOffset(), adaptor.getSrc());
     return success();
@@ -560,8 +564,8 @@ struct TritonReducePattern : public OpConversionPattern<triton::ReduceOp> {
   LogicalResult
   matchAndRewrite(triton::ReduceOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    auto newReduce = rewriter.create<triton::ReduceOp>(
-        op.getLoc(), adaptor.getOperands(), adaptor.getAxis());
+    auto newReduce = triton::ReduceOp::create(
+        rewriter, op.getLoc(), adaptor.getOperands(), adaptor.getAxis());
     addNamedAttrs(newReduce, adaptor.getAttributes());
 
     auto &newCombineOp = newReduce.getCombineOp();
@@ -578,8 +582,9 @@ struct TritonScanPattern : public OpConversionPattern<triton::ScanOp> {
   LogicalResult
   matchAndRewrite(triton::ScanOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    auto newScan = rewriter.create<triton::ScanOp>(
-        op.getLoc(), adaptor.getOperands(), adaptor.getAxis(), op.getReverse());
+    auto newScan =
+        triton::ScanOp::create(rewriter, op.getLoc(), adaptor.getOperands(),
+                               adaptor.getAxis(), op.getReverse());
     addNamedAttrs(newScan, adaptor.getAttributes());
 
     auto &newCombineOp = newScan.getCombineOp();
@@ -639,17 +644,42 @@ public:
   }
 };
 
+struct TritonMapElementwisePattern
+    : public OpConversionPattern<triton::MapElementwiseOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(triton::MapElementwiseOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto converter = getTypeConverter();
+    SmallVector<Type> resultTys;
+    auto err = converter->convertTypes(op.getResults().getType(), resultTys);
+    if (failed(err)) {
+      return err;
+    }
+
+    auto newMapOp = triton::MapElementwiseOp::create(
+        rewriter, op.getLoc(), resultTys, adaptor.getOperands(), op.getPack());
+    addNamedAttrs(newMapOp, adaptor.getAttributes());
+
+    auto &newScalarOp = newMapOp.getScalarOp();
+    rewriter.cloneRegionBefore(op.getScalarOp(), newScalarOp,
+                               newScalarOp.end());
+    rewriter.replaceOp(op, newMapOp.getResult());
+    return success();
+  }
+};
+
 void populateTritonPatterns(TritonGPUTypeConverter &typeConverter,
                             RewritePatternSet &patterns, unsigned numCTAs) {
   MLIRContext *context = patterns.getContext();
   patterns.insert< // TODO: view should have custom pattern that views the
                    // layout
       // clang-format off
-      GenericOpPattern<triton::AdvanceOp>,
-      GenericOpPattern<triton::MakeTensorPtrOp>,
       GenericOpPattern<triton::ReshapeOp>, GenericOpPattern<triton::BitcastOp>,
       GenericOpPattern<triton::FpToFpOp>, GenericOpPattern<triton::IntToPtrOp>,
       GenericOpPattern<triton::PtrToIntOp>, GenericOpPattern<triton::SplatOp>,
+      GenericOpPattern<triton::UnsplatOp>,
       TritonBroadcastPattern, GenericOpPattern<triton::AddPtrOp>,
       TritonCatPattern, TritonJoinOpPattern, TritonSplitOpPattern,
       GenericOpPattern<triton::ClampFOp>,
@@ -660,10 +690,10 @@ void populateTritonPatterns(TritonGPUTypeConverter &typeConverter,
       GenericOpPattern<triton::ReduceReturnOp>, TritonScanPattern,
       GenericOpPattern<triton::ScanReturnOp>,
       GenericOpPattern<triton::MakeRangeOp>, TritonExpandDimsPattern,
-      TritonTransPattern, TritonDotPattern, TritonDescriptorGatherPattern,
-      // GatherScatterOpPattern<DescriptorGatherOp>,
-      // GatherScatterOpPattern<DescriptorScatterOp>,
-      TritonDescriptorScatterPattern, GenericOpPattern<triton::LoadOp>,
+      TritonTransPattern, TritonDotPattern, TritonMapElementwisePattern,
+      GatherScatterOpPattern<DescriptorGatherOp>,
+      GatherScatterOpPattern<DescriptorScatterOp>,
+      GenericOpPattern<triton::LoadOp>,
       GenericOpPattern<triton::StoreOp>, GenericOpPattern<triton::HistogramOp>,
       GenericOpPattern<triton::GatherOp>,
       GenericOpPattern<triton::ExternElementwiseOp>,
@@ -672,8 +702,7 @@ void populateTritonPatterns(TritonGPUTypeConverter &typeConverter,
       GenericOpPattern<triton::AtomicRMWOp>, GenericOpPattern<ReturnOp>,
       GenericOpPattern<triton::DescriptorLoadOp>,
       GenericOpPattern<triton::DescriptorStoreOp>,
-      // GenericOpPattern<triton::DescriptorReduceOp>,
-      // this assumes the right layout will be set later for dot scaled.
+      GenericOpPattern<triton::DescriptorReduceOp>,
       GenericOpPattern<triton::DotScaledOp>, GenericOpPattern<triton::CallOp>,
       TritonFuncOpPattern>(typeConverter, context);
 }
@@ -709,8 +738,8 @@ Value promoteToShared(Value val, RewriterBase &rewriter, Location loc) {
   MemDescType newMemDescType =
       MemDescType::get(tensorTy.getShape(), tensorTy.getElementType(), encoding,
                        sharedMemorySpace, /*mutableMemory=*/true);
-  Value alloc = rewriter.create<triton::gpu::LocalAllocOp>(loc, newMemDescType);
-  rewriter.create<triton::gpu::LocalStoreOp>(loc, val, alloc);
+  Value alloc = triton::gpu::LocalAllocOp::create(rewriter, loc, newMemDescType);
+  triton::gpu::LocalStoreOp::create(rewriter, loc, val, alloc);
   return alloc;
 };
 
@@ -767,8 +796,8 @@ struct SIMTExecRegionPattern
             isa<SharedMemorySpaceAttr>(memDescType.getMemorySpace())) {
           Type oldDistType =
               typeConverter->convertType(op->getResult(i).getType());
-          Value output = rewriter.create<LocalLoadOp>(op->getLoc(), oldDistType,
-                                                      curResult);
+          Value output = LocalLoadOp::create(rewriter, op->getLoc(), oldDistType,
+                                             curResult);
           newResults[i] = output;
         }
       }
@@ -900,8 +929,8 @@ public:
     if (failed(converter->convertTypes(op.getResultTypes(), newResultTypes)))
       return failure();
 
-    auto newOp = rewriter.create<scf::WhileOp>(op.getLoc(), newResultTypes,
-                                               adaptor.getOperands());
+    auto newOp = scf::WhileOp::create(rewriter, op.getLoc(), newResultTypes,
+                                      adaptor.getOperands());
     for (auto i : {0u, 1u}) {
       auto &dstRegion = newOp.getRegion(i);
       rewriter.inlineRegionBefore(op.getRegion(i), dstRegion, dstRegion.end());
@@ -984,7 +1013,7 @@ void populateCFPatterns(TritonGPUTypeConverter &typeConverter,
 
 Value unrealizedCastMaterialization(OpBuilder &builder, Type type,
                                     ValueRange inputs, Location loc) {
-  auto cast = builder.create<UnrealizedConversionCastOp>(loc, type, inputs);
+  auto cast = UnrealizedConversionCastOp::create(builder, loc, type, inputs);
   return cast.getResult(0);
 }
 
@@ -1100,8 +1129,8 @@ struct TensorExtractPromotionPattern
     SmallVector<Type> retTypes;
     auto srcType = src.getType();
     if (auto memDescType = dyn_cast<MemDescType>(srcType)) {
-      auto newOp = rewriter.create<simt::LoadSharedOp>(op->getLoc(), src,
-                                                       adaptor.getIndices());
+      auto newOp = simt::LoadSharedOp::create(rewriter, op->getLoc(), src,
+                                              adaptor.getIndices());
       rewriter.replaceOp(op, newOp.getResult());
     } else {
       return failure();
@@ -1121,8 +1150,8 @@ struct TensorInsertPromotionPattern
     auto srcType = adaptor.getDest().getType();
     SmallVector<Type> retTypes;
     if (auto memDescType = dyn_cast<MemDescType>(srcType)) {
-      auto newOp = rewriter.create<simt::StoreSharedOp>(
-          op->getLoc(), adaptor.getScalar(), adaptor.getDest(),
+      auto newOp = simt::StoreSharedOp::create(
+          rewriter, op->getLoc(), adaptor.getScalar(), adaptor.getDest(),
           adaptor.getIndices());
       rewriter.replaceOp(op, adaptor.getDest());
     } else {
@@ -1230,8 +1259,8 @@ struct SIMTExecRegionPromotionPattern
       newResults[cnt] = operand;
       cnt += 1;
     }
-    auto newOp = rewriter.create<mlir::triton::simt::SIMTExecRegionOp>(
-        op->getLoc(), newInitArgs);
+    auto newOp = mlir::triton::simt::SIMTExecRegionOp::create(
+        rewriter, op->getLoc(), newInitArgs);
     auto &newRegion = newOp.getDefaultRegion();
     for (size_t i = 0; i < newRegion.getNumArguments(); ++i) {
       mapping.map(adaptor.getOperands()[argMapIndices[i]],
@@ -1301,7 +1330,7 @@ void populateSIMTReigonPromotionPattern(SIMTRegionTypeConverter &typeConverter,
 // Modified from the upstream ConvertTritonToTritonGPU, add simt and distributed
 // extensions
 class ConvertTritonDistributedToTritonGPU
-    : public ConvertTritonDistributedToTritonGPUBase<
+    : public triton::impl::ConvertTritonDistributedToTritonGPUBase<
           ConvertTritonDistributedToTritonGPU> {
 public:
   ConvertTritonDistributedToTritonGPU() = default;

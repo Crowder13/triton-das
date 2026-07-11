@@ -1,11 +1,15 @@
 #include "TritonHCU/Passes.h"
 #include "TritonHCU/WaitCntHCUUtility.h"
 #include "TritonAMDGPUToLLVM/Passes.h"
+#include "TritonAMDGPUToLLVM/MembarUtility.h"
 
 #include "AsyncUtility.h"
 #include "PatternTritonGPUOpToLLVM.h"
 #include "TargetInfo.h"
-#include "TritonAMDGPUToLLVM/MembarUtility.h"
+#include "TritonAMDGPUToLLVM/UniformityAnalysis.h"
+#include "mlir/Analysis/DataFlow/ConstantPropagationAnalysis.h"
+#include "mlir/Analysis/DataFlow/DeadCodeAnalysis.h"
+#include "mlir/Analysis/DataFlowFramework.h"
 #include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
 #include "mlir/Conversion/ControlFlowToLLVM/ControlFlowToLLVM.h"
 #include "mlir/Conversion/GPUToNVVM/GPUToNVVMPass.h"
@@ -52,6 +56,14 @@ void populateDsReadMToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                    PatternBenefit benefit);
 } // namespace mlir::triton::HCU
 
+namespace mlir::triton::AMD {
+void populateMLSOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
+                                 const TargetInfo &targetInfo,
+                                 RewritePatternSet &patterns,
+                                 ModuleAxisInfoAnalysis &axisInfoAnalysis,
+                                 PatternBenefit benefit);
+} // namespace mlir::triton::AMD
+
 namespace {
 
 class TritonLLVMFunctionConversionTarget : public ConversionTarget {
@@ -83,7 +95,6 @@ public:
     addIllegalDialect<triton::nvidia_gpu::TritonNvidiaGPUDialect>();
     addIllegalDialect<mlir::gpu::GPUDialect>();
     addLegalOp<mlir::UnrealizedConversionCastOp>();
-    addLegalOp<triton::amdgpu::InstructionSchedHint>();
     // The warp-specialize ops are lowered later by the dedicated
     // `triton-hcu-convert-warp-specialize-to-llvm` pass (which runs after this
     // pass in the pipeline). Keep them legal here so `applyPartialConversion`
@@ -142,7 +153,7 @@ struct ConvertTritonHCUToLLVM
     ModuleOp mod = getOperation();
 
     AMD::TargetInfo targetInfo(this->arch.getValue());
-    if (targetInfo.getISAFamily() == AMD::ISAFamily::Unknown) {
+    if (targetInfo.getISAFamily() == triton::amdgpu::ISAFamily::Unknown) {
       mod.emitError("unsupported target: '") << this->arch.getValue() << "'";
       return signalPassFailure();
     }
@@ -162,7 +173,6 @@ struct ConvertTritonHCUToLLVM
     if (targetInfo.requiresAliasInfoForAsyncOps())
       AMD::annotateLocalLoadsSyncedViaAsyncWait(mod);
 
-    AMD::addLocalBarrierAfterAmdGpuAsyncWait(mod);
     ModuleMembarAnalysis membarPass(&allocation,
                                     mlir::triton::AMD::membarFilter);
     membarPass.run();
@@ -242,8 +252,16 @@ struct ConvertTritonHCUToLLVM
     HCU::populateElementwiseOpToLLVMPatterns(typeConverter, patterns, ftz,
                                              axisInfoAnalysis, allocation,
                                              targetInfo, AMDBenefit);
+    DataFlowSolver uniformitySolver;
+    uniformitySolver.load<dataflow::DeadCodeAnalysis>();
+    uniformitySolver.load<dataflow::SparseConstantPropagation>();
+    AMD::loadUniformityAnalysis(uniformitySolver);
+    if (failed(uniformitySolver.initializeAndRun(mod)))
+      return signalPassFailure();
+
     AMD::populateLoadStoreOpToLLVMPatterns(typeConverter, targetInfo, patterns,
-                                           axisInfoAnalysis, AMDBenefit);
+                                           axisInfoAnalysis, &uniformitySolver,
+                                           AMDBenefit);
     AMD::populateMaskedOpsToLLVMPatterns(patterns, targetInfo);
     AMD::populateBarrierOpToLLVMPatterns(typeConverter, patterns, AMDBenefit);
     AMD::populateTensorPtrOpsToLLVMPatterns(typeConverter, patterns,
@@ -280,9 +298,8 @@ struct ConvertTritonHCUToLLVM
     AMD::populateSPMDOpToLLVMPattern(typeConverter, patterns, AMDBenefit);
 
     mlir::triton::AMD::populateTritonAMDGPUToLLVMPatterns(typeConverter,
-                                                          patterns, AMDBenefit);
-    mlir::triton::AMD::populateUpcastMXFPToLLVMPatterns(typeConverter, patterns,
-                                                        targetInfo, AMDBenefit);
+                                                          patterns, targetInfo,
+                                                          AMDBenefit);
     mlir::triton::AMD::populateFp4ToFpToLLVMPatterns(typeConverter, patterns,
                                                      targetInfo, AMDBenefit);
     // TODO(thomas): this should probably be done in a separate step to not
@@ -290,6 +307,9 @@ struct ConvertTritonHCUToLLVM
     // to help convert scalar expression to LLVM.
     mlir::arith::populateArithToLLVMConversionPatterns(typeConverter, patterns);
     mlir::populateMathToLLVMConversionPatterns(typeConverter, patterns);
+
+    mlir::triton::AMD::populateWarpIdOpToLLVMPattern(typeConverter, targetInfo,
+                                                     patterns, commonBenefit);
 
     FailureOr<mlir::amdgpu::Chipset> maybeChipset =
         mlir::amdgpu::Chipset::parse(this->arch);

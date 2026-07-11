@@ -4,6 +4,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
@@ -11,17 +12,16 @@
 #include "third_party/amd/include/Analysis/AxisInfoExt.h"
 #include "third_party/amd/include/Analysis/RangeAnalysis.h"
 #include "third_party/amd/include/Dialect/TritonAMDGPU/IR/Dialect.h"
-#include "third_party/amd/include/TritonAMDGPUToLLVM/TargetUtils.h"
+#include "third_party/amd/include/Dialect/TritonAMDGPU/IR/TargetFeatures.h"
 #include "third_party/amd/lib/TritonAMDGPUToLLVM/Utility.h"
+#include "third_party/amd/include/TritonAMDGPUToLLVM/TargetUtils.h"
 #include "triton/Analysis/AxisInfo.h"
 #include "triton/Analysis/Utility.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
-#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/TypeSwitch.h"
-#include <optional>
 
 #undef DEBUG_TYPE
 #define DEBUG_TYPE "tritonamdgpu-convert-buffer-ops"
@@ -29,7 +29,7 @@
 #define LDBG(X) LLVM_DEBUG(DBGS() << X << "\n")
 
 using ::mlir::LLVM::AMD::getVectorSize;
-using mlir::triton::AMD::ISAFamily;
+using mlir::triton::amdgpu::TargetFeatures;
 
 namespace ttg = mlir::triton::gpu;
 namespace tt = mlir::triton;
@@ -40,7 +40,6 @@ namespace mlir {
 #include "TritonAMDGPUTransforms/Passes.h.inc"
 
 namespace {
-
 // ========================== HCU Utility Functions ==========================
 void collectAssumptionsForFuncArgPtr(ModuleOp mod, DenseMap<Value, SetVector<Operation *>> &assumptions) {
   mod.walk([&](LLVM::AssumeOp op) {
@@ -128,7 +127,7 @@ bool isFuncArgPtrWithNonNegativeAssumption(mlir::Value value,
 
   return false;
 }
-// ========================== HCU Utility Functions ==========================
+
 
 // Return true iff the given value v is a tensor splatting from 1 (int).
 // The usefulness of this func stems from the fact than if a buffer-op's mask
@@ -148,7 +147,7 @@ bool isSplatOneConstTensor(const Value v) {
 bool isByteOffsetWithin4GB(triton::AddPtrOp addPtrOp,
                            std::shared_ptr<DataFlowSolver> solver) {
   Value elemIdx = addPtrOp.getOffset();
-  LDBG("Determing value-range of element-index: " << elemIdx);
+  LDBG("Determining value-range of element-index: " << elemIdx);
 
   // step 1: Get the value range of the element index
   const auto *lattice =
@@ -174,9 +173,6 @@ bool isByteOffsetWithin4GB(triton::AddPtrOp addPtrOp,
     return false;
 
   // step 2: Get element type and size.
-  // e.g. addPtrOp.getType is tensor<64x64x!tt.ptr<f16>, then elemTy is
-  // !tt.ptr<f16>, and dereferencing elemTy gets f16.
-  // TODO: Not sure if we need to keep dereferencing in a loop.
   Type elemTy = getElementTypeOrSelf(addPtrOp.getType());
   while (auto ptrTy = dyn_cast<triton::PointerType>(elemTy))
     elemTy = ptrTy.getPointeeType();
@@ -195,8 +191,8 @@ bool isByteOffsetWithin4GB(triton::AddPtrOp addPtrOp,
   int64_t szLimit4GB = (int64_t{1} << 32) - 9;
 
   LDBG("element bit sz:" << elemBitSz << ", max byte offset:" << byteOfst
-                         << ((szLimit4GB > byteOfst) ? ", out of range"
-                                                     : ", in range"));
+                         << ((szLimit4GB > byteOfst) ? ", in range"
+                                                     : ", out of range"));
 
   return byteOfst <= szLimit4GB;
 }
@@ -221,15 +217,15 @@ bool isFuncArgWith32bitPtrRange(mlir::Value value) {
   return false;
 }
 
-// Quick analysis on the Triton IR to decide if we can safely use
-// buffer operations
+// Pure query: check whether the pointer can be lowered to buffer ops.
+// This function must not modify IR. The actual offset truncation (i64 -> i32)
+// is handled separately by truncateOffsetToI32().
 bool canUseBufferOps(Value ptr,
                      const DenseMap<Value, SetVector<Operation *>> &assumptions,
                      std::shared_ptr<DataFlowSolver> solver,
                      bool analyzeSmallTensorOfst) {
   // 1. Check if the pointer is uniform: i.e., if it comes from a uniform
-  // pointer(splatted) and non-uniform offset addition
-
+  // pointer(splatted) and non-uniform offset addition.
   LDBG("Buffer op checks for: " << ptr);
   auto addPtrOp = ptr.getDefiningOp<triton::AddPtrOp>();
   if (!addPtrOp)
@@ -240,97 +236,60 @@ bool canUseBufferOps(Value ptr,
     return false;
   LDBG("Pattern matched");
 
-  // 2. check if the offset is either 32 or 64-bit.
+  // 2. Check offset bit width. Buffer ops support i32 offsets natively;
+  // i64 offsets are truncated later if proven safe.
   Value offset = addPtrOp.getOffset();
   auto ofstBit =
       cast<RankedTensorType>(offset.getType()).getElementTypeBitWidth();
   LLVM_DEBUG(llvm::dbgs() << "offset bits:" << ofstBit << "\n");
 
-  // TODO: step 3 and 4 can be reversed to further optimize for performance.
-  // When the base-ptr is func argument and has tt.pointer_range=32 attribute,
-  // it's safe to promote the mem-op into buffer-op even if offset is a 64-bit
-  // value. If this is the case, offset need to be cast down to 32-bit.
-
-  // 3. Bail out if ofst cannot fit in 32-bit.
-  if (ofstBit != 32)
+  if (ofstBit != 32 && ofstBit != 64)
     return false;
 
-  // 4. If the base is function formal argument which has attribute
-  //  tt.point_range=32, then it's safe to promote this memory op into
-  //  bufferOp. In this case, if offset is 64-bit, we should cast it down to
-  //  32-bit.
+  // 3. Determine if buffer op conversion is safe via pointer_range attribute
+  // or range analysis.
+  bool isSafe = false;
   if (!analyzeSmallTensorOfst &&
       isFuncArgWith32bitPtrRange(maybeSplatOp.getSrc())) {
-    LDBG("base-ptr as tt.pointer_range=32 attribute");
-    return true;
+    LDBG("base-ptr has tt.pointer_range=32 attribute");
+    isSafe = true;
+  } else {
+    isSafe = isByteOffsetWithin4GB(addPtrOp, std::move(solver));
   }
 
   // Note: seeem unnecessary to check this here. current reserve this feature and need remove in future ?
-  if (isFuncArgPtrWithNonNegativeAssumption(maybeSplatOp.getSrc(), assumptions))
-    return true;
+  if (!isSafe &&
+      isFuncArgPtrWithNonNegativeAssumption(maybeSplatOp.getSrc(), assumptions))
+    isSafe = true;
 
-  return isByteOffsetWithin4GB(addPtrOp, std::move(solver));
+  return isSafe;
 }
 
-/// Insert `tt.assert` before each `amdgpu.buffer_{load,store}` so that the
-/// buffer instruction's element offset tensor encodes a byte offset in
-/// [0, 2^32-9] for active lanes (same field lowered to raw.ptr.buffer.* and
-/// compared against num_records). Scalar chunks folded into the resource base
-/// by pointer canonicalization are not added back here.
-static void emitBufferOpOffsetAssert(PatternRewriter &rewriter, Location loc,
-                                     Value tensorOffset, Type valueTy,
-                                     Value maskOrNull) {
-  auto offTy = cast<RankedTensorType>(tensorOffset.getType());
-  Value offsets = tensorOffset;
-  Type valueElemTy = getElementTypeOrSelf(valueTy);
-  const unsigned valueElemNBits =
-      std::max(8u, valueElemTy.getIntOrFloatBitWidth());
-  const int64_t elementByteWidth = valueElemNBits / 8;
-
-  auto i64TensorTy = RankedTensorType::get(
-      offTy.getShape(), rewriter.getI64Type(), offTy.getEncoding());
-  Value offI64 = rewriter.create<arith::ExtSIOp>(loc, i64TensorTy, offsets);
-
-  Value strideVal = rewriter.create<arith::ConstantOp>(
-      loc, i64TensorTy,
-      DenseElementsAttr::get(i64TensorTy,
-                             rewriter.getI64IntegerAttr(elementByteWidth)));
-  Value byteOff = rewriter.create<arith::MulIOp>(loc, offI64, strideVal);
-
-  const int64_t kMaxByteOff = (int64_t{1} << 32) - 9;
-  Value limitVal = rewriter.create<arith::ConstantOp>(
-      loc, i64TensorTy,
-      DenseElementsAttr::get(i64TensorTy,
-                             rewriter.getI64IntegerAttr(kMaxByteOff)));
-  Value withinLimit = rewriter.create<arith::CmpIOp>(
-      loc, arith::CmpIPredicate::sle, byteOff, limitVal);
-
-  Value zeroOff = rewriter.create<arith::ConstantOp>(
-      loc, offTy, DenseElementsAttr::get(offTy, rewriter.getI32IntegerAttr(0)));
-  Value nonNeg = rewriter.create<arith::CmpIOp>(
-      loc, arith::CmpIPredicate::sge, offsets, zeroOff);
-
-  Value boundsOk = rewriter.create<arith::AndIOp>(loc, nonNeg, withinLimit);
-
-  Value assertCond = boundsOk;
-  if (maskOrNull) {
-    auto maskTy = cast<RankedTensorType>(maskOrNull.getType());
-    Value splatFalse = rewriter.create<arith::ConstantOp>(
-        loc, maskTy, DenseElementsAttr::get(maskTy, rewriter.getBoolAttr(false)));
-    Value maskOff = rewriter.create<arith::CmpIOp>(
-        loc, arith::CmpIPredicate::eq, maskOrNull, splatFalse);
-    assertCond = rewriter.create<arith::OrIOp>(loc, maskOff, boundsOk);
-  }
-
-  rewriter.create<triton::AssertOp>(
-      loc, assertCond,
-      rewriter.getStringAttr(
-          "triton amdgpu buffer op: element_offset * elem_size must be in "
-          "[0, 2^32-9] bytes"));
+// Buffer ops require i32 offsets. If the offset is already i32, return it
+// as-is. If it is i64, insert an arith.trunci right before insertBefore.
+// The caller's insertion point is saved and restored automatically.
+Value truncateOffsetToI32(Value origOffset, OpBuilder &builder, Location loc,
+                          Operation *insertBefore) {
+  auto offsetTy = cast<RankedTensorType>(origOffset.getType());
+  if (offsetTy.getElementTypeBitWidth() == 32)
+    return origOffset;
+  OpBuilder::InsertionGuard guard(builder);
+  builder.setInsertionPoint(insertBefore);
+  auto i32Ty = RankedTensorType::get(offsetTy.getShape(), builder.getI32Type(),
+                                     offsetTy.getEncoding());
+  return arith::TruncIOp::create(builder, loc, i32Ty, origOffset);
 }
 
 // Extract stride of the blocked offset of LD/ST ops.
 Value getBlockStride(Location loc, Value offset, PatternRewriter &rewriter) {
+  // Buffer ops take an i32 offset; `truncateOffsetToI32` may insert
+  // `arith.trunci` from i64. That op sits in front of the offset chain that
+  // `getBlockStride` pattern-matches, so peel it. Any `trunci` here is from
+  // that helper (same pass); checking the result is i32 matches it.
+  if (auto truncOp = offset.getDefiningOp<arith::TruncIOp>()) {
+    if (getElementTypeOrSelf(truncOp.getResult().getType()).isInteger(32))
+      offset = truncOp.getIn();
+  }
   // canonicalize pointer pass sets block stride via
   // `offset:add-broadcast-muli-splat`, backtrace that pattern to reach the
   // stride.
@@ -344,6 +303,27 @@ Value getBlockStride(Location loc, Value offset, PatternRewriter &rewriter) {
               return maybeSplat.getSrc();
       }
   return nullptr;
+}
+
+// Buffer ops take Optional<I32> stride. getBlockStride walks the offset chain
+// and returns the splat's scalar source, which may be i64 when the kernel uses
+// i64 indices (e.g. row * stride + col with stride in i64).
+static Value maybeTruncateStrideToI32(Value stride, PatternRewriter &rewriter,
+                                      Location loc, Operation *insertBefore) {
+  if (!stride)
+    return stride;
+  auto intTy = dyn_cast<IntegerType>(stride.getType());
+  if (!intTy)
+    return stride;
+  if (intTy.getWidth() == 32)
+    return stride;
+  if (intTy.getWidth() == 64) {
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPoint(insertBefore);
+    return arith::TruncIOp::create(rewriter, loc, rewriter.getI32Type(),
+                                   stride);
+  }
+  return stride;
 }
 
 static constexpr int64_t kCacheSwizzleWideAccessBytes = 256;
@@ -486,8 +466,8 @@ static Value strideElementsToBytes(Location loc, Value strideElems,
   if (elemBytes == 1)
     return strideElems;
   Value elemBytesVal =
-      rewriter.create<arith::ConstantIntOp>(loc, elemBytes, 32);
-  return rewriter.create<arith::MulIOp>(loc, strideElems, elemBytesVal);
+      arith::ConstantIntOp::create(rewriter, loc, elemBytes, 32);
+  return arith::MulIOp::create(rewriter, loc, strideElems, elemBytesVal);
 }
 
 static std::optional<int64_t>
@@ -510,7 +490,7 @@ static Value makeNormalizedCacheSwizzleStride(Location loc, int64_t strideBytes,
          << " minRowPitch=" << minRowPitchBytes);
     return nullptr;
   }
-  return rewriter.create<arith::ConstantIntOp>(loc, normalized, 32);
+  return arith::ConstantIntOp::create(rewriter, loc, normalized, 32);
 }
 
 static Value resolveCacheSwizzleStride(Location loc, RankedTensorType ptrTensorTy,
@@ -540,7 +520,7 @@ static Value resolveCacheSwizzleStride(Location loc, RankedTensorType ptrTensorT
       LDBG("Inferred cache swizzle stride bytes: " << strideBytes
            << " rowPitch=" << minRowPitchBytes);
       return makeNormalizedCacheSwizzleStride(loc, strideBytes, minRowPitchBytes,
-                                              rewriter);
+                                            rewriter);
     }
     return strideElementsToBytes(loc, strideElems, elemBytes, rewriter);
   }
@@ -550,6 +530,63 @@ static Value resolveCacheSwizzleStride(Location loc, RankedTensorType ptrTensorT
        << " rowPitch=" << minRowPitchBytes);
   return makeNormalizedCacheSwizzleStride(loc, kDefaultCacheSwizzleStrideBytes,
                                           minRowPitchBytes, rewriter);
+}
+
+/// Insert `tt.assert` before each `amdgpu.buffer_{load,store}` so that the
+/// buffer instruction's element offset tensor encodes a byte offset in
+/// [0, 2^32-9] for active lanes (same field lowered to raw.ptr.buffer.* and
+/// compared against num_records). Scalar chunks folded into the resource base
+/// by pointer canonicalization are not added back here.
+static void emitBufferOpOffsetAssert(PatternRewriter &rewriter, Location loc,
+                                     Value tensorOffset, Type valueTy,
+                                     Value maskOrNull) {
+  auto offTy = cast<RankedTensorType>(tensorOffset.getType());
+  Value offsets = tensorOffset;
+  Type valueElemTy = getElementTypeOrSelf(valueTy);
+  const unsigned valueElemNBits =
+      std::max(8u, valueElemTy.getIntOrFloatBitWidth());
+  const int64_t elementByteWidth = valueElemNBits / 8;
+
+  auto i64TensorTy = RankedTensorType::get(
+      offTy.getShape(), rewriter.getI64Type(), offTy.getEncoding());
+  Value offI64 = arith::ExtSIOp::create(rewriter, loc, i64TensorTy, offsets);
+
+  Value strideVal = arith::ConstantOp::create(
+      rewriter, loc, i64TensorTy,
+      DenseElementsAttr::get(i64TensorTy,
+                             rewriter.getI64IntegerAttr(elementByteWidth)));
+  Value byteOff = arith::MulIOp::create(rewriter, loc, offI64, strideVal);
+
+  const int64_t kMaxByteOff = (int64_t{1} << 32) - 9;
+  Value limitVal = arith::ConstantOp::create(
+      rewriter, loc, i64TensorTy,
+      DenseElementsAttr::get(i64TensorTy,
+                             rewriter.getI64IntegerAttr(kMaxByteOff)));
+  Value withinLimit = arith::CmpIOp::create(
+      rewriter, loc, arith::CmpIPredicate::sle, byteOff, limitVal);
+
+  Value zeroOff = arith::ConstantOp::create(
+      rewriter, loc, offTy, DenseElementsAttr::get(offTy, rewriter.getI32IntegerAttr(0)));
+  Value nonNeg = arith::CmpIOp::create(
+      rewriter, loc, arith::CmpIPredicate::sge, offsets, zeroOff);
+
+  Value boundsOk = arith::AndIOp::create(rewriter, loc, nonNeg, withinLimit);
+
+  Value assertCond = boundsOk;
+  if (maskOrNull) {
+    auto maskTy = cast<RankedTensorType>(maskOrNull.getType());
+    Value splatFalse = arith::ConstantOp::create(
+        rewriter, loc, maskTy, DenseElementsAttr::get(maskTy, rewriter.getBoolAttr(false)));
+    Value maskOff = arith::CmpIOp::create(
+        rewriter, loc, arith::CmpIPredicate::eq, maskOrNull, splatFalse);
+    assertCond = arith::OrIOp::create(rewriter, loc, maskOff, boundsOk);
+  }
+
+  triton::AssertOp::create(
+      rewriter, loc, assertCond,
+      rewriter.getStringAttr(
+          "triton amdgpu buffer op: element_offset * elem_size must be in "
+          "[0, 2^32-9] bytes"));
 }
 
 // /*-----------------AtomicCAS-------------------*/
@@ -602,12 +639,6 @@ struct ConvertTritonAtomicCASOpToBufferAtomicCAS
           op, "CAS with unsupported memory ordering");
     }
 
-    auto addPtrOp = ptr.getDefiningOp<triton::AddPtrOp>();
-    Value tensorPtr = addPtrOp.getPtr();
-    Value tensorOffset = addPtrOp.getOffset();
-    auto splatOp = tensorPtr.getDefiningOp<triton::SplatOp>();
-    Value basePtr = splatOp.getSrc();
-
     // Buffer atomic CAS only supports i32/i64
     auto checkType = getElementTypeOrSelf(op.getVal());
     bool isSupportedType = checkType.isInteger(32) || checkType.isInteger(64);
@@ -615,6 +646,15 @@ struct ConvertTritonAtomicCASOpToBufferAtomicCAS
       return rewriter.notifyMatchFailure(op, "AtomicCAS with unsupported type");
     }
     LDBG("AtomicCAS supported type");
+
+    // All checks passed; now safe to modify IR.
+    auto addPtrOp = ptr.getDefiningOp<triton::AddPtrOp>();
+    Value tensorPtr = addPtrOp.getPtr();
+    Value offset = addPtrOp.getOffset();
+    Value tensorOffset =
+        truncateOffsetToI32(offset, rewriter, op->getLoc(), op);
+    auto splatOp = tensorPtr.getDefiningOp<triton::SplatOp>();
+    Value basePtr = splatOp.getSrc();
 
     // Buffer atomics support 32 and 64-bit operations, so inputs must be at
     // least 32-bits. Otherwise, fall back to the existing path for atomics
@@ -635,7 +675,9 @@ struct ConvertTritonAtomicCASOpToBufferAtomicCAS
     if (emitBufferOpsOffsetAssert)
       emitBufferOpOffsetAssert(rewriter, op->getLoc(), tensorOffset,
                                op.getVal().getType(), Value());
-    Value blockStride = getBlockStride(op->getLoc(), tensorOffset, rewriter);
+    Value blockStride = maybeTruncateStrideToI32(
+        getBlockStride(op->getLoc(), tensorOffset, rewriter), rewriter,
+        op->getLoc(), op);
     rewriter.replaceOpWithNewOp<triton::amdgpu::BufferAtomicCASOp>(
         op, op.getVal().getType(), basePtr, tensorOffset, op.getCmp(),
         op.getVal(), blockStride, sem, scope);
@@ -659,15 +701,14 @@ struct ConvertTritonAtomicRMWOpToBufferAtomicRMW
       mlir::MLIRContext *context,
       DenseMap<Value, SetVector<Operation *>> &assumptions,
       ModuleAxisInfoAnalysis &axisAnalysisPass,
-      std::shared_ptr<DataFlowSolver> solver, ISAFamily isaFamily,
-      bool analyzeSmallTensorOfst_, bool emitBufferOpsOffsetAssert_,
-      std::string arch_)
+      std::shared_ptr<DataFlowSolver> solver,
+      const TargetFeatures &targetFeatures, bool analyzeSmallTensorOfst_,
+      bool emitBufferOpsOffsetAssert_)
       : mlir::OpRewritePattern<triton::AtomicRMWOp>(context),
         assumptions(assumptions), axisAnalysisPass(axisAnalysisPass),
-        solver(std::move(solver)), isaFamily(isaFamily),
+        solver(std::move(solver)), targetFeatures(targetFeatures),
         analyzeSmallTensorOfst(analyzeSmallTensorOfst_),
-        emitBufferOpsOffsetAssert(emitBufferOpsOffsetAssert_),
-        arch(std::move(arch_)) {}
+        emitBufferOpsOffsetAssert(emitBufferOpsOffsetAssert_) {}
 
   mlir::LogicalResult
   matchAndRewrite(triton::AtomicRMWOp op,
@@ -708,12 +749,6 @@ struct ConvertTritonAtomicRMWOpToBufferAtomicRMW
           op, "RMW with unsupported memory ordering");
     }
 
-    auto addPtrOp = ptr.getDefiningOp<triton::AddPtrOp>();
-    Value tensorPtr = addPtrOp.getPtr();
-    Value tensorOffset = addPtrOp.getOffset();
-    auto splatOp = tensorPtr.getDefiningOp<triton::SplatOp>();
-    Value basePtr = splatOp.getSrc();
-
     // 4. Buffer atomic RMW does not support FP8 ops
     //    easier to just check what we support
     auto checkType = getElementTypeOrSelf(op.getVal());
@@ -725,13 +760,12 @@ struct ConvertTritonAtomicRMWOpToBufferAtomicRMW
     }
     LDBG("RMW supported type");
 
-    // HCU: bf16 is unsupported everywhere on CDNA3; f16 only works on gfx942
-    if (isaFamily == ISAFamily::CDNA3 && atomicRmwOp == RMWOp::FADD &&
-        (checkType.isBF16() || (checkType.isF16() && arch != "gfx942"))) {
+    if (atomicRmwOp == RMWOp::FADD &&
+        !targetFeatures.supportsBufferAtomicFadd(checkType)) {
       return rewriter.notifyMatchFailure(
-          op, "CDNA3 does not support 16-bit buffer atomic fadd");
+          op, "RMW FADD unsupported for this type on target");
     }
-    LDBG("RMW FADD supported 16-bit type");
+    LDBG("RMW FADD supported type");
 
     auto vecSize = getVectorSize(ptr, axisAnalysisPass);
     if (auto mask = op.getMask()) {
@@ -790,13 +824,24 @@ struct ConvertTritonAtomicRMWOpToBufferAtomicRMW
       return rewriter.notifyMatchFailure(op, "RMW requires opBitWidth >= 32");
     }
 
+    // All checks passed; now safe to modify IR.
+    auto addPtrOp = ptr.getDefiningOp<triton::AddPtrOp>();
+    Value tensorPtr = addPtrOp.getPtr();
+    Value offset = addPtrOp.getOffset();
+    Value tensorOffset =
+        truncateOffsetToI32(offset, rewriter, op->getLoc(), op);
+    auto splatOp = tensorPtr.getDefiningOp<triton::SplatOp>();
+    Value basePtr = splatOp.getSrc();
+
     Value maybeMask{};
     if (op.getMask() && !isSplatOneConstTensor(op.getMask()))
       maybeMask = op.getMask();
     if (emitBufferOpsOffsetAssert)
       emitBufferOpOffsetAssert(rewriter, op->getLoc(), tensorOffset,
                                op.getVal().getType(), maybeMask);
-    Value blockStride = getBlockStride(op->getLoc(), tensorOffset, rewriter);
+    Value blockStride = maybeTruncateStrideToI32(
+        getBlockStride(op->getLoc(), tensorOffset, rewriter), rewriter,
+        op->getLoc(), op);
     rewriter.replaceOpWithNewOp<triton::amdgpu::BufferAtomicRMWOp>(
         op, op.getVal().getType(), atomicRmwOp, basePtr, tensorOffset,
         op.getVal(), blockStride, sem, scope, maybeMask);
@@ -809,8 +854,7 @@ private:
   DenseMap<Value, SetVector<Operation *>> assumptions;
   ModuleAxisInfoAnalysis &axisAnalysisPass;
   std::shared_ptr<DataFlowSolver> solver;
-  ISAFamily isaFamily;
-  std::string arch;
+  TargetFeatures targetFeatures;
   bool analyzeSmallTensorOfst;
   bool emitBufferOpsOffsetAssert;
 };
@@ -827,10 +871,11 @@ struct ConvertTritonLoadToBufferLoad : public mlir::OpRewritePattern<SourceOp> {
   ConvertTritonLoadToBufferLoad(
       mlir::MLIRContext *context,
       DenseMap<Value, SetVector<Operation *>> &assumptions,
+      ModuleAxisInfoAnalysis &axisAnalysisPass,
       std::shared_ptr<DataFlowSolver> solver, bool analyzeSmallTensorOfst_,
       bool emitBufferOpsOffsetAssert_, bool bufferCacheSwizzleEnabled_)
       : mlir::OpRewritePattern<SourceOp>(context), assumptions(assumptions),
-        solver(std::move(solver)),
+        axisAnalysisPass(axisAnalysisPass), solver(std::move(solver)),
         analyzeSmallTensorOfst(analyzeSmallTensorOfst_),
         emitBufferOpsOffsetAssert(emitBufferOpsOffsetAssert_),
         bufferCacheSwizzleEnabled(bufferCacheSwizzleEnabled_) {}
@@ -848,7 +893,8 @@ struct ConvertTritonLoadToBufferLoad : public mlir::OpRewritePattern<SourceOp> {
     if (canUseBufferOps(ptr, assumptions, solver, analyzeSmallTensorOfst)) {
       auto addPtrOp = ptr.getDefiningOp<triton::AddPtrOp>();
       Value tensorPtr = addPtrOp.getPtr();
-      Value tensorOffset = addPtrOp.getOffset();
+      Value tensorOffset =
+        truncateOffsetToI32(addPtrOp.getOffset(), rewriter, op->getLoc(), op);
       auto splatOp = tensorPtr.getDefiningOp<triton::SplatOp>();
       Value basePtr = splatOp.getSrc();
       Value maybeOther{};
@@ -857,7 +903,9 @@ struct ConvertTritonLoadToBufferLoad : public mlir::OpRewritePattern<SourceOp> {
       Value maybeMask{};
       if (op.getMask() && !isSplatOneConstTensor(op.getMask()))
         maybeMask = op.getMask();
-      Value blockStride = getBlockStride(op->getLoc(), tensorOffset, rewriter);
+      Value blockStride = maybeTruncateStrideToI32(
+        getBlockStride(op->getLoc(), tensorOffset, rewriter), rewriter,
+        op->getLoc(), op);
       if constexpr (std::is_same_v<SourceOp, triton::LoadOp>) {
         auto ptrTensorTy = cast<RankedTensorType>(ptr.getType());
         blockStride = resolveCacheSwizzleStride(
@@ -874,9 +922,13 @@ struct ConvertTritonLoadToBufferLoad : public mlir::OpRewritePattern<SourceOp> {
 
       auto bufferLoadOp = [&]() {
         if constexpr (std::is_same_v<SourceOp, triton::LoadOp>) {
+          unsigned contig = getVectorSize(ptr, axisAnalysisPass);
+          if (maybeMask)
+            contig = std::min<unsigned>(
+                contig, axisAnalysisPass.getMaskAlignment(maybeMask));
           return triton::amdgpu::BufferLoadOp::create(
               rewriter, op->getLoc(), op.getType(), basePtr, tensorOffset,
-              blockStride, op.getCache(), maybeMask, maybeOther);
+              blockStride, op.getCache(), maybeMask, maybeOther, contig);
         } else if constexpr (std::is_same_v<
                                  SourceOp,
                                  triton::gpu::AsyncCopyGlobalToLocalOp>) {
@@ -926,6 +978,7 @@ private:
 
   // Assumptions collected through the function
   DenseMap<Value, SetVector<Operation *>> assumptions;
+  ModuleAxisInfoAnalysis &axisAnalysisPass;
   std::shared_ptr<DataFlowSolver> solver;
   bool analyzeSmallTensorOfst;
   bool emitBufferOpsOffsetAssert;
@@ -939,10 +992,12 @@ struct ConvertTritonStoreToBufferStore
   ConvertTritonStoreToBufferStore(
       mlir::MLIRContext *context,
       DenseMap<Value, SetVector<Operation *>> &assumptions,
+      ModuleAxisInfoAnalysis &axisAnalysisPass,
       std::shared_ptr<DataFlowSolver> solver, bool analyzeSmallTensorOfst_,
       bool emitBufferOpsOffsetAssert_, bool bufferCacheSwizzleEnabled_)
       : mlir::OpRewritePattern<triton::StoreOp>(context),
-        assumptions(assumptions), solver(std::move(solver)),
+        assumptions(assumptions), axisAnalysisPass(axisAnalysisPass),
+        solver(std::move(solver)),
         analyzeSmallTensorOfst(analyzeSmallTensorOfst_),
         emitBufferOpsOffsetAssert(emitBufferOpsOffsetAssert_),
         bufferCacheSwizzleEnabled(bufferCacheSwizzleEnabled_) {}
@@ -956,7 +1011,8 @@ struct ConvertTritonStoreToBufferStore
     if (canUseBufferOps(ptr, assumptions, solver, analyzeSmallTensorOfst)) {
       auto addPtrOp = ptr.getDefiningOp<triton::AddPtrOp>();
       Value tensorPtr = addPtrOp.getPtr();
-      Value tensorOffset = addPtrOp.getOffset();
+      Value tensorOffset =
+        truncateOffsetToI32(addPtrOp.getOffset(), rewriter, op->getLoc(), op);
       auto splatOp = tensorPtr.getDefiningOp<triton::SplatOp>();
       Value basePtr = splatOp.getSrc();
       Value maybeMask{};
@@ -969,9 +1025,13 @@ struct ConvertTritonStoreToBufferStore
       if (emitBufferOpsOffsetAssert)
         emitBufferOpOffsetAssert(rewriter, op->getLoc(), tensorOffset,
                                  op.getValue().getType(), maybeMask);
+      unsigned contig = getVectorSize(ptr, axisAnalysisPass);
+      if (maybeMask)
+        contig = std::min<unsigned>(
+            contig, axisAnalysisPass.getMaskAlignment(maybeMask));
       rewriter.replaceOpWithNewOp<triton::amdgpu::BufferStoreOp>(
           op, op.getValue(), basePtr, tensorOffset, blockStride, op.getCache(),
-          maybeMask);
+          maybeMask, contig);
       return success();
     }
     LDBG("Failed to convert: " << op);
@@ -981,6 +1041,7 @@ struct ConvertTritonStoreToBufferStore
 private:
   // Assumptions collected through the function
   DenseMap<Value, SetVector<Operation *>> assumptions;
+  ModuleAxisInfoAnalysis &axisAnalysisPass;
   std::shared_ptr<DataFlowSolver> solver;
   bool analyzeSmallTensorOfst;
   bool emitBufferOpsOffsetAssert;
@@ -998,8 +1059,7 @@ struct TritonAMDGPUConvertToBufferOpsPass
     MLIRContext *context = &getContext();
     RewritePatternSet patterns(context);
     ModuleOp mod = getOperation();
-    auto arch = getAMDArch(mod);
-    triton::AMD::TargetInfo targetInfo(arch ? arch->str() : "");
+    TargetFeatures targetFeatures{llvm::StringRef(gfxArch)};
 
     // Collect assumptions in the function
     DenseMap<Value, SetVector<Operation *>> assumptions =
@@ -1016,32 +1076,25 @@ struct TritonAMDGPUConvertToBufferOpsPass
 
     AMD::ModuleAxisInfoAnalysis axisInfoAnalysis(mod);
     const bool bufferCacheSwizzleEnabled =
-        this->bufferCacheSwizzle && arch &&
-        AMD::supportsBufferCacheSwizzle(*arch);
+        this->bufferCacheSwizzle &&
+        AMD::supportsBufferCacheSwizzle(llvm::StringRef(gfxArch));
     patterns.add<ConvertTritonLoadToBufferLoad<tt::LoadOp>,
                  ConvertTritonStoreToBufferStore>(
-        context, assumptions, solver, this->analyzeSmallTensorOfst,
-        this->emitBufferOpsOffsetAssert, bufferCacheSwizzleEnabled);
-    // BufferLoadToLds is only supported on CDNA3 and CDNA4
-    if (llvm::is_contained({ISAFamily::CDNA3, ISAFamily::CDNA4},
-                           targetInfo.getISAFamily())) {
+        context, assumptions, axisInfoAnalysis, solver,
+        this->analyzeSmallTensorOfst, this->emitBufferOpsOffsetAssert,
+        bufferCacheSwizzleEnabled);
+    if (targetFeatures.supportsBufferLoadToLocal()) {
       patterns
           .add<ConvertTritonLoadToBufferLoad<ttg::AsyncCopyGlobalToLocalOp>>(
-              context, assumptions, solver, this->analyzeSmallTensorOfst,
-              this->emitBufferOpsOffsetAssert, /*bufferCacheSwizzleEnabled=*/false);
+              context, assumptions, axisInfoAnalysis, solver,
+              this->analyzeSmallTensorOfst, this->emitBufferOpsOffsetAssert,
+              /*bufferCacheSwizzleEnabled=*/false);
     }
 
-    // Gate buffer atomics behind CDNA3 for now
-    // GFX942-specific assumptions regarding cache coherence are made when
-    // lowering to LLVM
-    triton::AMD::ISAFamily isaFamily =
-        triton::AMD::deduceISAFamily(archGenerationName);
-    if (this->allowBufferAtomics &&
-        (ISAFamily::CDNA3 == isaFamily || ISAFamily::CDNA4 == isaFamily))
+    if (this->allowBufferAtomics && targetFeatures.supportsBufferAtomicRMW())
       patterns.add<ConvertTritonAtomicRMWOpToBufferAtomicRMW>(
-          context, assumptions, axisInfoAnalysis, solver, isaFamily,
-          this->analyzeSmallTensorOfst, this->emitBufferOpsOffsetAssert,
-          archGenerationName);
+          context, assumptions, axisInfoAnalysis, solver, targetFeatures,
+          this->analyzeSmallTensorOfst, this->emitBufferOpsOffsetAssert);
     patterns.add<ConvertTritonAtomicCASOpToBufferAtomicCAS>(
         context, assumptions, axisInfoAnalysis, solver,
         this->analyzeSmallTensorOfst, this->emitBufferOpsOffsetAssert);
@@ -1050,5 +1103,6 @@ struct TritonAMDGPUConvertToBufferOpsPass
       signalPassFailure();
   }
 };
+
 
 } // namespace mlir

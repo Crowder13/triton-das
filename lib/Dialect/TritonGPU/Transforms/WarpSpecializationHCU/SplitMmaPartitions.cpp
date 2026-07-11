@@ -13,6 +13,7 @@
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/Partition.h"
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h"
+#include "WarpSpecialization/PartitionAttrs.h"
 
 using namespace mlir;
 using namespace mlir::triton;

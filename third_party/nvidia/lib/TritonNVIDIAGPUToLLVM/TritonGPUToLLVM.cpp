@@ -11,18 +11,27 @@
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/NVVMDialect.h"
 #include "mlir/Pass/Pass.h"
+#include "mlir/Pass/PassManager.h"
+#include "mlir/Transforms/Passes.h"
 #include "triton/Analysis/Allocation.h"
 #include "triton/Analysis/AxisInfo.h"
 #include "triton/Analysis/Membar.h"
+#include "triton/Conversion/TritonGPUToLLVM/Passes.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
+#include "triton/Dialect/Gluon/Transforms/Passes.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonInstrument/Transforms/ConSanTargetHooks.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonNvidiaGPU/Transforms/ClusterBarrierInsertion.h"
+#include "triton/Dialect/TritonNvidiaGPU/Transforms/ClusterBarrierMbarAllocator.h"
 
 #include "Allocation.h"
 #include "PatternTritonGPUOpToLLVM.h"
 #include "triton/Conversion/TritonGPUToLLVM/PatternTritonGPUOpToLLVM.h"
 #include "triton/Conversion/TritonGPUToLLVM/TypeConverter.h"
+
+namespace ttng = mlir::triton::nvidia_gpu;
 
 namespace mlir {
 namespace triton {
@@ -55,7 +64,11 @@ public:
     addLegalDialect<cf::ControlFlowDialect>();
     addLegalDialect<mlir::triton::nvgpu::NVGPUDialect>();
     addIllegalDialect<triton::TritonDialect>();
-    addIllegalDialect<triton::gpu::TritonGPUDialect>();
+    addDynamicallyLegalDialect<triton::gpu::TritonGPUDialect>(
+        [](mlir::Operation *op) {
+          // We handle the warp ID op during NVGPUToLLVM.
+          return isa<triton::gpu::WarpIdOp>(op);
+        });
     addIllegalDialect<triton::nvidia_gpu::TritonNvidiaGPUDialect>();
     addIllegalDialect<mlir::gpu::GPUDialect>();
     addLegalOp<mlir::UnrealizedConversionCastOp>();
@@ -76,6 +89,10 @@ struct ConvertTritonGPUToLLVM
       : ConvertTritonGPUToLLVMBase({computeCapability}) {}
   ConvertTritonGPUToLLVM(int32_t computeCapability, int32_t ptxVersion)
       : ConvertTritonGPUToLLVMBase({computeCapability, ptxVersion}) {}
+  ConvertTritonGPUToLLVM(int32_t computeCapability, int32_t ptxVersion,
+                         bool enableConcurrencySanitizer)
+      : ConvertTritonGPUToLLVMBase(
+            {computeCapability, ptxVersion, enableConcurrencySanitizer}) {}
 
   void runOnOperation() override {
     MLIRContext *context = &getContext();
@@ -86,8 +103,32 @@ struct ConvertTritonGPUToLLVM
     ModuleAllocation allocation(
         mod, mlir::triton::nvidia_gpu::getNvidiaAllocationAnalysisScratchSizeFn(
                  targetInfo));
-    ModuleMembarAnalysis membarPass(&allocation);
+    mlir::triton::nvidia_gpu::runClusterBarrierInsertion(allocation,
+                                                         computeCapability);
+    if (failed(mlir::triton::nvidia_gpu::runCrossCTAMBarrierInitSyncInsertion(
+            allocation, computeCapability)))
+      return signalPassFailure();
+    ModuleMembarAnalysis membarPass(&allocation, canSkipBarSync);
     membarPass.run();
+    if (enableConcurrencySanitizer) {
+      auto hooks = mlir::triton::instrument::createConSanHooks("nvidia");
+      assert(hooks && "no ConSan hooks registered for nvidia");
+      if (failed(mlir::triton::instrument::runConcurrencySanitizer(
+              mod, hooks.get())))
+        return signalPassFailure();
+      mlir::PassManager cleanupPm(context);
+      cleanupPm.addPass(mlir::triton::gluon::createGluonCanonicalize());
+      cleanupPm.addPass(mlir::createCSEPass());
+      if (failed(cleanupPm.run(mod)))
+        return signalPassFailure();
+    }
+    mlir::triton::nvidia_gpu::runClusterBarrierMbarAllocator(mod);
+    bool hasGlobalScratchAlloc = false;
+    mod.walk([&](triton::gpu::GlobalScratchAllocOp) {
+      hasGlobalScratchAlloc = true;
+    });
+    if (hasGlobalScratchAlloc)
+      mlir::triton::gpu::runGlobalScratchMemoryAllocation(mod);
 
     mlir::LowerToLLVMOptions option(context);
     option.overrideIndexBitwidth(32);
@@ -135,8 +176,8 @@ struct ConvertTritonGPUToLLVM
                                                  targetInfo, benefit);
     populateBarrierOpToLLVMPatterns(typeConverter, patterns, benefit,
                                     targetInfo);
-    populateTensorPtrOpsToLLVMPatterns(typeConverter, patterns, benefit);
-    populateClusterOpsToLLVMPatterns(typeConverter, patterns, benefit);
+    populateClusterOpsToLLVMPatterns(typeConverter, patterns, benefit,
+                                     targetInfo);
     mlir::triton::populateHistogramOpToLLVMPatterns(typeConverter, patterns,
                                                     targetInfo, benefit);
     mlir::triton::populatePrintOpToLLVMPattern(typeConverter, patterns,
@@ -169,8 +210,11 @@ struct ConvertTritonGPUToLLVM
                                                            patterns, benefit);
     mlir::triton::NVIDIA::populateFp4ToFpToLLVMPatterns(typeConverter, patterns,
                                                         benefit);
-    mlir::triton::populateInstrumentationToLLVMPatterns(
-        typeConverter, targetInfo, patterns, benefit);
+    mlir::triton::populateInstrumentationToLLVMPatterns(typeConverter, patterns,
+                                                        targetInfo);
+    mlir::triton::populateFpSanToLLVMPatterns(typeConverter, patterns);
+    mlir::triton::populateGSanToLLVMPatterns(typeConverter, patterns,
+                                             axisInfoAnalysis, targetInfo);
 
     TritonLLVMConversionTarget convTarget(*context);
     if (failed(applyPartialConversion(mod, convTarget, std::move(patterns))))
@@ -242,46 +286,27 @@ createConvertTritonGPUToLLVMPass(int32_t computeCapability,
                                                   ptxVersion);
 }
 
-bool NVIDIA::canSkipBarSync(Operation *before, Operation *after) {
-  // Multiple init barriers on the same allocation would usually not happen but
-  // that allows us to avoid barriers between multiple subslice of an array of
-  // mbarriers. This is still correct even if the inits happen on the same
-  // allocation.
-  if (isa<triton::nvidia_gpu::InitBarrierOp>(before) &&
-      isa<triton::nvidia_gpu::InitBarrierOp>(after))
+std::unique_ptr<OperationPass<ModuleOp>>
+createConvertTritonGPUToLLVMPass(int32_t computeCapability, int32_t ptxVersion,
+                                 bool enableConcurrencySanitizer) {
+  return std::make_unique<ConvertTritonGPUToLLVM>(computeCapability, ptxVersion,
+                                                  enableConcurrencySanitizer);
+}
+
+bool NVIDIA::canSkipBarSync(Operation *before, Operation *after,
+                            bool /*beforeIsRead*/, bool /*afterIsRead*/,
+                            Allocation *allocation) {
+  // These mbarrier ops are single threaded, so are always synchronized wrt.
+  // each other.
+  if (isa<ttng::InitBarrierOp, ttng::InvalBarrierOp, ttng::BarrierExpectOp>(
+          before) &&
+      isa<ttng::InitBarrierOp, ttng::InvalBarrierOp, ttng::BarrierExpectOp>(
+          after))
     return true;
 
-  if (isa<triton::nvidia_gpu::InvalBarrierOp>(before) &&
-      isa<triton::nvidia_gpu::InvalBarrierOp>(after))
-    return true;
-
-  //  We can't have a warp get ahead when we have a chain of mbarrier wait so we
-  //  need a barrier in between two WaitBarrierOp.
-  if (isa<triton::nvidia_gpu::WaitBarrierOp>(before) &&
-      isa<triton::nvidia_gpu::WaitBarrierOp>(after))
-    return false;
-
-  // Even though WaitBarrierOp, AsyncTMACopyGlobalToLocalOp and
-  // AsyncTMACopyGlobalToLocalOp read and write to the mbarrier allocation it is
-  // valid for them to happen in different order on different threads, therefore
-  // we don't need a barrier between those operations.
-  if (isa<triton::nvidia_gpu::WaitBarrierOp,
-          triton::nvidia_gpu::AsyncTMACopyGlobalToLocalOp,
-          triton::nvidia_gpu::AsyncTMAGatherOp,
-          triton::nvidia_gpu::BarrierExpectOp>(before) &&
-      isa<triton::nvidia_gpu::WaitBarrierOp,
-          triton::nvidia_gpu::AsyncTMACopyGlobalToLocalOp,
-          triton::nvidia_gpu::AsyncTMAGatherOp,
-          triton::nvidia_gpu::BarrierExpectOp>(after))
-    return true;
-
-  // A mbarrier wait is released only when the whole operations is done,
-  // therefore any thread can access the memory after the barrier even if some
-  // threads haven't reached the mbarrier wait.
-  if (isa<triton::nvidia_gpu::AsyncTMACopyGlobalToLocalOp,
-          triton::nvidia_gpu::AsyncTMAGatherOp,
-          triton::nvidia_gpu::WaitBarrierOp>(before) &&
-      !isa<triton::nvidia_gpu::InvalBarrierOp>(after))
+  // wait_barrier will never run ahead of the load it's waiting on
+  if (isa<ttng::TMALoadLikeOpInterface>(before) &&
+      isa<ttng::WaitBarrierOp>(after))
     return true;
 
   return false;

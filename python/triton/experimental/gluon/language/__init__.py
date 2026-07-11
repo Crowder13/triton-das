@@ -1,9 +1,11 @@
 from ._core import (
+    aggregate_replace,
     base_value,
     base_type,
     block_type,
     broadcast,
     cast,
+    clamp,
     constexpr,
     dtype,
     void,
@@ -81,9 +83,10 @@ from ._core import (
     static_range,
     store,
     sub,
-    thread_barrier,
+    barrier,
     to_linear_layout,
     to_tensor,
+    expect_zero,
     warp_specialize,
     where,
 )

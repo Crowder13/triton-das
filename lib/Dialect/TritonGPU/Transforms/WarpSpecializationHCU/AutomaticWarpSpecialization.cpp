@@ -11,6 +11,7 @@
 #include "triton/Dialect/TritonGPU/Transforms/PipeliningUtility.h"
 #include "triton/Dialect/TritonGPU/Transforms/AbarrierIdManager.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
+#include "WarpSpecialization/PartitionAttrs.h"
 
 using namespace mlir;
 using namespace triton;
@@ -33,6 +34,8 @@ namespace {
 // loop and annotate ops within its body.
 struct AnnotateRootPartitionPass
     : PassWrapper<AnnotateRootPartitionPass, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(AnnotateRootPartitionPass)
+
   void runOnOperation() override {
     ModuleOp module = getOperation();
     SetVector<int> rootId;

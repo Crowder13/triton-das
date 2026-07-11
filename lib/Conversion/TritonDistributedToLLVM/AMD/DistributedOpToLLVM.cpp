@@ -27,6 +27,7 @@
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/Triton/IR/Types.h"
+#include "triton/Dialect/TritonGPU/IR/Dialect.h"
 
 #include "triton/Dialect/Distributed/IR/Dialect.h"
 
@@ -123,8 +124,9 @@ public:
         assert((ptrTy.getAddressSpace() == 0 || ptrTy.getAddressSpace() == 1) &&
                "wrong address space.");
         Value ptrAfterCast = val;
-        ptrAfterCast = rewriter.create<LLVM::AddrSpaceCastOp>(
-            loc, LLVM::LLVMPointerType::get(rewriter.getContext()), val);
+        ptrAfterCast = LLVM::AddrSpaceCastOp::create(
+            rewriter, loc, LLVM::LLVMPointerType::get(rewriter.getContext()),
+            val);
         llvmOpearands.push_back(ptrAfterCast);
       } else {
         llvmOpearands.push_back(val);
@@ -155,7 +157,9 @@ public:
       }
       else{
 
-        auto castOp = rewriter.create<LLVM::AddrSpaceCastOp>(loc, retType, callOp.getResult())->getResult(0);
+        auto castOp = LLVM::AddrSpaceCastOp::create(rewriter, loc, retType,
+                                                    callOp.getResult())
+                          ->getResult(0);
         rewriter.replaceOp(op, castOp);
       }
     }
@@ -247,48 +251,44 @@ struct WaitOpConversion
 
     // init block
     rewriter.setInsertionPointToEnd(initBlock);
-    Value workIDX = rewriter.create<ROCDL::ThreadIdXOp>(loc, i32_ty);
-    rewriter.create<cf::BranchOp>(loc, whileEntryBlock, workIDX);
+    Value workIDX = ROCDL::ThreadIdXOp::create(rewriter, loc, i32_ty);
+    cf::BranchOp::create(rewriter, loc, whileEntryBlock, workIDX);
 
     // while entry block
     whileEntryBlock->addArgument(workIDX.getType(), loc);
     rewriter.setInsertionPointToEnd(whileEntryBlock);
     Value index = whileEntryBlock->getArgument(0);
     Value whileCond = b.icmp_slt(index, adaptor.getNumBarriers());
-    rewriter.create<cf::CondBranchOp>(loc, whileCond, loopBlock, yieldBlock);
+    cf::CondBranchOp::create(rewriter, loc, whileCond, loopBlock, yieldBlock);
 
     // loop block
     rewriter.setInsertionPointToEnd(loopBlock);
     auto basePtr = adaptor.getBarrierPtr();
     auto elemLlvmTy = this->getTypeConverter()->convertType(intType);
     auto newPtr = b.gep(basePtr.getType(), elemLlvmTy, basePtr, index);
-    LLVM::LoadOp loadOp = rewriter.create<LLVM::LoadOp>(
-        loc, elemLlvmTy, newPtr, /*alignment=*/numBytes,
+    LLVM::LoadOp loadOp = LLVM::LoadOp::create(
+        rewriter, loc, elemLlvmTy, newPtr, /*alignment=*/numBytes,
         /*isVolatile=*/false, /*isNonTemporal=*/false,
         /*isInvariant =*/false, /*isInvariantGroup=*/false, ordering,
         syncGroup);
 
-    Value pred = rewriter.create<LLVM::ICmpOp>(loc, LLVM::ICmpPredicate::ne,
-                                               loadOp.getResult(),
-                                               adaptor.getWaitValue());
-    rewriter.create<cf::CondBranchOp>(loc, pred, loopBlock, jumpBlock);
+    Value pred = LLVM::ICmpOp::create(rewriter, loc, LLVM::ICmpPredicate::ne,
+                                      loadOp.getResult(), adaptor.getWaitValue());
+    cf::CondBranchOp::create(rewriter, loc, pred, loopBlock, jumpBlock);
 
     // jump block
     rewriter.setInsertionPointToEnd(jumpBlock);
-    // why not use the i32 BlockDimXOp:
-    // there is a bug in the upstream createDimGetterFunctionCall, which will
-    // cause type mismatch(create binary operator with two operands of differing
-    // type) when LLVM-IR (MLIR) -> LLVM-IR (LLVM)
-    Value blockSize =
-        rewriter.create<ROCDL::BlockDimXOp>(loc, rewriter.getIntegerType(64));
-    blockSize = b.trunc(i32_ty, blockSize);
+    // ROCDL::BlockDimXOp was removed in MLIR 3.8; use compile-time CTA size.
+    int blockSizeVal = triton::gpu::lookupNumWarps(op) *
+                       triton::gpu::lookupThreadsPerWarp(rewriter);
+    Value blockSize = b.i32_val(blockSizeVal);
 
     Value barrier_idx = b.add(whileEntryBlock->getArgument(0), blockSize);
-    rewriter.create<cf::BranchOp>(loc, whileEntryBlock, barrier_idx);
+    cf::BranchOp::create(rewriter, loc, whileEntryBlock, barrier_idx);
 
     // yieldBlock
     rewriter.setInsertionPointToStart(yieldBlock);
-    auto preBarrier = rewriter.create<mlir::gpu::BarrierOp>(loc);
+    auto preBarrier = mlir::gpu::BarrierOp::create(rewriter, loc);
 
     rewriter.eraseOp(op);
     return success();

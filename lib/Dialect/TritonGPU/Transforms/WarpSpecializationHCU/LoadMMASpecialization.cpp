@@ -15,7 +15,6 @@
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonGPU/Transforms/WarpSpecialization.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
-#include "triton/Dialect/TritonNvidiaGPU/Transforms/TMAUtilities.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
 
 using namespace mlir;
@@ -91,15 +90,15 @@ static std::pair<Value, Value> postIncrementModulo(ImplicitLocOpBuilder &b,
                                                    Value index, Value phase,
                                                    unsigned numStages) {
   auto intCst = [&](int value) {
-    return b.create<arith::ConstantIntOp>(value, 32);
+    return arith::ConstantIntOp::create(b, b.getLoc(), value, 32);
   };
-  Value nextIndex = b.create<arith::AddIOp>(index, intCst(1));
-  Value nextPhase = b.create<arith::XOrIOp>(phase, intCst(1));
+  Value nextIndex = arith::AddIOp::create(b, b.getLoc(), index, intCst(1));
+  Value nextPhase = arith::XOrIOp::create(b, b.getLoc(), phase, intCst(1));
 
-  Value rollover = b.create<arith::CmpIOp>(arith::CmpIPredicate::eq, nextIndex,
+  Value rollover = arith::CmpIOp::create(b, b.getLoc(), arith::CmpIPredicate::eq, nextIndex,
                                            intCst(numStages));
-  nextIndex = b.create<arith::SelectOp>(rollover, intCst(0), nextIndex);
-  nextPhase = b.create<arith::SelectOp>(rollover, nextPhase, phase);
+  nextIndex = arith::SelectOp::create(b, b.getLoc(), rollover, intCst(0), nextIndex);
+  nextPhase = arith::SelectOp::create(b, b.getLoc(), rollover, nextPhase, phase);
 
   return {nextIndex, nextPhase};
 }
@@ -122,8 +121,8 @@ addIndexAndPhase(PartitionBuilder &b, scf::ForOp &loop, unsigned numStages,
 
   auto [nextIndex, nextPhase] = postIncrementModulo(b, index, phase, numStages);
   if (epilogue) {
-    nextIndex = b.create<arith::SelectOp>(epilogue, nextIndex, index);
-    nextPhase = b.create<arith::SelectOp>(epilogue, nextPhase, phase);
+    nextIndex = arith::SelectOp::create(b, b.getLoc(), epilogue, nextIndex, index);
+    nextPhase = arith::SelectOp::create(b, b.getLoc(), epilogue, nextPhase, phase);
   }
   yield->insertOperands(yield.getNumOperands(), {nextIndex, nextPhase});
 
@@ -142,7 +141,7 @@ static Value getUserPrecondition(ImplicitLocOpBuilder &b, scf::ForOp loop,
 
   OpBuilder::InsertionGuard guard(b);
   b.setInsertionPoint(loop);
-  Value trueVal = b.create<arith::ConstantOp>(b.getBoolAttr(true));
+  Value trueVal = arith::ConstantOp::create(b, b.getLoc(), b.getBoolAttr(true));
 
   Value userPred = trueVal;
   Operation *parentOp = domOp;
@@ -156,8 +155,8 @@ static Value getUserPrecondition(ImplicitLocOpBuilder &b, scf::ForOp loop,
     }
     Value cond = ifOp.getCondition();
     if (domOp->getParentRegion() == &ifOp.getElseRegion())
-      cond = b.create<arith::XOrIOp>(cond, trueVal);
-    userPred = b.create<arith::AndIOp>(userPred, cond);
+      cond = arith::XOrIOp::create(b, b.getLoc(), cond, trueVal);
+    userPred = arith::AndIOp::create(b, b.getLoc(), userPred, cond);
   }
 
   return userPred;
@@ -332,9 +331,9 @@ void PipelinedLoadGroup::allocateAref(scf::ForOp &loop, int numStages,
     emptyBarIds.push_back(barId);
     // All buffers are initially in the empty state.
     if (wdraEnabled && waspNumMmaWarps > 4)
-      b.create<ROCDL::HCUAbarrierArriveOp>(barId, 2);
+      ROCDL::HCUAbarrierArriveOp::create(b, b.getLoc(), barId, 2);
     else
-      b.create<ROCDL::HCUAbarrierArriveOp>(barId, 1);
+      ROCDL::HCUAbarrierArriveOp::create(b, b.getLoc(), barId, 1);
 
     barId = availableAbarrierIds[i * 2 + 1];
     createAbarrier(loop, barId, waspNumLoadWarps);
@@ -342,25 +341,6 @@ void PipelinedLoadGroup::allocateAref(scf::ForOp &loop, int numStages,
   }
   
   std::tie(index, phase) = addIndexAndPhase(b, loop, numStages);
-}
-
-static void lowerTMACopy(PartitionBuilder &b, Partition &loadPartition,
-                         StageCluster stageCluster, Operation *op,
-                         Value barrier, Value view) {
-  Value truePred = b.boolCst(true);
-  if (auto load = dyn_cast<DescriptorLoadOp>(op)) {
-    auto indices = ttng::translateTMAIndices(
-        b, load.getLoc(), load.getDesc().getType().getBlockType().getEncoding(),
-        load.getIndices());
-    b.createInto<ttng::AsyncTMACopyGlobalToLocalOp>(loadPartition, stageCluster,
-                                                    load.getDesc(), indices,
-                                                    barrier, view, truePred);
-  } else {
-    auto gather = cast<DescriptorGatherOp>(op);
-    b.createInto<ttng::AsyncTMAGatherOp>(
-        loadPartition, stageCluster, gather.getDesc(), gather.getXOffsets(),
-        gather.getYOffset(), barrier, view, truePred);
-  }
 }
 
 LogicalResult PipelinedLoadGroup::lowerLoads(WarpSchedule &schedule,
@@ -385,12 +365,12 @@ LogicalResult PipelinedLoadGroup::lowerLoads(WarpSchedule &schedule,
 
   // Producer acquire.
   StageCluster stageCluster = getStageCluster(firstLoad->loadOp);
-  auto intCst = [&](int value) { return b.create<arith::ConstantIntOp>(value, 32); };
+  auto intCst = [&](int value) { return arith::ConstantIntOp::create(b, b.getLoc(), value, 32); };
   Value curEmptyBarId = intCst(emptyBarIds.back());
   {
     Value isFirstStage =
-        b.create<arith::CmpIOp>(arith::CmpIPredicate::eq, index, intCst(0));
-    curEmptyBarId = b.create<arith::SelectOp>(
+        arith::CmpIOp::create(b, b.getLoc(), arith::CmpIPredicate::eq, index, intCst(0));
+    curEmptyBarId = arith::SelectOp::create(b, b.getLoc(), 
         isFirstStage, intCst(emptyBarIds.front()), curEmptyBarId);
   }
   b.setInsertionPoint(firstAllocOp);
@@ -404,12 +384,12 @@ LogicalResult PipelinedLoadGroup::lowerLoads(WarpSchedule &schedule,
     b.setInsertionPoint(liveBeforeOp);
     Partition &userPartition = *schedule.getPartition(liveBeforeOp);
     StageCluster userStageCluster = getStageCluster(liveBeforeOp);
-    auto intCst = [&](int value) { return b.create<arith::ConstantIntOp>(value, 32); };
+    auto intCst = [&](int value) { return arith::ConstantIntOp::create(b, b.getLoc(), value, 32); };
     Value curReadyBarId = intCst(readyBarIds.back());
     {
       Value isFirstStage =
-          b.create<arith::CmpIOp>(arith::CmpIPredicate::eq, index, intCst(0));
-      curReadyBarId = b.create<arith::SelectOp>(
+          arith::CmpIOp::create(b, b.getLoc(), arith::CmpIPredicate::eq, index, intCst(0));
+      curReadyBarId = arith::SelectOp::create(b, b.getLoc(), 
           isFirstStage, intCst(readyBarIds.front()), curReadyBarId);
     }
     b.createInto<ROCDL::HCUAbarrierTryWaitOp>(userPartition, userStageCluster, curReadyBarId, phase);
@@ -475,8 +455,8 @@ LogicalResult PipelinedLoadGroup::lowerLoads(WarpSchedule &schedule,
   b.setInsertionPoint(lastLoadAndStore);
   Value curReadyBarId = intCst(readyBarIds.back());
   for (int i = readyBarIds.size() - 2; i >= 0; --i) {
-    Value cond = b.create<arith::CmpIOp>(arith::CmpIPredicate::eq, index, intCst(i));
-    curReadyBarId = b.create<arith::SelectOp>(cond, intCst(readyBarIds[i]), curReadyBarId);
+    Value cond = arith::CmpIOp::create(b, b.getLoc(), arith::CmpIPredicate::eq, index, intCst(i));
+    curReadyBarId = arith::SelectOp::create(b, b.getLoc(), cond, intCst(readyBarIds[i]), curReadyBarId);
   }
   b.setInsertionPointAfter(lastLoadAndStore);
   b.createInto<ROCDL::HCUAbarrierArriveOp>(loadPartition, stageCluster, curReadyBarId, 1);

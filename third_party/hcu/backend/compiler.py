@@ -466,7 +466,8 @@ class HIPBackend(BaseBackend):
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
         passes.common.add_inliner(pm)
-        passes.ttir.add_rewrite_tensor_pointer(pm)
+        # Triton 3.8: add_rewrite_tensor_pointer removed from ttir bindings.
+        # passes.ttir.add_rewrite_tensor_pointer(pm)
         passes.ttir.add_rewrite_tensor_descriptor_to_pointer(pm)
         passes.common.add_canonicalizer(pm)
         passes.ttir.add_combine(pm)
@@ -500,6 +501,8 @@ class HIPBackend(BaseBackend):
                                                  options.kpack,
                                                  options.mmac_layout_force)
         passes.ttgpuir.add_remove_layout_conversions(pm)
+        # Triton 3.8 upstream AMD always runs add_optimize_epilogue; HCU keeps it
+        # configurable via knobs.amd.optimize_epilogue / OPTIMIZE_EPILOGUE.
         if options.optimize_epilogue:
             amd.passes.ttgpuir.add_optimize_epilogue(pm)
         amd.passes.ttgpuir.add_optimize_dot_operands(pm, options.arch)
@@ -514,8 +517,8 @@ class HIPBackend(BaseBackend):
         passes.ttir.add_triton_licm(pm)
         passes.common.add_canonicalizer(pm)
 
-        global_prefetch = getattr(knobs.amd, "global_prefetch", 0)
-        local_prefetch = getattr(knobs.amd, "local_prefetch", 0)
+        global_prefetch = knobs.amd.global_prefetch
+        local_prefetch = knobs.amd.local_prefetch
         use_async_copy = knobs.amd.use_async_copy
 
         # The `local-prefetch` scheduling variant requires turning on buffer ops.
@@ -529,18 +532,20 @@ class HIPBackend(BaseBackend):
         amd.passes.ttgpuir.add_schedule_loops(pm, options.num_stages)
 
         if not options.wasp_enabled:
-            if hasattr(amd.passes.ttgpuir, "add_stream_pipeline"):
-                amd.passes.ttgpuir.add_stream_pipeline(
-                    pm, options.num_stages, global_prefetch, local_prefetch, use_async_copy, use_block_pingpong
-                )
-            else:
-                amd.passes.ttgpuir.add_pipeline(pm, use_async_copy, use_block_pingpong)
+            # Triton 3.8: add_stream_pipeline removed from amd bindings.
+            # if hasattr(amd.passes.ttgpuir, "add_stream_pipeline"):
+            #     amd.passes.ttgpuir.add_stream_pipeline(
+            #         pm, options.num_stages, global_prefetch, local_prefetch, use_async_copy, use_block_pingpong
+            #     )
+            # else:
+            amd.passes.ttgpuir.add_pipeline(pm, use_async_copy, use_block_pingpong)
         if use_async_copy:
             amd.passes.ttgpuir.add_coalesce_async_copy(pm, options.arch)
         passes.common.add_canonicalizer(pm)
-        if options.schedule_hint.lower() != "none":
-            for hint in options.schedule_hint.split(","):
-                amd.passes.ttgpuir.insert_instruction_sched_hints(pm, hint)
+        # Triton 3.8: insert_instruction_sched_hints removed from amd bindings.
+        # if options.schedule_hint.lower() != "none":
+        #     for hint in options.schedule_hint.split(","):
+        #         amd.passes.ttgpuir.insert_instruction_sched_hints(pm, hint)
         passes.ttgpuir.add_remove_layout_conversions(pm)
 
         hcu.passes.ttgpuir.add_mls_lowering_pass(pm)
@@ -549,7 +554,7 @@ class HIPBackend(BaseBackend):
         if is_in_thread_transpose_enabled(options.arch):
             amd.passes.ttgpuir.add_in_thread_transpose(pm)
             passes.ttgpuir.add_remove_layout_conversions(pm)
-        amd.passes.ttgpuir.add_reorder_instructions(pm)
+        passes.ttgpuir.add_reorder_instructions(pm)
         if use_block_pingpong and options.num_stages > 1:
             amd.passes.ttgpuir.add_block_pingpong(pm, options.num_stages)
 
@@ -565,6 +570,8 @@ class HIPBackend(BaseBackend):
         if knobs.amd.use_buffer_ops:
             amd.passes.ttgpuir.add_canonicalize_pointers(pm)
             passes.common.add_canonicalizer(pm)
+            # HCU convert_to_buffer_ops passes extra HCU-only flags; upstream 3.8 AMD
+            # uses a slimmer add_convert_to_buffer_ops (always on when use_buffer_ops).
             hcu.passes.ttgpuir.add_convert_to_buffer_ops(
                 pm,
                 options.arch,
@@ -614,12 +621,13 @@ class HIPBackend(BaseBackend):
         # If custom_lds_size = 0, pass will consider all LDS is available for one threads block,
         # LDS size is determined by provided arch name.
         custom_lds_size = 0
-        amd.passes.ttgpuir.add_optimize_lds_usage(pm, options.arch, custom_lds_size)
+        # Triton 3.8: add_optimize_lds_usage removed from amd bindings.
+        # amd.passes.ttgpuir.add_optimize_lds_usage(pm, options.arch, custom_lds_size)
         passes.convert.add_scf_to_cf(pm)
         passes.gluon.add_inliner(pm)
         passes.convert.add_index_to_llvmir(pm)
 
-        amd.passes.ttgpuir.add_allocate_shared_memory(pm)
+        amd.passes.ttgpuir.add_allocate_shared_memory(pm, options.arch)
         # instrumentation point here so we can override IRs above (e.g., ttir and ttgir)
         if HIPBackend.instrumentation:
             HIPBackend.instrumentation.patch("ttgpuir_to_llvmir", pm, mod.context)
@@ -652,8 +660,9 @@ class HIPBackend(BaseBackend):
             passes.common.add_cse(pm)
             passes.common.add_symbol_dce(pm)
 
-        if options.schedule_hint.lower() != "none":
-            amd.passes.ttgpuir.lower_instruction_sched_hints(pm, options.arch, options.num_stages)
+        # Triton 3.8: lower_instruction_sched_hints removed from amd bindings.
+        # if options.schedule_hint.lower() != "none":
+        #     amd.passes.ttgpuir.lower_instruction_sched_hints(pm, options.arch, options.num_stages)
 
         # This can not be moved below the di_scope pass
         if HIPBackend.instrumentation:
@@ -662,7 +671,7 @@ class HIPBackend(BaseBackend):
         if not knobs.compilation.disable_line_info and not knobs.compilation.dump_ir_extract_di_local_variables:
             passes.llvmir.add_di_scope(pm)
 
-        amd.passes.ttgpuir.add_builtin_func_to_llvmir(pm, __HIP_FTZ)
+        amd.passes.ttgpuir.add_builtin_func_to_llvmir(pm, options.arch, __HIP_FTZ)
         # TritonDistributed Extension: libdevice -> llvm
         distributed.passes.ttgpuir.amd.add_lib_device_to_llvmir(pm, __HIP_FTZ)
         pm.run(mod, 'make_llir')
@@ -709,16 +718,20 @@ class HIPBackend(BaseBackend):
         total_num_warps = total_num_warps if total_num_warps is not None else options.num_warps
 
         # Set kernel attributes first given this may affect later optimizations.
+        # The kernel is the only non-declaration function with external linkage;
+        # helpers such as __triton_assert_fail use internal linkage.
         fns = [fn for fn in llvm_mod.get_functions() if not fn.is_declaration()]
+        kernel_fn = next((fn for fn in fns if fn.is_external_linkage()), None)
+        if not kernel_fn:
+            raise RuntimeError("Could not find kernel function")
         # If wdra is enabled, this attribute is required by the LLVM backend.
         if options.wdra_enabled:
-            fns[0].add_fn_attr("hcu-wdra-waves-per-tg", str(total_num_warps))
-        # The public kernel should be kernel 0.
-        fns[0].set_calling_conv(amd.CALLING_CONV_AMDGPU_KERNEL)
-        fns[0].add_fn_attr("amdgpu-flat-work-group-size", f"1,{total_num_warps*options.warp_size}")
+            kernel_fn.add_fn_attr("hcu-wdra-waves-per-tg", str(total_num_warps))
+        kernel_fn.set_calling_conv(amd.CALLING_CONV_AMDGPU_KERNEL)
+        kernel_fn.add_fn_attr("amdgpu-flat-work-group-size", f"1,{total_num_warps*options.warp_size}")
         if "memory-bound-attention" in options.schedule_hint.split(','):
-            fns[0].add_fn_attr("amdgpu-sched-strategy", "iterative-ilp")
-        fns[0].add_fn_attr("uniform-work-group-size", "true")
+            kernel_fn.add_fn_attr("amdgpu-sched-strategy", "iterative-ilp")
+        kernel_fn.add_fn_attr("uniform-work-group-size", "true")
         # LLVM AMDGPU backend supports the attribute "amdgpu-waves-per-eu"="<min>[, <max>]".
         # This attribute may be attached to a kernel function definition and is an optimization hint.
         # <min> parameter specifies the requested minimum number of waves per EU, and optional <max> parameter
@@ -729,18 +742,18 @@ class HIPBackend(BaseBackend):
         # Specifying N, N forces LLVM to focus on a single register count, simplifies some heuristics
         # and may improve scheduling.
         # FIXME: Keep legacy HCU behavior from Triton 3.1.x, need check triton-llvm waves_per_eu {0} or {0, 0} why not eliminate
-        # fns[0].add_fn_attr("amdgpu-waves-per-eu", f"{options.waves_per_eu}, {options.waves_per_eu}")
-        fns[0].add_fn_attr("amdgpu-waves-per-eu", f"{options.waves_per_eu}")
+        # kernel_fn.add_fn_attr("amdgpu-waves-per-eu", f"{options.waves_per_eu}, {options.waves_per_eu}")
+        kernel_fn.add_fn_attr("amdgpu-waves-per-eu", f"{options.waves_per_eu}")
         denormal_mode = "preserve-sign" if options.allow_flush_denorm else "ieee"
-        fns[0].add_fn_attr("denormal-fp-math-f32", denormal_mode)
+        kernel_fn.add_fn_attr("denormal-fp-math-f32", denormal_mode)
         if knobs.compilation.enable_asan:
-            fns[0].add_fn_target_feature("+xnack")
-            fns[0].add_fn_asan_attr()
+            kernel_fn.add_fn_target_feature("+xnack")
+            kernel_fn.add_fn_asan_attr()
 
         # Hint the compiler that we'd like the firmware to set the kernel arguments
         # to user SGPRs so that the kernel does not need to s_load its arguments
         # from memory.
-        amd.set_all_fn_arg_inreg(fns[0])
+        amd.set_all_fn_arg_inreg(kernel_fn)
         metadata['use_nvshmem'] = False
         for k in llvm_mod.get_functions():
             if "nvshmem" in k.name and k.is_declaration():
@@ -772,12 +785,12 @@ class HIPBackend(BaseBackend):
         # optimize_module from calls to @llvm.amdgcn.workgroup.id.x/y/z(). We cannot rely on this because a
         # dispatch dimensions might be used even if there is no program_id() call for it.
         if amd.has_architected_sgprs(options.arch):
-            fns[0].remove_fn_attr("amdgpu-no-workgroup-id-x")
-            fns[0].remove_fn_attr("amdgpu-no-workgroup-id-y")
-            fns[0].remove_fn_attr("amdgpu-no-workgroup-id-z")
+            kernel_fn.remove_fn_attr("amdgpu-no-workgroup-id-x")
+            kernel_fn.remove_fn_attr("amdgpu-no-workgroup-id-y")
+            kernel_fn.remove_fn_attr("amdgpu-no-workgroup-id-z")
 
         if knobs.amd.scalarize_packed_fops:
-            amd.add_scalarize_packed_fops_llvm_pass(fns[0])
+            amd.add_scalarize_packed_fops_llvm_pass(kernel_fn)
 
         # Get some metadata
         metadata["shared"] = src.get_int_attr("ttg.shared")

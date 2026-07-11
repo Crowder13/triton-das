@@ -59,8 +59,8 @@ private:
         [&rewriter, &loc](Type dtype, Value inputPtr, int align,
                           LLVM::AtomicOrdering ordering,
                           std::optional<StringRef> scopeStr = std::nullopt) {
-          return rewriter.create<LLVM::LoadOp>(
-              loc, dtype, inputPtr, /*alignment=*/align,
+          return LLVM::LoadOp::create(
+              rewriter, loc, dtype, inputPtr, /*alignment=*/align,
               /*isVolatile=*/false, /*isNonTemporal=*/false,
               /*isInvariant =*/false, /*isInvariantGroup=*/false, ordering,
               scopeStr.value_or(StringRef()));
@@ -70,8 +70,8 @@ private:
         [&rewriter, &loc](Value value, Value inputPtr, int align,
                           LLVM::AtomicOrdering ordering,
                           std::optional<StringRef> scopeStr = std::nullopt) {
-          return rewriter.create<LLVM::StoreOp>(
-              loc, value, inputPtr, /*alignment=*/align,
+          return LLVM::StoreOp::create(
+              rewriter, loc, value, inputPtr, /*alignment=*/align,
               /*isVolatile =*/false, /*isNonTemporal*/ false,
               /*isInvariantGroup=*/false, ordering,
               scopeStr.value_or(StringRef()));
@@ -81,8 +81,8 @@ private:
         [&rewriter, &loc](Value atomicAddr, Value value,
                           LLVM::AtomicOrdering ordering,
                           std::optional<StringRef> scopeStr = std::nullopt) {
-          return rewriter.create<LLVM::AtomicRMWOp>(
-              loc, LLVM::AtomicBinOp::add, atomicAddr, value, ordering,
+          return LLVM::AtomicRMWOp::create(
+              rewriter, loc, LLVM::AtomicBinOp::add, atomicAddr, value, ordering,
               scopeStr.value_or(StringRef()), /*alignment=*/4);
         };
 
@@ -92,34 +92,34 @@ private:
                           LLVM::AtomicOrdering failureOrdering,
                           std::optional<StringRef> scopeStr = std::nullopt) {
           // Prepare the value for the atomic operation.
-          auto cmpVal = rewriter.create<LLVM::LoadOp>(loc, i32_ty, compare,
-                                                      /*alignment=*/4);
-          auto cmpxchg = rewriter.create<LLVM::AtomicCmpXchgOp>(
-              loc, atomicAddr, cmpVal, value, successOrdering, failureOrdering,
-              scopeStr.value_or(StringRef()), /*alignment=*/4);
+          auto cmpVal = LLVM::LoadOp::create(rewriter, loc, i32_ty, compare,
+                                             /*alignment=*/4);
+          auto cmpxchg = LLVM::AtomicCmpXchgOp::create(
+              rewriter, loc, atomicAddr, cmpVal, value, successOrdering,
+              failureOrdering, scopeStr.value_or(StringRef()), /*alignment=*/4);
           // Extract the result value and condition from the struct.
           // 0th is the old value at the ptr, 1st is the compare result: true if
           // equal.
-          auto atomPtrVal = rewriter.create<LLVM::ExtractValueOp>(
-              loc, cmpxchg, SmallVector<int64_t>{0});
-          auto equalToCmpVal = rewriter.create<LLVM::ExtractValueOp>(
-              loc, cmpxchg, SmallVector<int64_t>{1});
+          auto atomPtrVal = LLVM::ExtractValueOp::create(
+              rewriter, loc, cmpxchg, SmallVector<int64_t>{0});
+          auto equalToCmpVal = LLVM::ExtractValueOp::create(
+              rewriter, loc, cmpxchg, SmallVector<int64_t>{1});
 
           Block *curBlock = rewriter.getInsertionBlock();
           Block *endBlock =
               rewriter.splitBlock(curBlock, rewriter.getInsertionPoint());
           Block *trueBlock = rewriter.createBlock(endBlock);
           rewriter.setInsertionPointToEnd(curBlock);
-          rewriter.create<LLVM::CondBrOp>(loc, equalToCmpVal, trueBlock,
-                                          endBlock);
+          LLVM::CondBrOp::create(rewriter, loc, equalToCmpVal, trueBlock,
+                                 endBlock);
 
           // If the compare was successful, store the value at the atomic
           // address.
           rewriter.setInsertionPointToStart(trueBlock);
-          (void)rewriter.create<LLVM::StoreOp>(loc, value, atomicAddr,
-                                               /*alignment=*/4);
+          (void)LLVM::StoreOp::create(rewriter, loc, value, atomicAddr,
+                                      /*alignment=*/4);
 
-          rewriter.create<LLVM::BrOp>(loc, endBlock);
+          LLVM::BrOp::create(rewriter, loc, endBlock);
           rewriter.setInsertionPointToStart(endBlock);
           // Return the value at the atomic address regardless of the compare
           // result.
@@ -161,15 +161,15 @@ private:
 
     else if (calleeName == "__triton_hip_store_release_workgroup") {
       assert(operands.size() == 1);
-      Value one = rewriter.create<LLVM::ConstantOp>(
-          loc, i32_ty, IntegerAttr::get(i32_ty, 1));
+      Value one = LLVM::ConstantOp::create(
+          rewriter, loc, i32_ty, IntegerAttr::get(i32_ty, 1));
       (void)buildAtomicStore(one, operands[0], 8, LLVM::AtomicOrdering::release,
                              "workgroup-one-as");
       replacementOp = one.getDefiningOp();
     } else if (calleeName == "__triton_hip_store_relaxed_workgroup") {
       assert(operands.size() == 1);
-      Value one = rewriter.create<LLVM::ConstantOp>(
-          loc, i32_ty, IntegerAttr::get(i32_ty, 1));
+      Value one = LLVM::ConstantOp::create(
+          rewriter, loc, i32_ty, IntegerAttr::get(i32_ty, 1));
       (void)buildAtomicStore(one, operands[0], 8,
                              LLVM::AtomicOrdering::monotonic,
                              "workgroup-one-as");
@@ -183,8 +183,8 @@ private:
       replacementOp = operands[1].getDefiningOp();
     } else if (calleeName == "__triton_hip_store_relaxed_agent") {
       assert(operands.size() == 1);
-      Value one = rewriter.create<LLVM::ConstantOp>(
-          loc, i32_ty, IntegerAttr::get(i32_ty, 1));
+      Value one = LLVM::ConstantOp::create(
+          rewriter, loc, i32_ty, IntegerAttr::get(i32_ty, 1));
       (void)buildAtomicStore(one, operands[0], 8,
                              LLVM::AtomicOrdering::monotonic, "agent-one-as");
       replacementOp = one.getDefiningOp();
@@ -212,13 +212,13 @@ private:
     // }
     else if (calleeName == "__triton_hip_syncthreads") {
       assert(operands.size() == 0);
-      (void)rewriter.create<LLVM::FenceOp>(loc, LLVM::AtomicOrdering::release,
-                                           "workgroup");
-      (void)rewriter.create<ROCDL::SBarrierOp>(loc);
-      (void)rewriter.create<LLVM::FenceOp>(loc, LLVM::AtomicOrdering::acquire,
-                                           "workgroup");
-      Value zero = rewriter.create<LLVM::ConstantOp>(
-          loc, i64_ty, IntegerAttr::get(i64_ty, 0));
+      (void)LLVM::FenceOp::create(rewriter, loc, LLVM::AtomicOrdering::release,
+                                  "workgroup");
+      (void)ROCDL::SBarrierOp::create(rewriter, loc);
+      (void)LLVM::FenceOp::create(rewriter, loc, LLVM::AtomicOrdering::acquire,
+                                  "workgroup");
+      Value zero = LLVM::ConstantOp::create(
+          rewriter, loc, i64_ty, IntegerAttr::get(i64_ty, 0));
       replacementOp = zero.getDefiningOp();
     }
 

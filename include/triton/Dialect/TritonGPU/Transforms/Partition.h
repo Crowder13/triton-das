@@ -103,6 +103,7 @@ public:
 
   // Utility to be used when the op is known to belong to one partition
   Partition *getPartition(Operation *op);
+
   SmallVector<std::unique_ptr<Partition>> takePartitions() {
     return std::move(partitions);
   }

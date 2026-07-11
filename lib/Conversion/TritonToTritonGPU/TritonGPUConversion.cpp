@@ -37,20 +37,6 @@ TritonGPUTypeConverter::TritonGPUTypeConverter(MLIRContext *context,
     return tensorType.cloneWithEncoding(encoding);
   });
 
-  // Add encoding for tensor pointer
-  addConversion([this](triton::PointerType ptrType) -> triton::PointerType {
-    // Check whether tensor pointer `tt.ptr<tensor<>>`
-    auto pointeeTensorType =
-        dyn_cast<RankedTensorType>(ptrType.getPointeeType());
-    if (pointeeTensorType == nullptr)
-      return ptrType;
-
-    // Add layout into the tensor
-    auto convertedTensorType = convertType(pointeeTensorType);
-    return triton::PointerType::get(convertedTensorType,
-                                    ptrType.getAddressSpace());
-  });
-
   // If the origValue still has live user(s), use this to
   // convert origValue to newValue
   if (enableSourceRemat) {
@@ -103,13 +89,13 @@ TritonGPUConversionTarget::TritonGPUConversionTarget(
     return false;
   });
   addDynamicallyLegalOp<triton::FuncOp>([](triton::FuncOp funcOp) -> bool {
-    for (auto arg : funcOp.getArguments()) {
-      if (auto tensor = dyn_cast<RankedTensorType>(arg.getType())) {
-        if (!tensor.getEncoding())
-          return false;
-      }
-    }
-    return true;
+    auto check = [](auto types) {
+      return llvm::all_of(types, [](auto type) {
+        auto tensor = dyn_cast<RankedTensorType>(type);
+        return !tensor || tensor.getEncoding();
+      });
+    };
+    return check(funcOp.getArgumentTypes()) && check(funcOp.getResultTypes());
   });
 }
 
@@ -131,9 +117,10 @@ bool TritonGPUConversionTarget::isDynamicallyLegal(
 // available.
 static RankedTensorType getNewIndicesType(RankedTensorType type,
                                           unsigned numThreads,
-                                          unsigned numWarps) {
+                                          unsigned numWarps, unsigned numCTAs) {
   assert(type.getRank() == 1);
   auto enc = cast<DistributedEncodingTrait>(type.getEncoding());
+  auto ctx = type.getContext();
 
   // Technically any layout where we have a pack of 4 neighbouring elements plus
   // broadcasted over the warp dimension is okay but for now we just pick a
@@ -142,11 +129,11 @@ static RankedTensorType getNewIndicesType(RankedTensorType type,
   std::array<unsigned, 2> threadsPerWarp = {numThreads, 1};
   std::array<unsigned, 2> order = {1, 0};
   std::array<unsigned, 2> warpsPerCta = {1, numWarps};
+  auto cgaLayout =
+      CGAEncodingAttr::fromSplitParams(ctx, {1, numCTAs}, {1, numCTAs}, order);
 
-  MLIRContext *ctx = type.getContext();
-  auto ctaLayout = CTAEncodingAttr::getDefault(ctx, /*rank=*/2);
   auto parentEncoding = BlockedEncodingAttr::get(
-      ctx, sizePerThread, threadsPerWarp, warpsPerCta, order, ctaLayout);
+      ctx, sizePerThread, threadsPerWarp, warpsPerCta, order, cgaLayout);
   auto newEncoding = SliceEncodingAttr::get(ctx, /*dim=*/0, parentEncoding);
   if (enc == newEncoding)
     return {};
@@ -160,8 +147,8 @@ static LogicalResult convertGatherScatterIndices(Operation *op,
                                                  OpOperand &indices,
                                                  ConversionPatternRewriter &b) {
   auto type = cast<RankedTensorType>(indices.get().getType());
-  RankedTensorType newType =
-      getNewIndicesType(type, lookupThreadsPerWarp(b), lookupNumWarps(op));
+  RankedTensorType newType = getNewIndicesType(
+      type, lookupThreadsPerWarp(b), lookupNumWarps(op), lookupNumCTAs(op));
   if (!newType)
     return failure();
   Value index =

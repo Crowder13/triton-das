@@ -433,8 +433,8 @@ public:
   }
 
   // Remove a dimension of size 1 from the layout.
-  [[nodiscard]] LinearLayout unsqueezeIn(StringAttr dim) const;
-  [[nodiscard]] LinearLayout unsqueezeOut(StringAttr dim) const;
+  [[nodiscard]] LinearLayout squeezeIns(StringAttr dim) const;
+  [[nodiscard]] LinearLayout squeezeOuts(StringAttr dim) const;
 
   const BasesT &getBases() const { return bases; }
 
@@ -582,7 +582,7 @@ public:
     auto value = std::move(it->second);
     bases.erase(it);
     bases.insert({newDim, std::move(value)});
-    return LinearLayout(bases, getOutDims(),
+    return LinearLayout(std::move(bases), getOutDims(),
                         /*requireSurjective=*/isSurjective());
   }
 
@@ -593,9 +593,6 @@ public:
   // `sublayout`, which slices a layout from a larger one.
   [[nodiscard]] LinearLayout concatIns(const LinearLayout &other) const;
   [[nodiscard]] LinearLayout concatOuts(const LinearLayout &other) const;
-
-  // Remove all the bases that equal to 0 for the given input dimension.
-  [[nodiscard]] LinearLayout unsqueezeIns(StringAttr dim) const;
 
   // Computes the direct sum of two layouts.
   // https://en.wikipedia.org/wiki/Direct_sum#Direct_sum_of_matrices
@@ -627,11 +624,11 @@ public:
   //
   //    - identity1D(4, "i", "o") * zeros1D(2, "i", "o") => L(x) = x % 4
   //      for x in [0,8).
-  //      The output matrix is [[1, 0, 0], [0, 1, 0], [0, 0, 0]]
+  //      The output matrix is [[1, 0, 0], [0, 1, 0]]
   //
   //    - zeros1D(2, "i", "o") * identity1D(4, "i", "o") => L(x) = x / 2
   //      for x in [0,8).
-  //      The output matrix is [[0, 0, 0], [0, 1, 0], [0, 0, 1]]
+  //      The output matrix is [[0, 1, 0], [0, 0, 1]]
 
   //    - identity1D(4, "i", "o1") * identity1D(8, "i", "o2") =>
   //      L(x) = (x % 4, x / 4) for x in [0,32).
@@ -679,6 +676,15 @@ public:
   // dimensions. This means that it's the identity on those dimensions, and it
   // does not map other dimensions onto those or these onto other dimensions.
   bool isTrivialOver(ArrayRef<StringAttr> dimNames) const;
+
+  // Returns true if the output dimension `dim` is equal to the input dimension
+  // `dim`. Other input dimensions must not affect this output dimension, but
+  // `dim` is allowed to affect other output dimensions.
+  //
+  // For example, a layout mapping block -> (offset, block) as (1, 1) is the
+  // identity on the block output dimension, even though it is not trivial over
+  // block because block also affects offset.
+  bool isIdentityOnOutDim(StringAttr dim) const;
 
   // For an endomorphism on dimNames (linear map that maps dimNames to dimNames)
   // checks whether it is the identity map on these dimensions (i.e

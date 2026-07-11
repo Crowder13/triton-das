@@ -1,5 +1,5 @@
 """isort:skip_file"""
-__version__ = '3.5.0'
+__version__ = '3.8.0'
 
 # ---------------------------------------
 # Note: import order is significant here.
@@ -27,12 +27,13 @@ from . import language
 from . import testing
 from . import tools
 from . import utils
-from . import ops
 
 must_use_result = language.core.must_use_result
+aggregate = language.core._aggregate
 
 __all__ = [
     "AsyncCompileMode",
+    "aggregate",
     "autotune",
     "cdiv",
     "CompilationError",
@@ -83,12 +84,3 @@ def next_power_of_2(n: int):
     n |= n >> 32
     n += 1
     return n
-
-import os
-
-if os.getenv("TRITON_HCUTUNE", "0") == "1":
-    import triton.backends.hcu.autotuner
-    import triton.backends.hcu.testing
-
-if os.getenv("TRITON_FAST_JIT", "0") == "1":
-    import triton.backends.hcu.jit

@@ -2,15 +2,16 @@ include(FetchContent)
 
 set(GOOGLETEST_DIR "" CACHE STRING "Location of local GoogleTest repo to build against")
 
+# Triton embeds GoogleTest only for unit-test execution; do not install it.
+set(INSTALL_GTEST OFF CACHE BOOL "Disable GoogleTest/GMock install rules" FORCE)
+
 if(GOOGLETEST_DIR)
   set(FETCHCONTENT_SOURCE_DIR_GOOGLETEST ${GOOGLETEST_DIR} CACHE STRING "GoogleTest source directory override")
 endif()
 
 FetchContent_Declare(
   googletest
-  # Use repo hosted on gitee instead for a better network connection.
-  # GIT_REPOSITORY https://github.com/google/googletest.git
-  GIT_REPOSITORY https://gitee.com/mirrors/googletest.git
+  GIT_REPOSITORY https://github.com/google/googletest.git
   GIT_TAG v1.17.0
   )
 

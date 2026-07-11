@@ -1,5 +1,4 @@
 #include "TritonAMDGPUTransforms/Passes.h"
-#include "triton/Dialect/Distributed/IR/Dialect.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Func/Transforms/FuncConversions.h"
@@ -22,6 +21,7 @@
 #include "triton/Dialect/Triton/IR/DiscardableAttributes.h"
 #include "triton/Dialect/Triton/IR/Types.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
+#include "triton/Dialect/Distributed/IR/Dialect.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SetOperations.h"
@@ -348,8 +348,6 @@ createDecomposeOffsetFromAdd(RewriterBase &rewriter, Location loc, Value expr,
       createAddOffsetsOfSameKind(rewriter, loc, uniformOffsetL, uniformOffsetR);
   Value nonUniformAdd = createAddOffsetsOfSameKind(
       rewriter, loc, nonUniformOffsetL, nonUniformOffsetR);
-  Value maybeDeadValue[] = {nonUniformOffsetL, nonUniformOffsetR,
-                            uniformOffsetL, uniformOffsetR};
   return {uniformAdd, nonUniformAdd};
 }
 
@@ -631,9 +629,11 @@ struct PointerCanonicalizationPattern : ConversionPattern {
   PointerCanonicalizationPattern(MLIRContext *context,
                                  llvm::SetVector<Operation *> &opsToRewrite,
                                  FatPointers &fatPtrs,
+                                 llvm::SmallPtrSet<Block *, 8> &convertedBlocks,
                                  PatternBenefit benefit = 1)
       : ConversionPattern(SourceOp::getOperationName(), benefit, context),
-        fatPtrs(fatPtrs), opToRewrite(opsToRewrite) {}
+        fatPtrs(fatPtrs), opToRewrite(opsToRewrite),
+        convertedBlocks(convertedBlocks) {}
 
   LogicalResult
   matchAndRewrite(Operation *op, ArrayRef<ValueRange> operands,
@@ -652,6 +652,7 @@ struct PointerCanonicalizationPattern : ConversionPattern {
 
   FatPointers &fatPtrs;
   llvm::SetVector<Operation *> &opToRewrite;
+  llvm::SmallPtrSet<Block *, 8> &convertedBlocks;
 };
 
 /// distributed dialect extension
@@ -678,8 +679,9 @@ public:
     // Here, we replace the input(may be tensor ptr) with base ptr without any
     // impact.
     triton::distributed::ConsumeTokenOp newConsumeTokenOp =
-        rewriter.create<triton::distributed::ConsumeTokenOp>(
-            consumeTokenOp->getLoc(), fatPtrBase, adaptor.getToken()[0]);
+        triton::distributed::ConsumeTokenOp::create(
+            rewriter, consumeTokenOp->getLoc(), fatPtrBase,
+            adaptor.getToken()[0]);
     rewriter.replaceOpWithMultiple(consumeTokenOp,
                                    {{newConsumeTokenOp, fatPtrOffset}});
     fatPtrs[{newConsumeTokenOp, fatPtrOffset}] =
@@ -712,8 +714,8 @@ public:
     // Here, we replace the input(may be tensor ptr) with base ptr without any
     // impact.
     triton::distributed::SymmAtOp newSymmAtOp =
-        rewriter.create<triton::distributed::SymmAtOp>(
-            symmAtOp->getLoc(), fatPtrBase, adaptor.getRank()[0]);
+        triton::distributed::SymmAtOp::create(rewriter, symmAtOp->getLoc(),
+                                              fatPtrBase, adaptor.getRank()[0]);
     rewriter.replaceOpWithMultiple(symmAtOp, {{newSymmAtOp, fatPtrOffset}});
     fatPtrs[{newSymmAtOp, fatPtrOffset}] =
         fatPtrs.at({fatPtrBase, fatPtrOffset});
@@ -721,6 +723,65 @@ public:
     return success();
   }
 };
+
+
+/// Simple here means each block arg is replaced 1-1 with the remapped operand
+/// types (e.g., scf.for does not use this helper because scf.for needs to skip
+/// the 0th bb arg, the induction var).
+static void convertSimpleBlockSignature(
+    Block *oldBlock, ArrayRef<ValueRange> remappedOperands,
+    ConversionPatternRewriter &rewriter, FatPointers &fatPtrs,
+    llvm::SmallPtrSet<Block *, 8> &convertedBlocks);
+
+/// triton::gpu::WarpSpecializeOp so that pointer-like operands are represented
+/// as fat pointers (base, offset) and this representation is propagated into
+/// all partition regions.
+class ConvertWarpSpecializeOp
+    : public PointerCanonicalizationPattern<triton::gpu::WarpSpecializeOp> {
+public:
+  using PointerCanonicalizationPattern::PointerCanonicalizationPattern;
+
+  LogicalResult
+  matchAndRewrite_(triton::gpu::WarpSpecializeOp wsOp,
+                   OneToNOpAdaptor adaptor,
+                   ConversionPatternRewriter &rewriter) const override {
+    ArrayRef<ValueRange> remappedOperands = adaptor.getOperands();
+
+    // Flatten remapped operands into the new operand list.
+    SmallVector<Value> flatOperands = flattenValues(remappedOperands);
+
+    // Update partition region block argument signatures to match remapped
+    // operands and propagate fat pointer attributes.
+    for (Region *region : wsOp.getPartitionRegions()) {
+      Block *entry = &region->front();
+      convertSimpleBlockSignature(entry, remappedOperands, rewriter, fatPtrs,
+                                  convertedBlocks);
+    }
+
+    // Create a new WarpSpecializeOp with updated operands and the same result
+    // types and attributes, then move the regions over.
+    OperationState state(wsOp.getLoc(), wsOp->getName());
+    state.addOperands(flatOperands);
+    state.addTypes(wsOp->getResultTypes());
+    state.addAttributes(wsOp->getAttrs());
+    state.addRegion();
+    state.addRegion();
+
+    auto newOp =
+        cast<triton::gpu::WarpSpecializeOp>(rewriter.create(state));
+
+    rewriter.inlineRegionBefore(wsOp.getDefaultRegion(),
+                                newOp.getDefaultRegion(),
+                                newOp.getDefaultRegion().end());
+    rewriter.inlineRegionBefore(wsOp.getPartitionOpHolder(),
+                                newOp.getPartitionOpHolder(),
+                                newOp.getPartitionOpHolder().end());
+
+    rewriter.replaceOp(wsOp, newOp.getResults());
+    return success();
+  }
+};
+
 
 /// splat integer offset, keep base
 class ConvertSplatOp : public PointerCanonicalizationPattern<tt::SplatOp> {
@@ -991,8 +1052,8 @@ private:
         nonUniforms.push_back(nonUniformOffset);
       }
     }
-
-    // Accumulate the uniform offsets and non-unform offsets.
+    // Note: uniforms could be empty, and hence subsequent uniformSum could be
+    // none. Accumulate the uniform offsets and non-unform offsets.
     Value uniformSum;
     Value nonUniformSum;
     while (true) {
@@ -1028,8 +1089,9 @@ private:
       if (splatTensors.empty())
         break;
 
-      bool asScalar =
-          isScalarIntConst(uniformSum) && !isScalarIntZero(uniformSum);
+      bool asScalar = uniformSum && isScalarIntConst(uniformSum) &&
+                      !isScalarIntZero(uniformSum);
+      // To decide if splat(constant) contribute as a scalar or a tensor.
       if (asScalar) {
         // The asScalar was set to true based on heuristic. However, it may be
         // illegal to do so. The condition splatTensors.size() != 0
@@ -1284,19 +1346,23 @@ public:
 /// Simple here means each block arg is replaced 1-1 with the remapped operand
 /// types (e.g., scf.for does not use this helper because scf.for needs to skip
 /// the 0th bb arg, the induction var).
-static void convertSimpleBlockSignature(Block *oldBlock,
-                                        ArrayRef<ValueRange> remappedOperands,
-                                        ConversionPatternRewriter &rewriter,
-                                        FatPointers &fatPtrs) {
-  auto oldBlockTypes = oldBlock->getArgumentTypes();
-  TypeConverter::SignatureConversion blockSigConversion(oldBlockTypes.size());
-  for (unsigned i = 0, e = oldBlockTypes.size(); i != e; ++i) {
-    SmallVector<Type> remappedInitTypes =
-        llvm::to_vector(remappedOperands[i].getTypes());
-    blockSigConversion.addInputs(i, remappedInitTypes);
+static void convertSimpleBlockSignature(
+    Block *oldBlock, ArrayRef<ValueRange> remappedOperands,
+    ConversionPatternRewriter &rewriter, FatPointers &fatPtrs,
+    llvm::SmallPtrSet<Block *, 8> &convertedBlocks) {
+  // Skip blocks already expanded by a prior predecessor; just update fatPtrs.
+  Block *newBlock = oldBlock;
+  if (!convertedBlocks.contains(oldBlock)) {
+    auto oldBlockTypes = oldBlock->getArgumentTypes();
+    TypeConverter::SignatureConversion blockSigConversion(oldBlockTypes.size());
+    for (unsigned i = 0, e = oldBlockTypes.size(); i != e; ++i) {
+      SmallVector<Type> remappedInitTypes =
+          llvm::to_vector(remappedOperands[i].getTypes());
+      blockSigConversion.addInputs(i, remappedInitTypes);
+    }
+    newBlock = rewriter.applySignatureConversion(oldBlock, blockSigConversion);
+    convertedBlocks.insert(newBlock);
   }
-  auto newBlock =
-      rewriter.applySignatureConversion(oldBlock, blockSigConversion);
 
   int offset = 0;
   for (auto operands : remappedOperands) {
@@ -1324,9 +1390,9 @@ public:
       valRangeLens.push_back(remappedInit.size());
 
     convertSimpleBlockSignature(whileOp.getBeforeBody(), remappedInits,
-                                rewriter, fatPtrs);
+                                rewriter, fatPtrs, convertedBlocks);
     convertSimpleBlockSignature(whileOp.getAfterBody(), remappedInits, rewriter,
-                                fatPtrs);
+                                fatPtrs, convertedBlocks);
 
     SmallVector<Value> initArgs = flattenValues(remappedInits);
     SmallVector<Type> resultTypes = llvm::map_to_vector(
@@ -1365,55 +1431,6 @@ public:
 
     rewriter.replaceOpWithMultiple(whileOp, packedRets);
 
-    return success();
-  }
-};
-
-/// Rewrite operands and partition region block arguments of
-/// triton::gpu::WarpSpecializeOp so that pointer-like operands are represented
-/// as fat pointers (base, offset) and this representation is propagated into
-/// all partition regions.
-class ConvertWarpSpecializeOp
-    : public PointerCanonicalizationPattern<triton::gpu::WarpSpecializeOp> {
-public:
-  using PointerCanonicalizationPattern::PointerCanonicalizationPattern;
-
-  LogicalResult
-  matchAndRewrite_(triton::gpu::WarpSpecializeOp wsOp,
-                   OneToNOpAdaptor adaptor,
-                   ConversionPatternRewriter &rewriter) const override {
-    ArrayRef<ValueRange> remappedOperands = adaptor.getOperands();
-
-    // Flatten remapped operands into the new operand list.
-    SmallVector<Value> flatOperands = flattenValues(remappedOperands);
-
-    // Update partition region block argument signatures to match remapped
-    // operands and propagate fat pointer attributes.
-    for (Region *region : wsOp.getPartitionRegions()) {
-      Block *entry = &region->front();
-      convertSimpleBlockSignature(entry, remappedOperands, rewriter, fatPtrs);
-    }
-
-    // Create a new WarpSpecializeOp with updated operands and the same result
-    // types and attributes, then move the regions over.
-    OperationState state(wsOp.getLoc(), wsOp->getName());
-    state.addOperands(flatOperands);
-    state.addTypes(wsOp->getResultTypes());
-    state.addAttributes(wsOp->getAttrs());
-    state.addRegion();
-    state.addRegion();
-
-    auto newOp =
-        cast<triton::gpu::WarpSpecializeOp>(rewriter.create(state));
-
-    rewriter.inlineRegionBefore(wsOp.getDefaultRegion(),
-                                newOp.getDefaultRegion(),
-                                newOp.getDefaultRegion().end());
-    rewriter.inlineRegionBefore(wsOp.getPartitionOpHolder(),
-                                newOp.getPartitionOpHolder(),
-                                newOp.getPartitionOpHolder().end());
-
-    rewriter.replaceOp(wsOp, newOp.getResults());
     return success();
   }
 };
@@ -1457,9 +1474,9 @@ public:
         falseOperands);
 
     convertSimpleBlockSignature(branchOp.getTrueDest(), remappedTrueOperands,
-                                rewriter, fatPtrs);
+                                rewriter, fatPtrs, convertedBlocks);
     convertSimpleBlockSignature(branchOp.getFalseDest(), remappedFalseOperands,
-                                rewriter, fatPtrs);
+                                rewriter, fatPtrs, convertedBlocks);
 
     rewriter.replaceOp(branchOp, newOp);
     return success();
@@ -1519,19 +1536,38 @@ public:
 
     // If both have been traversed, then we can rewrite select of pointers as a
     // select of base and offset
+    Value cond = selectOp.getCondition();
+    Value baseTrue = fatPtrTrue[0], offsetTrue = fatPtrTrue[1];
+    Value baseFalse = fatPtrFalse[0], offsetFalse = fatPtrFalse[1];
 
-    // Rewrite to select(fatBaseT, fatBaseF) and select(fatOffsetT, fatOffsetF)
-    auto newBase = arith::SelectOp::create(rewriter, selectOp.getLoc(),
-                                           selectOp.getCondition(),
-                                           fatPtrTrue[0], fatPtrFalse[0]);
-    auto newOffset = arith::SelectOp::create(rewriter, selectOp.getLoc(),
-                                             selectOp.getCondition(),
-                                             fatPtrTrue[1], fatPtrFalse[1]);
+    // A tensor condition can't select between differing scalar bases, so
+    // materialize both arms and select the full tensor pointers instead.
+    if (isa<RankedTensorType>(cond.getType()) && baseTrue != baseFalse) {
+      Value truePtr =
+          createTensorPointer(rewriter, baseTrue, offsetTrue, selectOp.getLoc(),
+                              fatPtrs.at({baseTrue, offsetTrue}));
+      Value falsePtr = createTensorPointer(
+          rewriter, baseFalse, offsetFalse, selectOp.getLoc(),
+          fatPtrs.at({baseFalse, offsetFalse}));
+      rewriter.replaceOp(selectOp,
+                         arith::SelectOp::create(rewriter, selectOp.getLoc(),
+                                                 cond, truePtr, falsePtr));
+      return success();
+    }
+
+    // Select base and offset separately. Reuse the base when both arms share
+    // it, so only the offset needs a select.
+    Value newBase = baseTrue;
+    if (baseTrue != baseFalse)
+      newBase = arith::SelectOp::create(rewriter, selectOp.getLoc(), cond,
+                                        baseTrue, baseFalse);
+    Value newOffset = arith::SelectOp::create(rewriter, selectOp.getLoc(), cond,
+                                              offsetTrue, offsetFalse);
 
     rewriter.replaceOpWithMultiple(selectOp, {{newBase, newOffset}});
     fatPtrs[{newBase, newOffset}] = FatPointers::FatPtrAttrs::intersect(
-        fatPtrs.at({fatPtrTrue[0], fatPtrTrue[1]}),
-        fatPtrs.at({fatPtrFalse[0], fatPtrFalse[1]}));
+        fatPtrs.at({baseTrue, offsetTrue}),
+        fatPtrs.at({baseFalse, offsetFalse}));
 
     return success();
   }
@@ -1650,7 +1686,7 @@ public:
     auto newOp = cf::BranchOp::create(rewriter, branchOp.getLoc(),
                                       branchOp.getDest(), trueOperands);
     convertSimpleBlockSignature(branchOp.getDest(), remappedDestOperands,
-                                rewriter, fatPtrs);
+                                rewriter, fatPtrs, convertedBlocks);
     rewriter.replaceOp(branchOp, newOp);
     return success();
   }
@@ -2132,15 +2168,18 @@ void TritonAMDGPUCanonicalizePointersPass::runOnOperation() {
 
   target.addDynamicallyLegalDialect<tt::TritonDialect>(isLegal);
   target.addDynamicallyLegalDialect<triton::gpu::TritonGPUDialect>(isLegal);
-  target.addDynamicallyLegalDialect<triton::amdgpu::TritonAMDGPUDialect>(isLegal);
   target.addDynamicallyLegalDialect<scf::SCFDialect>(isLegal);
   target.addDynamicallyLegalDialect<cf::ControlFlowDialect>(isLegal);
   target.addDynamicallyLegalDialect<arith::ArithDialect>(isLegal);
   target.addDynamicallyLegalDialect<triton::amdgpu::TritonAMDGPUDialect>(
-    isLegal);
+      isLegal);
   // distributed dialect extension
   target.addDynamicallyLegalDialect<triton::distributed::DistributedDialect>(
-    isLegal);
+      isLegal);
+
+  // Tracks blocks whose signature has been expanded; prevents double-conversion
+  // when a block has multiple predecessors.
+  llvm::SmallPtrSet<Block *, 8> convertedBlocks;
 
   // Rewrite the rest of the ops.
   // Note we *do not* declare unrealized_cast an illegal op here in order that
@@ -2153,27 +2192,28 @@ void TritonAMDGPUCanonicalizePointersPass::runOnOperation() {
   patterns.add<
       ConvertFuncOpArgsUnrealizedCasts, ConvertBroadcastOp, ConvertSplatOp,
       ConvertConvertLayoutOp, ConvertAddPtrOp, ConvertExtractSliceOp,
+      MaterializeFatPointer<tt::AtomicCASOp>,
+      MaterializeFatPointer<tt::AtomicRMWOp>,
+      MaterializeFatPointer<tt::BitcastOp>, MaterializeFatPointer<tt::LoadOp>,
+      MaterializeFatPointer<triton::gpu::AsyncCopyGlobalToLocalOp>,
+      MaterializeFatPointer<tt::PtrToIntOp>, MaterializeFatPointer<tt::StoreOp>,
+      MaterializeFatPointer<tt::MakeTensorDescOp>,
       // distributed dialect extension
       ConvertConsumeToken, ConvertSymmAt,
       MaterializeFatPointer<triton::distributed::WaitOp>,
       MaterializeFatPointer<triton::distributed::NotifyOp>,
       MaterializeFatPointer<triton::distributed::SymmAtOp>,
       MaterializeFatPointerVariadic<triton::distributed::ExternCallOp>,
-      MaterializeFatPointer<tt::AtomicCASOp>,
-      MaterializeFatPointer<tt::AtomicRMWOp>,
-      MaterializeFatPointer<tt::BitcastOp>, MaterializeFatPointer<tt::LoadOp>,
-      MaterializeFatPointer<triton::gpu::AsyncCopyGlobalToLocalOp>,
       MaterializeFatPointer<triton::amdgpu::MatrixLoadToLocalOp>,
-      MaterializeFatPointer<tt::PtrToIntOp>, MaterializeFatPointer<tt::StoreOp>,
       MaterializeFatPointerVariadic<tt::CallOp>,
       MaterializeFatPointerVariadic<tt::ExternElementwiseOp>,
       MaterializeFatPointerVariadic<tt::ElementwiseInlineAsmOp>,
       MaterializeFatPointerVariadic<tt::PrintOp>, ConvertSCFForOp,
       ConvertExpandDims, ConvertSCFYieldOp, ConvertSCFIfOp,
       ConvertSCFConditionOp, ConvertSCFWhileOp, ConvertCFCondBranch,
-      ConvertWarpSpecializeOp,
-      ConvertCFBranch, ConvertArithSelectOp, ConvertReturnOp>(
-      patterns.getContext(), opsToRewrite, fatPrs);
+      ConvertCFBranch, ConvertArithSelectOp, ConvertReturnOp,
+      ConvertWarpSpecializeOp>(
+      patterns.getContext(), opsToRewrite, fatPrs, convertedBlocks);
   if (failed(applyPartialConversion(func, target, std::move(patterns), config)))
     return signalPassFailure();
 
@@ -2181,8 +2221,8 @@ void TritonAMDGPUCanonicalizePointersPass::runOnOperation() {
   // unsupported ops.
   target.addIllegalOp<UnrealizedConversionCastOp>();
   patterns.clear();
-  patterns.add<ConvertUnimplementedOpUnrealizedCasts>(patterns.getContext(),
-                                                      opsToRewrite, fatPrs);
+  patterns.add<ConvertUnimplementedOpUnrealizedCasts>(
+      patterns.getContext(), opsToRewrite, fatPrs, convertedBlocks);
   if (failed(applyPartialConversion(func, target, std::move(patterns), config)))
     return signalPassFailure();
 

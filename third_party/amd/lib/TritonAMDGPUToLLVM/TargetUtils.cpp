@@ -2,6 +2,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include <algorithm>
 #include "llvm/TargetParser/TargetParser.h"
+#include "llvm/TargetParser/AMDGPUTargetParser.h"
 
 namespace mlir::triton::AMD {
 
@@ -178,18 +179,6 @@ bool supportsHCUISAFeature(llvm::StringRef arch, HCUISAFeature feature) {
   HCUISAFeature hcuIsaFeatures = deduceHCUISAFeature(arch);
   uint64_t featureBits = static_cast<uint64_t>(feature);
   return (uint64_t(hcuIsaFeatures) & featureBits) == featureBits;
-}
-
-llvm::StringRef getPermlane16SwapIntrinsic(llvm::StringRef arch) {
-  if (llvm::AMDGPU::parseArchAMDGCN(arch) == llvm::AMDGPU::GK_GFX946)
-    return "llvm.hcu.permlane16.swap.b32";
-  return "llvm.amdgcn.permlane16.swap";
-}
-
-llvm::StringRef getPermlane32SwapIntrinsic(llvm::StringRef arch) {
-  if (llvm::AMDGPU::parseArchAMDGCN(arch) == llvm::AMDGPU::GK_GFX946)
-    return "llvm.hcu.permlane32.swap.b32";
-  return "llvm.amdgcn.permlane32.swap";
 }
 
 } // namespace mlir::triton::AMD

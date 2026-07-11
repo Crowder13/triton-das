@@ -195,11 +195,11 @@ private:
   Constraints inputConstraints;
 };
 
-class WarpIdOpPattern : public OpRewritePattern<ttn::WarpIdOp> {
+class WarpIdOpPattern : public OpRewritePattern<mlir::triton::gpu::WarpIdOp> {
 public:
-  using OpRewritePattern<ttn::WarpIdOp>::OpRewritePattern;
+  using OpRewritePattern<mlir::triton::gpu::WarpIdOp>::OpRewritePattern;
 
-  LogicalResult matchAndRewrite(ttn::WarpIdOp op,
+  LogicalResult matchAndRewrite(mlir::triton::gpu::WarpIdOp op,
                                 PatternRewriter &rewriter) const override {
     auto loc = op.getLoc();
     auto b = TritonLLVMOpBuilder(loc, rewriter);
@@ -210,18 +210,14 @@ public:
       return success();
     }
 
-    // If this is inside a warp specialize op, compute the relative thread ID
-    // within the warp group.
     Value tid = NVVM::ThreadIdXOp::create(rewriter, loc, i32_ty);
-    if (std::optional<int> startId =
-            getWarpGroupStartThreadId(rewriter.getInsertionBlock()))
-      tid = LLVM::SubOp::create(rewriter, loc, tid, b.i32_val(*startId));
-
     Value warpId = b.udiv(tid, b.i32_val(32));
-    // This indicates to PTXAS that the result and its derived values are
-    // uniform across the warp. For example, if a branch condition derives from
-    // this value, it can be proven to be non-divergent.
-    warpId = LLVM::NVIDIA::shuffleIdx(loc, rewriter, warpId, 0);
+    if (!op.getOmitUniformHint()) {
+      // This indicates to PTXAS that the result and its derived values are
+      // uniform across the warp. For example, if a branch condition derives
+      // from this value, it can be proven to be non-divergent.
+      warpId = LLVM::NVIDIA::shuffleIdx(loc, rewriter, warpId, 0);
+    }
     rewriter.replaceOp(op, warpId);
     return success();
   }
@@ -232,11 +228,12 @@ class ClusterCTAIdOpPattern : public OpRewritePattern<ttn::ClusterCTAIdOp> {
 
   LogicalResult matchAndRewrite(ttn::ClusterCTAIdOp op,
                                 PatternRewriter &rewriter) const override {
-    // TODO Should we pass in the range of the cluster ID?
-    // We should benchmark as when doing so for thread_id it regressed lol
-    // auto numCTAs = triton::gpu::TritonGPUDialect::getNumCTAs(
-    //     op->getParentOfType<ModuleOp>());
-    auto res = NVVM::ClusterId::create(rewriter, op.getLoc(), i32_ty);
+    // We could use the value range from LLVM, but it seems to change the
+    // codegen quite a bit. Adding an `and` with `nCTAs - 1` generates similar
+    // code than not doing anything, so we don't do anything for now. At the end
+    // of the day, we are setting reqnctapercluster so both LLVM and PTXAS
+    // already know about the range of the cluster ID.
+    Value res = NVVM::ClusterId::create(rewriter, op.getLoc(), i32_ty);
     rewriter.replaceOp(op, res);
     return success();
   }
@@ -534,11 +531,10 @@ static Value createTMAlloc(IRRewriter &rewriter, LLVM::LLVMFuncOp func,
   allocOp(
       {ptxBuilder.newOperand(pred, "b"), ptxBuilder.newOperand(sharedMem, "r")},
       /*onlyAttachMLIRArgs=*/true);
-  auto voidTy = void_ty(func->getContext());
   ptxBuilder.launch(rewriter, loc, void_ty(func->getContext()));
-  NVVM::Barrier0Op::create(rewriter, loc);
+  NVVM::BarrierOp::create(rewriter, loc);
   Value address = b.load(i32_ty, sharedMem);
-  NVVM::Barrier0Op::create(rewriter, loc);
+  NVVM::BarrierOp::create(rewriter, loc);
   address = b.inttoptr(ptr_ty(func.getContext(), 6), address);
   return address;
 }
@@ -559,8 +555,12 @@ void freeTMAlloc(LLVM::LLVMFuncOp func, Value alloc, size_t size, Value pred,
     OpBuilder b(ret);
     auto ctx = ret->getContext();
     auto loc = ret.getLoc();
-    auto voidTy = void_ty(ctx);
-    NVVM::Barrier0Op::create(b, loc);
+    if (twoCTAs) {
+      NVVM::ClusterArriveOp::create(b, loc, UnitAttr::get(ctx));
+      NVVM::ClusterWaitOp::create(b, loc, UnitAttr::get(ctx));
+    } else {
+      NVVM::BarrierOp::create(b, loc);
+    }
     PTXBuilder ptxBuilder;
     // Calculate the predicate in the inline asm to avoid creating long
     // liveranges.

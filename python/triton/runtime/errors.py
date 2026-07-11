@@ -35,6 +35,7 @@ class PTXASError(TritonError):
         error_message = self.error_message or ""
         return f"PTXAS error: {error_message}"
 
+
 class HSACOError(TritonError):
 
     def __init__(self, error_message: Optional[str] = None):

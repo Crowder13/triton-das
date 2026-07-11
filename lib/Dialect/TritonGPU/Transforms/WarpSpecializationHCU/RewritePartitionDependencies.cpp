@@ -10,6 +10,7 @@
 #include "triton/Dialect/TritonGPU/Transforms/AbarrierIdManager.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonGPU/Transforms/WarpSpecialization.h"
+#include "WarpSpecialization/PartitionAttrs.h"
 #include "llvm/ADT/SCCIterator.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
 
@@ -229,19 +230,19 @@ int UseInfo::getMaxUseDistance(const Partition &partition) {
 namespace {
 struct AsyncRef {
   Value getValueView(ImplicitLocOpBuilder &b, Value idx) const {
-    return b.create<MemDescIndexOp>(viewType, alloc, idx);
+    return MemDescIndexOp::create(b, b.getLoc(), viewType, alloc, idx);
   }
   auto getBarIds(ImplicitLocOpBuilder &b, Value idx) const {
-      auto intCst = [&](int value) { return b.create<arith::ConstantIntOp>(value, 32); };
+      auto intCst = [&](int value) { return arith::ConstantIntOp::create(b, b.getLoc(), value, 32); };
       Value readyBarId = intCst(readyBarIds.back());
       for (int i = readyBarIds.size() - 2; i >= 0; --i) {
-        Value cond = b.create<arith::CmpIOp>(arith::CmpIPredicate::eq, idx, intCst(i));
-        readyBarId = b.create<arith::SelectOp>(cond, intCst(readyBarIds[i]), readyBarId);
+        Value cond = arith::CmpIOp::create(b, b.getLoc(), arith::CmpIPredicate::eq, idx, intCst(i));
+        readyBarId = arith::SelectOp::create(b, b.getLoc(), cond, intCst(readyBarIds[i]), readyBarId);
       }
       Value emptyBarId = intCst(emptyBarIds.back());
       for (int i = emptyBarIds.size() - 2; i >= 0; --i) {
-        Value cond = b.create<arith::CmpIOp>(arith::CmpIPredicate::eq, idx, intCst(i));
-        emptyBarId = b.create<arith::SelectOp>(cond, intCst(emptyBarIds[i]), emptyBarId);
+        Value cond = arith::CmpIOp::create(b, b.getLoc(), arith::CmpIPredicate::eq, idx, intCst(i));
+        emptyBarId = arith::SelectOp::create(b, b.getLoc(), cond, intCst(emptyBarIds[i]), emptyBarId);
       }
       return std::make_tuple(readyBarId, emptyBarId);
   }
@@ -336,20 +337,20 @@ void DependencyRewriter::initializeBarriers(int index, const AsyncRef &aref,
   Value idx = b.intCst(index);
   if (init) {
     Value view = aref.getValueView(b, idx);
-    b.create<LocalStoreOp>(init, view);
+    LocalStoreOp::create(b, b.getLoc(), init, view);
   }
 
   auto readyBarId = aref.readyBarIds[index];
   auto emptyBarId = aref.emptyBarIds[index];
-  b.create<ROCDL::HCUAbarrierInitOp>(readyBarId, 1);
-  b.create<ROCDL::HCUAbarrierInitOp>(emptyBarId, numConsumers);
+  ROCDL::HCUAbarrierInitOp::create(b, b.getLoc(), readyBarId, 1);
+  ROCDL::HCUAbarrierInitOp::create(b, b.getLoc(), emptyBarId, numConsumers);
   if (init)
-    b.create<ROCDL::HCUAbarrierArriveOp>(readyBarId, 1);
+    ROCDL::HCUAbarrierArriveOp::create(b, b.getLoc(), readyBarId, 1);
   else
-    b.create<ROCDL::HCUAbarrierArriveOp>(emptyBarId, numConsumers);
+    ROCDL::HCUAbarrierArriveOp::create(b, b.getLoc(), emptyBarId, numConsumers);
 
-  endBuilder.create<ROCDL::HCUAbarrierInvOp>(readyBarId);
-  endBuilder.create<ROCDL::HCUAbarrierInvOp>(emptyBarId);
+  ROCDL::HCUAbarrierInvOp::create(endBuilder, endBuilder.getLoc(), readyBarId);
+  ROCDL::HCUAbarrierInvOp::create(endBuilder, endBuilder.getLoc(), emptyBarId);
 }
 
 std::pair<Value, Value> DependencyRewriter::createAndGetAsyncIndex(
@@ -362,19 +363,19 @@ std::pair<Value, Value> DependencyRewriter::createAndGetAsyncIndex(
   // pre-incremented.
   Value idx = body->addArgument(b.getI32Type(), b.getLoc());
   Value phase = body->addArgument(b.getI32Type(), b.getLoc());
-  idx = b.create<arith::AddIOp>(idx, one);
-  Value nextPhase = b.create<arith::XOrIOp>(phase, one);
-  Value cnd = b.create<arith::CmpIOp>(
+  idx = arith::AddIOp::create(b, b.getLoc(), idx, one);
+  Value nextPhase = arith::XOrIOp::create(b, b.getLoc(), phase, one);
+  Value cnd = arith::CmpIOp::create(b, b.getLoc(), 
       arith::CmpIPredicate::eq, idx,
       b.intCst(aref.multiplicitySize + aref.maxDistance));
   // The phase flips when we reach the end of all buffers.
-  phase = b.create<arith::SelectOp>(cnd, nextPhase, phase);
+  phase = arith::SelectOp::create(b, b.getLoc(), cnd, nextPhase, phase);
 
   int startIdx = aref.multiplicitySize;
   if (extraCondition)
     extraCondition(startIdx, cnd, idx);
 
-  idx = b.create<arith::SelectOp>(cnd, b.intCst(aref.multiplicitySize), idx);
+  idx = arith::SelectOp::create(b, b.getLoc(), cnd, b.intCst(aref.multiplicitySize), idx);
 
   auto yield = cast<scf::YieldOp>(loop.getBody()->getTerminator());
   yield.getResultsMutable().append({idx, phase});
@@ -479,9 +480,9 @@ LogicalResult DependencyRewriter::run() {
           // Micro-optimization: if the index would roll onto
           // `multiplicitySize` anyways, skip generating the check.
           if (end != multiplicitySize) {
-            Value initEnd = b.create<arith::CmpIOp>(arith::CmpIPredicate::eq,
+            Value initEnd = arith::CmpIOp::create(b, b.getLoc(), arith::CmpIPredicate::eq,
                                                     idx, b.intCst(end));
-            cnd = b.create<arith::OrIOp>(cnd, initEnd);
+            cnd = arith::OrIOp::create(b, b.getLoc(), cnd, initEnd);
           }
         };
         auto [idx, phase] = createAndGetAsyncIndex(aref, modifyStart);

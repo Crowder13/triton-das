@@ -1,4 +1,5 @@
 #include "TritonAMDGPUTransforms/Passes.h"
+#include "TritonAMDGPUToLLVM/TargetUtils.h"
 #include "TritonHCU/Passes.h"
 #include "amd/lib/TritonAMDGPUToLLVM/AsyncUtility.h"
 #include "amd/lib/TritonAMDGPUToLLVM/TargetInfo.h"
@@ -48,12 +49,13 @@ Operation *streamPredication(RewriterBase &rewriter, Operation *op,
   // to optimize the select away as redundant.
   if (auto dotOp = dyn_cast<tt::DotOpInterface>(op)) {
     auto loc = dotOp->getLoc();
-    auto ifOp = rewriter.create<scf::IfOp>(loc, dotOp->getResult(0).getType(),
-                                           pred, /*withElseRegion=*/true);
+    auto ifOp = scf::IfOp::create(rewriter, loc, dotOp->getResult(0).getType(),
+                                 pred, /*withElseRegion=*/true);
     auto thenB = ifOp.getThenBodyBuilder();
-    auto yield = thenB.create<scf::YieldOp>(loc, dotOp->getResult(0));
+    auto yield = scf::YieldOp::create(thenB, loc, dotOp->getResult(0));
     dotOp->moveBefore(yield);
-    ifOp.getElseBodyBuilder().create<scf::YieldOp>(loc, dotOp->getOperand(2));
+    auto elseB = ifOp.getElseBodyBuilder();
+    scf::YieldOp::create(elseB, loc, dotOp->getOperand(2));
     return ifOp;
   }
   if (isa<tta::MatrixLoadToLocalOp, tt::MatrixLoadOp>(op)) {
@@ -183,8 +185,8 @@ AsyncCopyChainOps createAsyncCopy(tt::MatrixLoadOp loadOp, Value alloc,
   auto viewLoad = triton::createSingleBufferView(builder, alloc, extractIdx)
                       .getDefiningOp<ttg::MemDescIndexOp>();
 
-  auto copyOp = builder.create<tta::MatrixLoadToLocalOp>(
-      loc, loadOp.getBase(), loadOp.getShape(), loadOp.getStrides(),
+  auto copyOp = tta::MatrixLoadToLocalOp::create(
+      builder, loc, loadOp.getBase(), loadOp.getShape(), loadOp.getStrides(),
       loadOp.getTensorShape(), loadOp.getIndices(), loadOp.getBoundaryCheck(),
       loadOp.getCache(), loadOp.getEvict(), loadOp.getIsVolatile(), viewLoad);
 
@@ -193,9 +195,9 @@ AsyncCopyChainOps createAsyncCopy(tt::MatrixLoadOp loadOp, Value alloc,
   copyOp->setAttr(tta::MlsEncodingAttr::getMnemonic(), mlsAttr);
 
   auto commitOp =
-      builder.create<ttg::AsyncCommitGroupOp>(loc, copyOp->getResult(0));
+      ttg::AsyncCommitGroupOp::create(builder, loc, copyOp->getResult(0));
   ttg::AsyncWaitOp waitOp =
-      builder.create<ttg::AsyncWaitOp>(loc, commitOp->getResult(0), 0);
+      ttg::AsyncWaitOp::create(builder, loc, commitOp->getResult(0), 0);
 
   // HCU TODO: if loadLoad with AsyncWait, membarFilter will stop insert
   // barrier for WAR and lead to incorrect result.
@@ -229,7 +231,7 @@ StreamCopyChainOps createStreamCopy(tt::LoadOp loadOp, Value alloc,
                       .getDefiningOp<ttg::MemDescIndexOp>();
 
   tt::LoadOp newLoadOp = cast<tt::LoadOp>(builder.clone(*loadOp));
-  auto storeOp = builder.create<ttg::LocalStoreOp>(loc, newLoadOp, viewLoad);
+  auto storeOp = ttg::LocalStoreOp::create(builder, loc, newLoadOp, viewLoad);
   auto maybeLocalLoad =
       tt::replaceUsesWithLocalLoad(builder, loadOp->getResult(0), viewLoad);
 
@@ -287,7 +289,7 @@ getSharedEncIfAllUsersAreDotEnc(Value loadedValue) {
         return std::nullopt;
 
       auto srcTy = cast<ttg::TensorOrMemDesc>(loadedValue.getType());
-      auto ctaLayout = ttg::getCTALayout(srcTy.getEncoding());
+      auto cgaLayout = ttg::getCGALayout(srcTy.getEncoding());
       auto order = getOrderForMemory(srcTy);
       unsigned bitWidth = srcTy.getElementType().getIntOrFloatBitWidth();
       SmallVector<unsigned> sharedOrder;
@@ -309,7 +311,7 @@ getSharedEncIfAllUsersAreDotEnc(Value loadedValue) {
       if (auto dotOpEnc = dyn_cast<ttg::DotOperandEncodingAttr>(userResEnc)) {
         tempAttr = ttg::SwizzledSharedEncodingAttr::get(
             loadedValue.getContext(), dotOpEnc, srcTy.getShape(), sharedOrder,
-            ctaLayout, bitWidth, /*needTrans=*/false);
+            cgaLayout, bitWidth, /*needTrans=*/false);
       } else if (auto llEnc = dyn_cast<ttg::LinearEncodingAttr>(userResEnc)) {
         // We use linear layout directly for scaled dot fp8 operands. For such
         // cases, we need to look further down the def-use chain to find the dot
@@ -319,7 +321,7 @@ getSharedEncIfAllUsersAreDotEnc(Value loadedValue) {
           unsigned vecSize = llEnc.getLinearLayout().getNumConsecutiveInOut();
           LDBG("deduced opIdx: " << opIdx << "; deduced vecSize: " << vecSize);
           tempAttr = dotEnc.composeSharedLayoutForOperand(
-              ctaLayout, opIdx, srcTy.getShape(), order, vecSize, bitWidth,
+              cgaLayout, opIdx, srcTy.getShape(), order, vecSize, bitWidth,
               /*needTrans=*/false);
         }
       }
@@ -337,14 +339,14 @@ getMlsEncIfAllUsersAreDotEnc(Value val) {
   auto matrixOp = cast<tt::MatrixLoadOp>(val.getDefiningOp());
   auto matrixTy = cast<RankedTensorType>(matrixOp.getType());
   auto mlsAttr = matrixOp->getAttrOfType<tta::MlsEncodingAttr>(tta::MlsEncodingAttr::getMnemonic());
-  auto ctaLayout = ttg::getCTALayout(matrixTy.getEncoding());
+  auto cgaLayout = ttg::getCGALayout(matrixTy.getEncoding());
   auto attr = ttg::AMDMlsSharedEncodingAttr::get(
                             matrixOp.getContext(), mlsAttr.getOpIdx(), mlsAttr.getMlsTile(),
                             mlsAttr.getElemBitWidth(),
                             static_cast<ttg::MlsElemBitTyKind>(mlsAttr.getElemBitTyKind()),
                             mlsAttr.getAlt2Kind(),
                             mlsAttr.getVersion(), mlsAttr.getOrder(),
-                            ctaLayout);
+                            cgaLayout);
   return attr;
 }
 
@@ -391,12 +393,11 @@ createStreamOps(const LoadToInfoMap &loadToInfo, scf::ForOp &forOp,
                 tt::ModuleAxisInfoAnalysis &axisInfoAnalysis) {
   IRRewriter builder(forOp);
   Location loc = forOp.getLoc();
-  Value minusOne = builder.create<arith::ConstantIntOp>(loc, -1, 32);
-  Value zero = builder.create<arith::ConstantIntOp>(loc, 0, 32);
-  Value one = builder.create<arith::ConstantIntOp>(loc, 1, 32);
+  Value minusOne = arith::ConstantIntOp::create(builder, loc, -1, 32);
+  Value zero = arith::ConstantIntOp::create(builder, loc, 0, 32);
+  Value one = arith::ConstantIntOp::create(builder, loc, 1, 32);
   Value extractIdx = minusOne;
-  Value numBuffersVal =
-      builder.create<arith::ConstantIntOp>(loc, numBuffers, 32);
+  Value numBuffersVal = arith::ConstantIntOp::create(builder, loc, numBuffers, 32);
 
   unsigned newOperandIndex = forOp.getBody()->getNumArguments();
   // Patch the loop to add the new loop carried dependency.
@@ -407,10 +408,10 @@ createStreamOps(const LoadToInfoMap &loadToInfo, scf::ForOp &forOp,
   extractIdx = forOp.getBody()->getArgument(newOperandIndex);
 
   builder.setInsertionPoint(forOp.getBody(), forOp.getBody()->begin());
-  extractIdx = builder.create<arith::AddIOp>(loc, extractIdx, one);
-  Value cndExt = builder.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt,
-                                               extractIdx, numBuffersVal);
-  extractIdx = builder.create<arith::SelectOp>(loc, cndExt, extractIdx, zero);
+  extractIdx = arith::AddIOp::create(builder, loc, extractIdx, one);
+  Value cndExt = arith::CmpIOp::create(builder, loc, arith::CmpIPredicate::slt,
+                                       extractIdx, numBuffersVal);
+  extractIdx = arith::SelectOp::create(builder, loc, cndExt, extractIdx, zero);
 
   // Patch the yield with the updated counter.
   appendToForOpYield(forOp, {extractIdx});
@@ -1198,9 +1199,16 @@ struct MlsPipelinePass : impl::TritonHCUMlsStreamPipelineBase<MlsPipelinePass> {
     tt::resolveMaskOp(moduleOp);
 
     if (useAsyncCopy) {
-      llvm::SmallSetVector<ttg::AsyncWaitOp, 8> waitOps;
-      moduleOp.walk([&](ttg::AsyncWaitOp waitOp) { waitOps.insert(waitOp); });
-      tt::combineRedundantWaitOps(waitOps);
+      llvm::SmallSetVector<Operation *, 8> waitOps;
+      moduleOp.walk(
+          [&](ttg::AsyncWaitOp waitOp) { waitOps.insert(waitOp.getOperation()); });
+      tt::combineRedundantWaitOps(
+          waitOps,
+          [](Operation *op) { return isa<ttg::AsyncCommitGroupOp>(op); },
+          [](OpBuilder &b, Location loc, ValueRange operands,
+             unsigned num) -> Operation * {
+            return ttg::AsyncWaitOp::create(b, loc, operands, num);
+          });
     }
   }
 };

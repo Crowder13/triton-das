@@ -5,9 +5,9 @@ add_triton_library(TritonGPUTransforms
   FuseNestedLoops.cpp
   CombineTensorSelectAndIf.cpp
   DecomposeScaledBlocked.cpp
+  DescriptorMemoryLayouts.cpp
   HoistTMEMAlloc.cpp
   ReduceDataDuplication.cpp
-  ConvertLayoutThroughShared.cpp
   OptimizeAccumulatorInit.cpp
   OptimizeDotOperands.cpp
   OptimizeThreadLocality.cpp
@@ -22,12 +22,13 @@ add_triton_library(TritonGPUTransforms
   Pipeliner/TMAStoresPipeline.cpp
   Pipeliner/MMAv5PipelineUtility.cpp
   Pipeliner/PipeliningUtility.cpp
-  Pipeliner/AbarrierIdManager.cpp
   Pipeliner/Schedule.cpp
+  Pipeliner/AbarrierIdManager.cpp
   Prefetch.cpp
   RemoveLayoutConversions.cpp
   ReorderInstructions.cpp
   CoalesceAsyncCopy.cpp
+  ConvertLayoutThroughShared.cpp
   Utility.cpp
   CoalesceUtils.cpp
   LayoutPropagationUtility.cpp
@@ -37,6 +38,7 @@ add_triton_library(TritonGPUTransforms
   WarpSpecialization/PartitionBuilder.cpp
   WarpSpecialization/PartitionLoops.cpp
   WarpSpecialization/PartitionScheduling.cpp
+  WarpSpecialization/PartitionSchedulingUtility.cpp
   WarpSpecializationHCU/AutomaticWarpSpecialization.cpp
   WarpSpecializationHCU/LoadMMASpecialization.cpp
   WarpSpecializationHCU/OptimizePartitionWarps.cpp
@@ -62,6 +64,6 @@ add_triton_library(TritonGPUTransforms
   TritonToTritonGPU
   TritonInstrumentIR
   MLIRTransformUtils
-  MLIRROCDLDialect
   DistributedIR
+  MLIRROCDLDialect
 )

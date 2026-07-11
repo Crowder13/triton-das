@@ -70,3 +70,6 @@ def dist_perf_report(benchmarks):
 
 
 triton.testing.pref_report = dist_perf_report
+# Keep pre-upgrade `triton.utils.dist_perf_report` alias when utils is loaded.
+if hasattr(triton, "utils"):
+    triton.utils.dist_perf_report = dist_perf_report

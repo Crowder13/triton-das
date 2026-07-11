@@ -20,7 +20,7 @@ class Autotuner(KernelInterface):
 
     def __init__(self, fn, arg_names, configs, key, reset_to_zero, restore_value, pre_hook=None, post_hook=None,
                  prune_configs_by: Optional[Dict] = None, warmup=None, rep=None, use_cuda_graph=False, do_bench=None,
-                 cache_results=False, perf_debug=False, perf_profiling=False):
+                 cache_results=False):
         """
         :param prune_configs_by: a dict of functions that are used to prune configs, fields:
             'perf_model': performance model used to predicate running time with different configs, returns running time
@@ -58,9 +58,14 @@ class Autotuner(KernelInterface):
 
             def _pre_hook(kwargs, reset_only=False):
                 for name in self.reset_to_zero:
-                    kwargs[name].zero_()
+                    if kwargs[name] is not None:
+                        kwargs[name].zero_()
                 if not reset_only:
-                    self.restore_copies = {name: kwargs[name].clone() for name in self.restore_value}
+                    self.restore_copies = {
+                        name: kwargs[name].clone()
+                        for name in self.restore_value
+                        if kwargs[name] is not None
+                    }
 
             self.pre_hook = _pre_hook
 
@@ -70,8 +75,8 @@ class Autotuner(KernelInterface):
         elif len(self.restore_value) > 0:
 
             def _post_hook(kwargs, exception):
-                for name in self.restore_value:
-                    kwargs[name].copy_(self.restore_copies[name])
+                for name, value in self.restore_copies.items():
+                    kwargs[name].copy_(value)
                 self.restore_copies = {}
 
             self.post_hook = _post_hook
@@ -93,9 +98,6 @@ class Autotuner(KernelInterface):
         self.num_warmups = warmup
         self.num_reps = rep
         self.use_cuda_graph = use_cuda_graph
-        self.perf_debug = perf_debug
-        self.perf_dict  = {}
-        self.perf_profiling = perf_debug and perf_profiling
 
         # If we got explicitly called via the old interface, raise a warning
         # and proceed with the old behavior.
@@ -119,7 +121,6 @@ class Autotuner(KernelInterface):
                 warmup=warmup if warmup is not None else 25,
                 rep=rep if rep is not None else 100,
                 quantiles=quantiles,
-                perf_profiling=perf_profiling if self.perf_profiling else False
             )
             return
 
@@ -151,7 +152,7 @@ class Autotuner(KernelInterface):
                 config.pre_hook(full_nargs)
             self.pre_hook(full_nargs)
             try:
-                compiled_kernel = self.fn.run(
+                self.fn.run(
                     *args,
                     **current,
                 )
@@ -164,8 +165,6 @@ class Autotuner(KernelInterface):
 
             self.post_hook(full_nargs, exception=None)
 
-            if (self.perf_debug and config not in self.perf_dict):
-                self.perf_dict[config]=compiled_kernel
         try:
             return self.do_bench(kernel_call, quantiles=(0.5, 0.2, 0.8))
         except (OutOfResources, CompileTimeAssertionFailure, PTXASError, HSACOError) as e:
@@ -230,37 +229,39 @@ class Autotuner(KernelInterface):
                 used_cached_result = False
                 pruned_configs = self.prune_configs(kwargs)
 
-                def benchmark():
-                    bench_start = time.time()
-                    timings = {config: self._bench(*args, config=config, **kwargs) for config in pruned_configs}
-                    bench_end = time.time()
-                    self.bench_time = bench_end - bench_start
-                    self.cache[key] = builtins.min(timings, key=timings.get)
-                    full_nargs = {**self.nargs, **kwargs, **self.cache[key].all_kwargs()}
-                    self.pre_hook(full_nargs, reset_only=True)
-                    self.configs_timings = timings
-
-                    if self.perf_debug:
-                        print(f"\n{self.base_fn.__name__}:\n" + str(key) + " Configs:\n")
-                        sorted_configs = sorted(self.perf_dict.items(), key=lambda x: timings[x[0]][0])
-                        for index, (key_config, compiled_kernel) in enumerate(sorted_configs, 0):
-                            perf_time = timings[key_config][0]
-                            perf_best = "*" if key_config == self.cache[key] else " "
-                            num_warmup = self.warmup if self.warmup is not None else 25
-                            num_reps = self.num_reps if self.num_reps is not None else 100
-                            profiling_cnt = 1 if self.perf_profiling == True else max(1, int(num_reps / perf_time))
-                            n_spill_bytes = compiled_kernel.n_spills * 4
-                            print(f"{perf_best}{index:2d}  : " + str(key_config) + f", waves_per_eu: {compiled_kernel.metadata.waves_per_eu} " +
-                                  "\n\t : " + f"times({profiling_cnt} statics, rep:{num_reps} ms): {perf_time} ms" +
-                                  "\n\t : " + f"share_mem: {compiled_kernel.metadata.shared}, n_regs: {compiled_kernel.n_regs}, n_spill_bytes: {n_spill_bytes} +-4" +
-                                  "\n\t : " + f"cache_ir_path: {compiled_kernel.perf_ir_path}\n")
-
-                        self.perf_dict = {}
-
-                if self.cache_results:
-                    used_cached_result = self.check_disk_cache(key, pruned_configs, benchmark)
+                if len(pruned_configs) == 1:
+                    # Match single-config autotune behavior: no benchmarking is needed.
+                    self.cache[key] = pruned_configs[0]
+                    used_cached_result = True
                 else:
-                    benchmark()
+
+                    def benchmark():
+                        bench_start = time.time()
+                        timings = {config: self._bench(*args, config=config, **kwargs) for config in pruned_configs}
+                        bench_end = time.time()
+                        self.bench_time = bench_end - bench_start
+                        self.cache[key] = builtins.min(timings, key=timings.get)
+                        full_nargs = {**self.nargs, **kwargs, **self.cache[key].all_kwargs()}
+                        self.pre_hook(full_nargs, reset_only=True)
+                        self.configs_timings = timings
+
+                    if self.cache_results:
+                        used_cached_result = self.check_disk_cache(key, pruned_configs, benchmark)
+                    else:
+                        benchmark()
+
+                    if knobs.autotuning.listener is not None:
+                        jit_fn = self.fn
+                        while not isinstance(jit_fn, JITFunction):
+                            jit_fn = jit_fn.fn
+                        knobs.autotuning.listener(
+                            fn=jit_fn,
+                            key=key,
+                            best_config=self.cache[key],
+                            configs_timings=self.configs_timings,
+                            duration=getattr(self, 'bench_time', None) if not used_cached_result else None,
+                            cache_hit=used_cached_result,
+                        )
 
             config = self.cache[key]
         else:
@@ -343,7 +344,7 @@ class Config:
     :ivar ir_override: filename of a user-defined IR (*.{ttgir|llir|ptx|amdgcn}).
     """
 
-    def __init__(self, kwargs, num_warps=4, num_stages=3, num_ctas=1, num_ldmatrixes=0, enable_mmacfuse=0, maxnreg=None, pre_hook=None, ir_override=None):
+    def __init__(self, kwargs, num_warps=4, num_stages=3, num_ctas=1, maxnreg=None, pre_hook=None, ir_override=None):
         self.kwargs = kwargs
         self.num_warps = num_warps
         self.num_ctas = num_ctas
@@ -401,8 +402,7 @@ class Config:
 
 
 def autotune(configs, key, prune_configs_by=None, reset_to_zero=None, restore_value=None, pre_hook=None, post_hook=None,
-             warmup=None, rep=None, use_cuda_graph=False, do_bench=None, cache_results=False,
-             perf_debug=False, perf_profiling=False):
+             warmup=None, rep=None, use_cuda_graph=False, do_bench=None, cache_results=False):
     """
     Decorator for auto-tuning a :code:`triton.jit`'d function.
 
@@ -465,8 +465,7 @@ def autotune(configs, key, prune_configs_by=None, reset_to_zero=None, restore_va
     def decorator(fn):
         return Autotuner(fn, fn.arg_names, configs, key, reset_to_zero, restore_value, pre_hook=pre_hook,
                          post_hook=post_hook, prune_configs_by=prune_configs_by, warmup=warmup, rep=rep,
-                         use_cuda_graph=use_cuda_graph, do_bench=do_bench, cache_results=cache_results,
-                         perf_debug=perf_debug, perf_profiling=perf_profiling)
+                         use_cuda_graph=use_cuda_graph, do_bench=do_bench, cache_results=cache_results)
 
     return decorator
 
@@ -498,7 +497,7 @@ def heuristics(values):
         def kernel(x_ptr, x_size, BLOCK_SIZE: tl.constexpr):
             ...
     :param values: a dictionary of meta-parameter names and functions that compute the value of the meta-parameter.
-                   each such function takes a list of positional arguments as input.
+                   each such function takes a dict of all the arguments passed to the kernel, keyed by argument name, as input.
     :type values: dict[str, Callable[[dict[str, Any]], Any]]
     """
 

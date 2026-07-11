@@ -15,7 +15,7 @@ using namespace mlir;
 using mlir::triton::gpu::appendOrGetExternFuncOp;
 using mlir::triton::gpu::ElementwiseOpConversion;
 using mlir::triton::gpu::ElementwiseOpConversionBase;
-using mlir::triton::gpu::getElementType;
+using mlir::getElementTypeOrSelf;
 using mlir::triton::gpu::getFunctionType;
 using mlir::triton::gpu::MultipleOperandsRange;
 
@@ -219,7 +219,7 @@ HCU_cvtPkUpcastFromFp8(Location loc, ConversionPatternRewriter &rewriter,
     dstType = f16_ty;
   }
   Value select = b.false_val();
-  auto result = rewriter.create<convertOp>(loc, resType, i32v, select);
+  auto result = convertOp::create(rewriter, loc, resType, i32v, select);
   auto retVecTy = vec_ty(dstType, 2);
   auto retVec = b.bitcast(result, retVecTy);
   SmallVector<Value> ret(2);
@@ -242,8 +242,7 @@ HCU_cvtPkDowncastToFp8(Location loc, ConversionPatternRewriter &rewriter,
   Value result;
   if constexpr (std::is_same_v<convertOp, ROCDL::HCUCvtPkFp8F32Op> ||
                 std::is_same_v<convertOp, ROCDL::HCUCvtPkBf8F32Op>) {
-    result = rewriter.create<convertOp>(loc, i32_ty, v0, v1, i32Old,
-                                        select);
+    result = convertOp::create(rewriter, loc, i32_ty, v0, v1, i32Old, select);
   } else {
     assert(false && "Unsupported conversion from fp16|bf16 -> fp8/bf8");
   }
@@ -406,8 +405,8 @@ Fp16_to_Fp8E5M2_RTNE_HW(Location loc, ConversionPatternRewriter &rewriter,
   return {};
 }
 
-ConverterT Fp16_to_Fp8E5M2_RTNE(AMD::ISAFamily isaFamily, bool capFP8FP16) {
-  // return isaFamily == AMD::ISAFamily::CDNA4 ? Fp16_to_Fp8E5M2_RTNE_HW
+ConverterT Fp16_to_Fp8E5M2_RTNE(amdgpu::ISAFamily isaFamily, bool capFP8FP16) {
+  // return isaFamily == amdgpu::ISAFamily::CDNA4 ? Fp16_to_Fp8E5M2_RTNE_HW
   //                                           : Fp16_to_Fp8E5M2_RTNE_SW;
   return capFP8FP16 ? Fp16_to_Fp8E5M2_RTNE_HW : Fp16_to_Fp8E5M2_RTNE_SW;
 }
@@ -726,8 +725,8 @@ Fp16_to_Fp8E4M3FN_RTNE_HW(Location loc, ConversionPatternRewriter &rewriter,
   return {};
 }
 
-ConverterT Fp16_to_Fp8E4M3FN_RTNE(AMD::ISAFamily isaFamily, bool capFP8FP16) {
-  // return isaFamily == AMD::ISAFamily::CDNA4 ? Fp16_to_Fp8E4M3FN_RTNE_HW
+ConverterT Fp16_to_Fp8E4M3FN_RTNE(amdgpu::ISAFamily isaFamily, bool capFP8FP16) {
+  // return isaFamily == amdgpu::ISAFamily::CDNA4 ? Fp16_to_Fp8E4M3FN_RTNE_HW
   //                                           : Fp16_to_Fp8E4M3FN_RTNE_SW;
   return capFP8FP16 ? Fp16_to_Fp8E4M3FN_RTNE_HW : Fp16_to_Fp8E4M3FN_RTNE_SW;
 }
@@ -864,7 +863,7 @@ return HCU_cvtPkDowncastToFp8<ROCDL::HCUCvtPkFp8F32Op>(loc, rewriter,
                v[0], v[1]);
 }
 
-static ConverterT Fp32_to_Fp8E4M3FN_RTNE(AMD::ISAFamily isaFamily, bool capFP8F32) {
+static ConverterT Fp32_to_Fp8E4M3FN_RTNE(amdgpu::ISAFamily isaFamily, bool capFP8F32) {
   return capFP8F32 ? Fp32_to_Fp8E4M3FN_RTNE_HW : Fp32_to_Fp8E4M3FN_RTNE_SW;
 }
 
@@ -957,7 +956,7 @@ Fp32_to_Fp8E5M2_RTNE_HW(Location loc, ConversionPatternRewriter &rewriter,
                                                          v[0], v[1]);
 }
 
-static ConverterT Fp32_to_Fp8E5M2_RTNE(AMD::ISAFamily isaFamily, bool capFP8F32) {
+static ConverterT Fp32_to_Fp8E5M2_RTNE(amdgpu::ISAFamily isaFamily, bool capFP8F32) {
   return capFP8F32 ? Fp32_to_Fp8E5M2_RTNE_HW : Fp32_to_Fp8E5M2_RTNE_SW;
 }
 
@@ -981,8 +980,8 @@ static ConverterT Fp32_to_Fp8E5M2_RTNE(AMD::ISAFamily isaFamily, bool capFP8F32)
 //   return result;
 // }
 
-// ConverterT Fp32_to_Fp8E5M2FNUZ(AMD::ISAFamily isaFamily) {
-//   return isaFamily == AMD::ISAFamily::CDNA3 ? Fp32_to_Fp8E5M2FNUZ_HW
+// ConverterT Fp32_to_Fp8E5M2FNUZ(amdgpu::ISAFamily isaFamily) {
+//   return isaFamily == amdgpu::ISAFamily::CDNA3 ? Fp32_to_Fp8E5M2FNUZ_HW
 //                                             : Fp32_to_Fp8E5M2FNUZ_SW;
 // }
 
@@ -1006,8 +1005,8 @@ static ConverterT Fp32_to_Fp8E5M2_RTNE(AMD::ISAFamily isaFamily, bool capFP8F32)
 //   return result;
 // }
 
-// static ConverterT Fp32_to_Fp8E4M3FNUZ(AMD::ISAFamily isaFamily) {
-//   return isaFamily == AMD::ISAFamily::CDNA4 ? Fp32_to_Fp8E4M3FNUZ_SW
+// static ConverterT Fp32_to_Fp8E4M3FNUZ(amdgpu::ISAFamily isaFamily) {
+//   return isaFamily == amdgpu::ISAFamily::CDNA4 ? Fp32_to_Fp8E4M3FNUZ_SW
 //                                             : Fp32_to_Fp8E4M3FNUZ_HW;
 // }
 
@@ -1047,8 +1046,8 @@ static ConverterT Fp32_to_Fp8E5M2_RTNE(AMD::ISAFamily isaFamily, bool capFP8F32)
 //   return cvtPkFp32ToF8<ROCDL::CvtPkBf8F32Op>(loc, rewriter, f32Vec);
 // }
 
-// ConverterT Fp16_to_Fp8E5M2FNUZ(AMD::ISAFamily isaFamily) {
-//   return isaFamily == AMD::ISAFamily::CDNA3 ? Fp16_to_Fp8E5M2FNUZ_HW
+// ConverterT Fp16_to_Fp8E5M2FNUZ(amdgpu::ISAFamily isaFamily) {
+//   return isaFamily == amdgpu::ISAFamily::CDNA3 ? Fp16_to_Fp8E5M2FNUZ_HW
 //                                             : Fp16_to_Fp8E5M2FNUZ_SW;
 // }
 
@@ -1114,8 +1113,8 @@ Fp8E4M3FN_to_Fp16_HW(Location loc, ConversionPatternRewriter &rewriter,
   return {};
 }
 
-ConverterT Fp8E4M3FN_to_Fp16(AMD::ISAFamily isaFamily, bool capFP8FP16) {
-  // return isaFamily == AMD::ISAFamily::CDNA4 ? Fp8E4M3FN_to_Fp16_HW
+ConverterT Fp8E4M3FN_to_Fp16(amdgpu::ISAFamily isaFamily, bool capFP8FP16) {
+  // return isaFamily == amdgpu::ISAFamily::CDNA4 ? Fp8E4M3FN_to_Fp16_HW
   //                                           : Fp8E4M3FN_to_Fp16_SW;
   return capFP8FP16 ? Fp8E4M3FN_to_Fp16_HW : Fp8E4M3FN_to_Fp16_SW;
 }
@@ -1158,8 +1157,8 @@ Fp8E5M2_to_Fp16_HW(Location loc, ConversionPatternRewriter &rewriter,
   return {};
 }
 
-ConverterT Fp8E5M2_to_Fp16(AMD::ISAFamily isaFamily, bool capFP8FP16) {
-  // return isaFamily == AMD::ISAFamily::CDNA4 ? Fp8E5M2_to_Fp16_HW
+ConverterT Fp8E5M2_to_Fp16(amdgpu::ISAFamily isaFamily, bool capFP8FP16) {
+  // return isaFamily == amdgpu::ISAFamily::CDNA4 ? Fp8E5M2_to_Fp16_HW
   //                                           : Fp8E5M2_to_Fp16_SW;
   return capFP8FP16 ? Fp8E5M2_to_Fp16_HW : Fp8E5M2_to_Fp16_SW;
 }
@@ -1231,8 +1230,9 @@ static Value convertBf16ToFp32(Location loc,
   if (capBF16F32) {
     auto as_int16 = b.bitcast(v, i16_ty);
     auto as_int32 = b.zext(i32_ty, as_int16);
-    return rewriter.create<ROCDL::HCUCvtF32Bf16Op>(
-        loc, f32_ty, as_int32, b.false_val(), b.i32_val(0), b.false_val());
+    return ROCDL::HCUCvtF32Bf16Op::create(
+        rewriter, loc, f32_ty, as_int32, b.false_val(), b.i32_val(0),
+        b.false_val());
   }
 
   auto as_int16 = b.bitcast(v, i16_ty);
@@ -1249,8 +1249,8 @@ static Value convertFp32ToBf16(Location loc,
   // TODO: switch back to the inline-asm path after the backend can insert
   // hazard snoops automatically for this conversion sequence.
   if (capBF16F32 && rounding == RoundingMode::RTNE) {
-    auto val = rewriter.create<ROCDL::HCUCvtBf16F32Op>(
-        loc, i16_ty, v, b.false_val(), b.false_val());
+    auto val = ROCDL::HCUCvtBf16F32Op::create(rewriter, loc, i16_ty, v,
+                                              b.false_val(), b.false_val());
     return b.bitcast(val, bf16_ty);
   }
 
@@ -1287,10 +1287,10 @@ static SmallVector<Value> Fp32_to_F16_RTNE(Location loc,
                                            ConversionPatternRewriter &rewriter,
                                            Type inElemTy, Type outElemTy,
                                            MultipleOperandsRange operands,
-                                           AMD::ISAFamily isaFamily,
+                                           amdgpu::ISAFamily isaFamily,
                                            bool capBF16F32) {
   // For CDNA4 we can potentially use packed v_cvt_pk_[b]f16_f32 instructions.
-  if (isaFamily == AMD::ISAFamily::CDNA4) {
+  if (isaFamily == amdgpu::ISAFamily::CDNA4) {
     SmallVector<Value> inVals;
     size_t numElem = std::min(size_t(2), operands.size());
     inVals.reserve(numElem);
@@ -1369,8 +1369,8 @@ static SmallVector<Value> Fp32_to_F16_RTNE(Location loc,
 //   return ret;
 // }
 
-// ConverterT Fp8E5M2FNUZ_to_Fp16(AMD::ISAFamily isaFamily) {
-//   return isaFamily == AMD::ISAFamily::CDNA3 ? Fp8E5M2FNUZ_to_Fp16_HW
+// ConverterT Fp8E5M2FNUZ_to_Fp16(amdgpu::ISAFamily isaFamily) {
+//   return isaFamily == amdgpu::ISAFamily::CDNA3 ? Fp8E5M2FNUZ_to_Fp16_HW
 //                                             : Fp8E5M2FNUZ_to_Fp16_SW;
 // }
 
@@ -1465,8 +1465,8 @@ Fp8E5M2_to_Bf16_HW(Location loc, ConversionPatternRewriter &rewriter,
   return {};
 }
 
-ConverterT Fp8E5M2_to_Bf16(AMD::ISAFamily isaFamily) {
-  return isaFamily == AMD::ISAFamily::CDNA4 ? Fp8E5M2_to_Bf16_HW
+ConverterT Fp8E5M2_to_Bf16(amdgpu::ISAFamily isaFamily) {
+  return isaFamily == amdgpu::ISAFamily::CDNA4 ? Fp8E5M2_to_Bf16_HW
                                             : Fp8E5M2_to_Bf16_SW;
 }
 
@@ -1556,8 +1556,8 @@ Bf16_to_Fp8E5M2_HW(Location loc, ConversionPatternRewriter &rewriter,
   return {};
 }
 
-static ConverterT Bf16_to_Fp8E5M2(AMD::ISAFamily isaFamily, bool capFP8FP16) {
-  // return isaFamily == AMD::ISAFamily::CDNA4 ? Bf16_to_Fp8E5M2_HW
+static ConverterT Bf16_to_Fp8E5M2(amdgpu::ISAFamily isaFamily, bool capFP8FP16) {
+  // return isaFamily == amdgpu::ISAFamily::CDNA4 ? Bf16_to_Fp8E5M2_HW
   //                                           : Bf16_to_Fp8E5M2_SW;
   return capFP8FP16 ? Bf16_to_Fp8E5M2_HW : Bf16_to_Fp8E5M2_SW;
 }
@@ -1584,7 +1584,7 @@ Bf16_to_Fp8E4M3FN_RTNE_HW(Location loc, ConversionPatternRewriter &rewriter,
   return {};
 }
 
-ConverterT Bf16_to_Fp8E4M3FN(AMD::ISAFamily isaFamily, bool capFP8FP16) {
+ConverterT Bf16_to_Fp8E4M3FN(amdgpu::ISAFamily isaFamily, bool capFP8FP16) {
   assert(capFP8FP16 == false && "need support new hw feature!");
   return Bf16_to_Fp8E4M3FN_RTNE_SW;
 }
@@ -1634,14 +1634,14 @@ Fp8E4M3FN_to_Bf16_HW(Location loc, ConversionPatternRewriter &rewriter,
   return {};
 }
 
-ConverterT Fp8E4M3FN_to_Bf16(AMD::ISAFamily isaFamily) {
-  // return isaFamily == AMD::ISAFamily::CDNA4 ? Fp8E4M3FN_to_Bf16_HW
+ConverterT Fp8E4M3FN_to_Bf16(amdgpu::ISAFamily isaFamily) {
+  // return isaFamily == amdgpu::ISAFamily::CDNA4 ? Fp8E4M3FN_to_Bf16_HW
   //                                           : Fp8E4M3FN_to_Bf16_SW;
   return Fp8E4M3FN_to_Bf16_SW;
 }
 
-// static ConverterT Fp8E4M3FNUZ_to_Bf16(AMD::ISAFamily isaFamily) {
-//   return isaFamily == AMD::ISAFamily::CDNA4 ? Fp8E4M3FNUZ_to_Bf16_SW
+// static ConverterT Fp8E4M3FNUZ_to_Bf16(amdgpu::ISAFamily isaFamily) {
+//   return isaFamily == amdgpu::ISAFamily::CDNA4 ? Fp8E4M3FNUZ_to_Bf16_SW
 //                                             : Fp8E4M3FNUZ_to_Bf16_HW;
 // }
 
@@ -1667,8 +1667,8 @@ ConverterT Fp8E4M3FN_to_Bf16(AMD::ISAFamily isaFamily) {
 //   return result;
 // }
 
-// static ConverterT Bf16_to_Fp8E4M3FNUZ(AMD::ISAFamily isaFamily) {
-//   return isaFamily == AMD::ISAFamily::CDNA4 ? Bf16_to_Fp8E4M3FNUZ_SW
+// static ConverterT Bf16_to_Fp8E4M3FNUZ(amdgpu::ISAFamily isaFamily) {
+//   return isaFamily == amdgpu::ISAFamily::CDNA4 ? Bf16_to_Fp8E4M3FNUZ_SW
 //                                             : Bf16_to_Fp8E4M3FNUZ_HW;
 // }
 
@@ -1705,8 +1705,8 @@ ConverterT Fp8E4M3FN_to_Bf16(AMD::ISAFamily isaFamily) {
 //   return result;
 // }
 
-// static ConverterT Bf16_to_Fp8E5M2FNUZ(AMD::ISAFamily isaFamily) {
-//   return isaFamily == AMD::ISAFamily::CDNA4 ? Bf16_to_Fp8E5M2FNUZ_SW
+// static ConverterT Bf16_to_Fp8E5M2FNUZ(amdgpu::ISAFamily isaFamily) {
+//   return isaFamily == amdgpu::ISAFamily::CDNA4 ? Bf16_to_Fp8E5M2FNUZ_SW
 //                                             : Bf16_to_Fp8E5M2FNUZ_HW;
 // }
 
@@ -1788,8 +1788,8 @@ ConverterT Fp8E4M3FN_to_Bf16(AMD::ISAFamily isaFamily) {
 //   return ret;
 // }
 
-// static ConverterT Fp8E4M3FNUZ_to_Fp16(AMD::ISAFamily isaFamily) {
-//   return isaFamily == AMD::ISAFamily::CDNA3 ? Fp8E4M3FNUZ_to_Fp16_HW
+// static ConverterT Fp8E4M3FNUZ_to_Fp16(amdgpu::ISAFamily isaFamily) {
+//   return isaFamily == amdgpu::ISAFamily::CDNA3 ? Fp8E4M3FNUZ_to_Fp16_HW
 //                                             : Fp8E4M3FNUZ_to_Fp16_SW;
 // }
 
@@ -1818,8 +1818,8 @@ ConverterT Fp8E4M3FN_to_Bf16(AMD::ISAFamily isaFamily) {
 //   return cvtPkFp32ToF8<ROCDL::CvtPkFp8F32Op>(loc, rewriter, f32Vec);
 // }
 
-// static ConverterT Fp16_to_Fp8E4M3FNUZ(AMD::ISAFamily isaFamily) {
-//   return isaFamily == AMD::ISAFamily::CDNA3 ? Fp16_to_Fp8E4M3FNUZ_HW
+// static ConverterT Fp16_to_Fp8E4M3FNUZ(amdgpu::ISAFamily isaFamily) {
+//   return isaFamily == amdgpu::ISAFamily::CDNA3 ? Fp16_to_Fp8E4M3FNUZ_HW
 //                                             : Fp16_to_Fp8E4M3FNUZ_SW;
 // }
 
@@ -1842,8 +1842,8 @@ struct ElementwiseOpConversion
                                     ConversionPatternRewriter &rewriter,
                                     Type elemTy, MultipleOperandsRange operands,
                                     Location loc) const {
-    return {rewriter.create<DestOp>(loc, elemTy, operands[0],
-                                    adaptor.getAttributes().getValue())};
+    return {DestOp::create(rewriter, loc, elemTy, operands[0],
+                           adaptor.getAttributes().getValue())};
   }
 };
 
@@ -1854,7 +1854,7 @@ struct ElementwiseOpConversionWithTargetInfoBase
 
   ElementwiseOpConversionWithTargetInfoBase(
       LLVMTypeConverter &typeConverter,
-      ModuleAxisInfoAnalysis &axisAnalysisPass, AMD::ISAFamily isaFamily,
+      ModuleAxisInfoAnalysis &axisAnalysisPass, amdgpu::ISAFamily isaFamily,
       llvm::AMDGPU::GPUKind gpuKind,
       PatternBenefit benefit = patternBenefitDefault)
       : Base(typeConverter, axisAnalysisPass, benefit), isaFamily(isaFamily),
@@ -1869,7 +1869,7 @@ struct ElementwiseOpConversionWithTargetInfoBase
   }
 
 protected:
-  AMD::ISAFamily isaFamily;
+  amdgpu::ISAFamily isaFamily;
   llvm::AMDGPU::GPUKind gpuKind;
 
   /* HCU only support fp8|bf8 <-> f32,
@@ -1975,8 +1975,8 @@ struct FpToFpOpConversion
                                    ConversionPatternRewriter &rewriter,
                                    Type elemTy, MultipleOperandsRange operands,
                                    Location loc) const {
-    auto srcElementType = getElementType(op.getSrc());
-    auto dstElementType = getElementType(op.getResult());
+    auto srcElementType = getElementTypeOrSelf(op.getSrc());
+    auto dstElementType = getElementTypeOrSelf(op.getResult());
 
     auto roundingMode = op.getRounding();
     if (srcElementType.isF32() && dstElementType.isF16()) {
@@ -2019,7 +2019,7 @@ struct FpToFpOpConversion
         (llvm::isa<Float8E5M2Type>(dstElementType) &&
          llvm::isa<Float16Type, BFloat16Type>(srcElementType) && !capFP8FP16) ||
         (llvm::isa<Float8E5M2Type>(dstElementType) && roundingMode != RoundingMode::RTNE &&
-         capFP8F32/* isaFamily == AMD::ISAFamily::CDNA4 */)) {
+         capFP8F32/* isaFamily == amdgpu::ISAFamily::CDNA4 */)) {
       numElements = 4;
     }
 
@@ -2027,12 +2027,12 @@ struct FpToFpOpConversion
     // done in two steps: f32->fp16 with rtne and fp16->fp8/bf8 with rtne
     bool useFP16IntermediateSrc =
         srcElementType.isF32() &&
-        !(capFP8F32/* isaFamily == AMD::ISAFamily::CDNA4 */ &&
+        !(capFP8F32/* isaFamily == amdgpu::ISAFamily::CDNA4 */ &&
           (llvm::isa<Float8E4M3FNType, Float8E5M2Type>(dstElementType)) &&
           roundingMode == RoundingMode::RTNE) &&
-        !(false/* isaFamily == AMD::ISAFamily::CDNA3 */ &&
+        !(false/* isaFamily == amdgpu::ISAFamily::CDNA3 */ &&
           (llvm::isa<Float8E4M3FNUZType, Float8E5M2FNUZType>(dstElementType)))  &&
-        !(isaFamily != AMD::ISAFamily::CDNA4 &&
+        !(isaFamily != amdgpu::ISAFamily::CDNA4 &&
           (llvm::isa<Float8E5M2Type, Float8E4M3FNType>(dstElementType)));
 
     // fp8/bf8->f32, if not nanoo fp8/bf8 on CDNA3 or ocp fp8/bf8 on CDNA4, is
@@ -2040,9 +2040,9 @@ struct FpToFpOpConversion
     bool isDstFP32 = dstElementType.isF32();
     bool useFP16IntermediateDst =
         (isDstFP32 &&
-         !(capFP8F32/* isaFamily == AMD::ISAFamily::CDNA4 */ &&
+         !(capFP8F32/* isaFamily == amdgpu::ISAFamily::CDNA4 */ &&
            (llvm::isa<Float8E4M3FNType, Float8E5M2Type>(srcElementType))) &&
-         !(false/* isaFamily == AMD::ISAFamily::CDNA3 */ &&
+         !(false/* isaFamily == amdgpu::ISAFamily::CDNA3 */ &&
            (llvm::isa<Float8E4M3FNUZType, Float8E5M2FNUZType>(
                srcElementType))));
 
@@ -2141,7 +2141,7 @@ Value EmitDualBF16ElementwiseOp(Location loc,
                                 bool capBF16F32) {
   auto v0 = convertBf16ToFp32(loc, rewriter, operands[0][0], capBF16F32);
   auto v1 = convertBf16ToFp32(loc, rewriter, operands[0][1], capBF16F32);
-  auto result = rewriter.create<OP>(loc, f32_ty, v0, v1);
+  auto result = OP::create(rewriter, loc, f32_ty, v0, v1);
   return convertFp32ToBf16(loc, rewriter, result, RoundingMode::RTNE,
                            capBF16F32);
 }
@@ -2160,8 +2160,8 @@ struct FDivOpConversion
                                    Type elemTy, MultipleOperandsRange operands,
                                    Location loc) const {
 
-      return {rewriter.create<LLVM::FDivOp>(loc, elemTy, operands[0][0],
-                                            operands[0][1])};
+      return {LLVM::FDivOp::create(rewriter, loc, elemTy, operands[0][0],
+                                   operands[0][1])};
   }
 };
 
@@ -2178,14 +2178,14 @@ struct FMulOpConversion
                                    ConversionPatternRewriter &rewriter,
                                    Type elemTy, MultipleOperandsRange operands,
                                    Location loc) const {
-    auto lhsElemTy = getElementType(op.getLhs());
-    auto rhsElemTy = getElementType(op.getRhs());
+    auto lhsElemTy = getElementTypeOrSelf(op.getLhs());
+    auto rhsElemTy = getElementTypeOrSelf(op.getRhs());
     if (lhsElemTy.isBF16() && rhsElemTy.isBF16()) {
       return {EmitDualBF16ElementwiseOp<LLVM::FMulOp>(loc, rewriter, operands,
                                                       capBF16F32)};
     } else {
-      return {rewriter.create<LLVM::FMulOp>(loc, elemTy, operands[0][0],
-                                            operands[0][1])};
+      return {LLVM::FMulOp::create(rewriter, loc, elemTy, operands[0][0],
+                                   operands[0][1])};
     }
   }
 };
@@ -2203,14 +2203,14 @@ struct FAddOpConversion
                                    ConversionPatternRewriter &rewriter,
                                    Type elemTy, MultipleOperandsRange operands,
                                    Location loc) const {
-    auto lhsElemTy = getElementType(op.getLhs());
-    auto rhsElemTy = getElementType(op.getRhs());
+    auto lhsElemTy = getElementTypeOrSelf(op.getLhs());
+    auto rhsElemTy = getElementTypeOrSelf(op.getRhs());
     if (lhsElemTy.isBF16() && rhsElemTy.isBF16()) {
       return {EmitDualBF16ElementwiseOp<LLVM::FAddOp>(loc, rewriter, operands,
                                                       capBF16F32)};
     } else {
-      return {rewriter.create<LLVM::FAddOp>(loc, elemTy, operands[0][0],
-                                            operands[0][1])};
+      return {LLVM::FAddOp::create(rewriter, loc, elemTy, operands[0][0],
+                                   operands[0][1])};
     }
   }
 };
@@ -2228,14 +2228,14 @@ struct FSubOpConversion
                                    ConversionPatternRewriter &rewriter,
                                    Type elemTy, MultipleOperandsRange operands,
                                    Location loc) const {
-    auto lhsElemTy = getElementType(op.getLhs());
-    auto rhsElemTy = getElementType(op.getRhs());
+    auto lhsElemTy = getElementTypeOrSelf(op.getLhs());
+    auto rhsElemTy = getElementTypeOrSelf(op.getRhs());
     if (lhsElemTy.isBF16() && rhsElemTy.isBF16()) {
       return {EmitDualBF16ElementwiseOp<LLVM::FSubOp>(loc, rewriter, operands,
                                                       capBF16F32)};
     } else {
-      return {rewriter.create<LLVM::FSubOp>(loc, elemTy, operands[0][0],
-                                            operands[0][1])};
+      return {LLVM::FSubOp::create(rewriter, loc, elemTy, operands[0][0],
+                                   operands[0][1])};
     }
   }
 };
@@ -2247,7 +2247,7 @@ static SmallVector<Value> S8_to_Bf16(Location loc,
   SmallVector<Value> inValues = {v[0], v[1], v[2], v[3]};
   SmallVector<Value> outValues = {};
   for (Value inVal : inValues) {
-    Value bf16Val = rewriter.create<LLVM::SIToFPOp>(loc, bf16_ty, inVal);
+    Value bf16Val = LLVM::SIToFPOp::create(rewriter, loc, bf16_ty, inVal);
     outValues.push_back(bf16Val);
   }
   return outValues;
@@ -2266,8 +2266,8 @@ struct SIToFPOpConversion
                                    ConversionPatternRewriter &rewriter,
                                    Type elemTy, MultipleOperandsRange operands,
                                    Location loc) const {
-    Type inElemTy = getElementType(op.getIn());
-    Type outElemTy = getElementType(op.getOut());
+    Type inElemTy = getElementTypeOrSelf(op.getIn());
+    Type outElemTy = getElementTypeOrSelf(op.getOut());
     if (outElemTy.isBF16() && inElemTy.isInteger(8) && operands.size() >= 4) {
       SmallVector<Value> inVals = {operands[0][0], operands[1][0],
                                    operands[2][0], operands[3][0]};
@@ -2275,11 +2275,12 @@ struct SIToFPOpConversion
       assert(outVals.size() == 4);
       return outVals;
     } else if (outElemTy.isBF16()) {
-      auto value = rewriter.create<LLVM::SIToFPOp>(loc, f32_ty, operands[0][0]);
+      auto value =
+          LLVM::SIToFPOp::create(rewriter, loc, f32_ty, operands[0][0]);
       return {convertFp32ToBf16(loc, rewriter, value, RoundingMode::RTNE,
                                 capBF16F32)};
     } else {
-      return {rewriter.create<LLVM::SIToFPOp>(loc, elemTy, operands[0][0])};
+      return {LLVM::SIToFPOp::create(rewriter, loc, elemTy, operands[0][0])};
     }
   }
 };
@@ -2297,13 +2298,13 @@ struct FPToSIOpConversion
                                    ConversionPatternRewriter &rewriter,
                                    Type elemTy, MultipleOperandsRange operands,
                                    Location loc) const {
-    auto inElemTy = getElementType(op.getIn());
+    auto inElemTy = getElementTypeOrSelf(op.getIn());
     if (inElemTy.isBF16()) {
       auto value = convertBf16ToFp32(loc, rewriter, operands[0][0],
                                      capBF16F32);
-      return {rewriter.create<LLVM::FPToSIOp>(loc, elemTy, value)};
+      return {LLVM::FPToSIOp::create(rewriter, loc, elemTy, value)};
     } else {
-      return {rewriter.create<LLVM::FPToSIOp>(loc, elemTy, operands[0][0])};
+      return {LLVM::FPToSIOp::create(rewriter, loc, elemTy, operands[0][0])};
     }
   }
 };
@@ -2321,13 +2322,13 @@ struct ExtFOpConversion
                                    ConversionPatternRewriter &rewriter,
                                    Type elemTy, MultipleOperandsRange operands,
                                    Location loc) const {
-    auto inElemTy = getElementType(op.getIn());
+    auto inElemTy = getElementTypeOrSelf(op.getIn());
     if (inElemTy.isBF16()) {
-      auto outElemTy = getElementType(op.getOut());
+      auto outElemTy = getElementTypeOrSelf(op.getOut());
       assert(outElemTy.isF32() && "unsupported conversion");
       return {convertBf16ToFp32(loc, rewriter, operands[0][0], capBF16F32)};
     } else {
-      return {rewriter.create<LLVM::FPExtOp>(loc, elemTy, operands[0][0])};
+      return {LLVM::FPExtOp::create(rewriter, loc, elemTy, operands[0][0])};
     }
   }
 };
@@ -2345,17 +2346,28 @@ struct TruncFOpConversion
                                    ConversionPatternRewriter &rewriter,
                                    Type elemTy, MultipleOperandsRange operands,
                                    Location loc) const {
-    auto outElemTy = getElementType(op.getOut());
-    auto inElemTy = getElementType(op.getIn());
+    auto outElemTy = getElementTypeOrSelf(op.getOut());
+  #if 0 // TODO: AMD code, need full check
+    auto inElemTy = getElementTypeOrSelf(op.getIn());
     if (inElemTy.isF32() && (outElemTy.isBF16() || outElemTy.isF16())) {
       return Fp32_to_F16_RTNE(loc, rewriter, inElemTy, outElemTy, operands,
                               isaFamily, capBF16F32);
     }
-    // HCU: will remove this in future due to aillvm clang-18 fixed the issue.
-    if (inElemTy.isF64() && outElemTy.isBF16()) {
-      Value f32 = LLVM::FPTruncOp::create(rewriter, loc, f32_ty, operands[0][0]);
-      return {convertFp32ToBf16(loc, rewriter, f32, RoundingMode::RTNE,
-                                capBF16F32)};
+    return {LLVM::FPTruncOp::create(rewriter, loc, elemTy, operands[0][0])};
+  #endif
+    if (outElemTy.isBF16()) {
+      auto inElemTy = getElementTypeOrSelf(op.getIn());
+      if (inElemTy.isF32()) {
+        return {convertFp32ToBf16(loc, rewriter, operands[0][0],
+                                  RoundingMode::RTNE, capBF16F32)};
+      }
+      // HCU: will remove this in future due to aillvm clang-18 fixed the issue.
+      if (inElemTy.isF64()) {
+        Value f32 = LLVM::FPTruncOp::create(rewriter, loc, f32_ty, operands[0][0]);
+        return {convertFp32ToBf16(loc, rewriter, f32, RoundingMode::RTNE,
+                                  capBF16F32)};
+      }
+      assert(false && "unsupported conversion");
     }
     return {LLVM::FPTruncOp::create(rewriter, loc, elemTy, operands[0][0])};
   }

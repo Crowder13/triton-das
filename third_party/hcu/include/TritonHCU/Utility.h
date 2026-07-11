@@ -16,7 +16,7 @@ gpu::MmacLayout
 getMfmaMappedMmacLayout(bool logicalIsTransposed, bool supportMmacLayout);
 
 FailureOr<std::pair<DotOpInterface, unsigned>>
-getDotOpIdxFromMatrixLoad(MatrixLoadOp matrixOp);
+getDotOpIdxFromMatrixLoad(triton::MatrixLoadOp matrixOp);
 
 } // namespace mlir::triton::HCU
 
