@@ -111,7 +111,7 @@ Value BufferEmitter::createResourceDescriptor(Value basePtr,
   Type rsrcType = LLVM::LLVMPointerType::get(rewriter.getContext(), 8);
   // HCU: compatible with HCU llvm (ROCDLOps.td uses I32 for numRecords).
   // Value numRecordsByte = b.int_val(64, std::numeric_limits<int>::max() - 1);
-  Value numRecordsByte = b.int_val(32, -8);
+  Value numRecordsByte = b.int_val(64, -8);
 
   Value resource = rewriter.createOrFold<ROCDL::MakeBufferRsrcOp>(
       loc, rsrcType, basePtr, stride, numRecordsByte, flagsConst);
