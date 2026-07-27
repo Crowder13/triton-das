@@ -1075,7 +1075,7 @@ struct AsyncCopyGlobalToLocalOpConversion
         AMD::addAsyncCopyAliasScope(asyncLoadOp);
     } else if (llvm::is_contained({ISAFamily::CDNA3, ISAFamily::CDNA4},
                                   targetInfo.getISAFamily())) {
-      // HCU / legacy CDNA3 path: direct-to-LDS + Triton-computed vmcnt waits.
+      // Non-asyncmark CDNA3/4 path: direct-to-LDS + Triton-computed vmcnt waits.
       auto globalLoadLdsOp = ROCDL::GlobalLoadLDSOp::create(
           rewriter, loc, srcPtr, shmemAddr, vecBits / 8,
           /*offset=*/0, cacheModifiers, nullptr, nullptr, nullptr);

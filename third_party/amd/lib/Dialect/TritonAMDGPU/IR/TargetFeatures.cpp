@@ -38,8 +38,7 @@ std::optional<GfxArch> parseGfxArch(StringRef arch) {
   return GfxArch{major, minor, patch};
 }
 
-// Hygon HCU targets: aillvm/clang-18 does not lower asyncmark intrinsics.
-// Keep Triton 3.6-style s_waitcnt synchronization on these arches.
+// Hygon HCU gfx targets (feature gating, e.g. buffer atomic f16).
 bool isHCUGfxArch(StringRef arch) {
   static constexpr llvm::StringRef kHCUArchs[] = {
       "gfx926", "gfx928", "gfx936", "gfx938", "gfx92a", "gfx946",
@@ -256,8 +255,7 @@ bool TargetFeatures::requiresAliasInfoForAsyncOps() const {
 }
 
 bool TargetFeatures::useAsyncMarks() const {
-  if (isHCUGfxArch(getArch()))
-    return false;
+  // Align with upstream Triton 3.8: CDNA3/CDNA4 (incl. HCU gfx mapped as such).
   return llvm::is_contained({ISAFamily::CDNA3, ISAFamily::CDNA4},
                             getISAFamily());
 }
