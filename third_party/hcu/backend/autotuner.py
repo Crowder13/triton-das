@@ -899,5 +899,9 @@ class GraphConfigLoader:
                 raise Exception(f"[hcutuner] Fail to load graph config {fpath} : {e}")
 
 
-triton.autotune = hcutune
-triton.runtime.autotune = hcutune
+# triton.autotune = hcutune
+# triton.runtime.autotune = hcutune
+# Keep pre-upgrade `triton.utils.hcutune` / helpers as aliases when utils is loaded.
+if hasattr(triton, "utils"):
+    triton.utils.hcutune = hcutune
+    triton.utils.get_gpu_label = get_gpu_label
