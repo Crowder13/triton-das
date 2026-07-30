@@ -27,6 +27,9 @@ torch_float8_dtypes = ['float8_e4m3fn', 'float8_e5m2']
 torch_dtypes = ['bool'] + int_dtypes + ['uint8'] + float_dtypes + ['bfloat16']
 tma_dtypes = sorted(set(dtypes_with_bfloat16) - {"int64", "uint64", "float64"})
 
+# Hygon HCU arches (may share HIP test helpers with CDNA naming).
+HIP_HCU_ARCHS = {"gfx926", "gfx928", "gfx936", "gfx938", "gfx92a", "gfx946"}
+
 
 def is_interpreter():
     return os.environ.get('TRITON_INTERPRET', '0') == '1'
@@ -85,6 +88,11 @@ def is_hip_cdna3():
 def is_hip_cdna4():
     target = get_current_target()
     return target is not None and target.backend == 'hip' and target.arch == 'gfx950'
+
+
+def is_hip_hcu():
+    target = get_current_target()
+    return target is not None and target.backend == 'hip' and target.arch in HIP_HCU_ARCHS
 
 
 def is_hip_rdna3():

@@ -21,6 +21,13 @@ class TranslatorTarget(str, Enum):
     GFX1250 = "gfx1250"
     GFX942 = "gfx942"
     GFX950 = "gfx950"
+    # Hygon HCU targets:
+    GFX926 = "gfx926"
+    GFX928 = "gfx928"
+    GFX936 = "gfx936"
+    GFX938 = "gfx938"
+    GFX92A = "gfx92a"
+    GFX946 = "gfx946"
 
     @classmethod
     def _missing_(cls, value: object) -> "TranslatorTarget | None":
@@ -40,6 +47,17 @@ class TranslatorTarget(str, Enum):
         )
 
     @property
+    def is_hcu(self) -> bool:
+        return self in (
+            TranslatorTarget.GFX926,
+            TranslatorTarget.GFX928,
+            TranslatorTarget.GFX936,
+            TranslatorTarget.GFX938,
+            TranslatorTarget.GFX92A,
+            TranslatorTarget.GFX946,
+        )
+
+    @property
     def is_nvidia(self) -> bool:
         return self in (
             TranslatorTarget.SM80,
@@ -50,14 +68,15 @@ class TranslatorTarget(str, Enum):
 
     @property
     def tensor_descriptor_import(self) -> str:
-        module = "amd.gfx1250.tdm" if self.is_amd else "nvidia.hopper.tma"
+        module = "amd.gfx1250.tdm" if (self.is_amd or self.is_hcu) else "nvidia.hopper.tma"
         return f"from triton.experimental.gluon.language.{module} import tensor_descriptor"
 
     @property
     def helpers_module(self) -> str:
         base = "triton.tools.triton_to_gluon_translator"
 
-        if self.is_amd:
+        # HCU reuses AMD gluon helpers for now (HIP-like path).
+        if self.is_amd or self.is_hcu:
             return f"{base}.amd_helpers"
 
         if self.is_nvidia:

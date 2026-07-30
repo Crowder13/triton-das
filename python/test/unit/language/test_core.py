@@ -33,6 +33,7 @@ from triton._internal_testing import (
     is_hip_cdna2,
     is_hip_cdna3,
     is_hip_cdna4,
+    is_hip_hcu,
     is_hip_rdna3,
     is_hip_rdna4,
     is_hip_gfx1250,
@@ -135,7 +136,7 @@ def check_type_supported(dtype, device):
 def get_src_element_ty_size(dtype_str):
     if dtype_str in ["int8", "uint8", "float8e4b15"]:
         return 1
-    if dtype_str == "float16":
+    if dtype_str in ["float16", "bfloat16"]:
         return 2
     if dtype_str == "float32" or dtype_str == "tensorfloat32":
         return 4
@@ -3573,8 +3574,10 @@ def test_dot(M, N, K, num_warps, col_a, col_b, epilogue, input_precision, in_dty
         if is_hip():
             if in_dtype in ("float8e5", "float8e4nv") and not (is_hip_gfx1250() or is_hip_cdna4() or is_hip_rdna4()):
                 pytest.skip(f"{in_dtype} only supported on CDNA4, RDNA4 and above")
-            if in_dtype in ("float8e5b16", "float8e4b8") and not is_hip_cdna3():
-                pytest.skip(f"{in_dtype} only supported on CDNA3")
+            if in_dtype in ("float8e5b16", "float8e4b8") and (not is_hip_cdna3() or is_hip_hcu()):
+                pytest.skip(f"{in_dtype} only supported on AMD CDNA3 (not HCU)")
+            if is_hip_hcu() and input_precision in ("bf16x3", "bf16x6"):
+                pytest.skip(f"{input_precision} not supported on HCU (no hardware MMAC path)")
             if input_precision in ("bf16x3", "bf16x6") and is_hip_gfx1250():
                 pytest.skip(f"{input_precision} not fully supported on gfx1250")
             if not ((input_precision in ("bf16x3", "bf16x6")) or (input_precision == "ieee") or
@@ -3584,6 +3587,14 @@ def test_dot(M, N, K, num_warps, col_a, col_b, epilogue, input_precision, in_dty
                 pytest.skip("kpack too large for K")
             if in_dtype == 'float64':
                 pytest.skip("float64 not supported on HIP yet")
+            # HCU/CDNA3 often have 64KiB LDS; large A/B tiles overflow (e.g. 64x128x128 fp32 → 96KiB)
+            try:
+                shared_mem_accum = (M * K + K * N) * get_src_element_ty_size(in_dtype)
+            except ValueError:
+                shared_mem_accum = (M * K + K * N) * 4
+            shared_mem_avail = triton.runtime.driver.active.utils.get_device_properties(0)["max_shared_mem"]
+            if shared_mem_accum > shared_mem_avail:
+                pytest.skip("Skipped due to insufficient shared memory on this GPU.")
 
         if not is_hip() and kpack == 2:
             pytest.skip("Skip duplicated tests on nv path")
@@ -3682,8 +3693,14 @@ def test_dot(M, N, K, num_warps, col_a, col_b, epilogue, input_precision, in_dty
         if mma_nonk_size is not None:
             kern_kwargs['matrix_instr_nonkdim'] = mma_nonk_size
 
-    pgm = kernel[(1, 1)](x_tri, x_tri.stride(0), x_tri.stride(1), y_tri, y_tri.stride(0), y_tri.stride(1), w_tri,
-                         w_tri.stride(0), w_tri.stride(1), z_tri, z_tri.stride(0), z_tri.stride(1), **kern_kwargs)
+    try:
+        pgm = kernel[(1, 1)](x_tri, x_tri.stride(0), x_tri.stride(1), y_tri, y_tri.stride(0), y_tri.stride(1), w_tri,
+                             w_tri.stride(0), w_tri.stride(1), z_tri, z_tri.stride(0), z_tri.stride(1), **kern_kwargs)
+    except triton.runtime.errors.OutOfResources as e:
+        # Some layouts (e.g. int8) still exceed LDS beyond the simple A/B estimate above.
+        if "shared memory" in str(e):
+            pytest.skip("Skipped due to insufficient shared memory on this GPU.")
+        raise
 
     # torch result
     if in_dtype == 'int8':
@@ -3828,6 +3845,8 @@ def test_dot(M, N, K, num_warps, col_a, col_b, epilogue, input_precision, in_dty
 def test_scaled_dot(M, N, K, col_a, col_b, rhs_scale, mxfp_type, normal_type, num_warps, mma, kpack, device):
     if is_interpreter() and normal_type != "fp16":
         pytest.skip("bfloat16 is not supported in the interpreter")
+    if is_hip_hcu():
+        pytest.skip("tl.dot_scaled not supported on HCU")
 
     is_SM120 = False
     if is_cuda():
@@ -6116,8 +6135,8 @@ def test_dot_max_num_imprecise_acc(M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, in_type_s
             pytest.skip("Dot op does not support fp8e4b15 on CUDA arch >= 90")
     elif is_hip():
         num_stages = 2
-        if in_type_str in ("float8e5b16", "float8e4b8") and not is_hip_cdna3():
-            pytest.skip(f"{in_type_str} only supported on CDNA3")
+        if in_type_str in ("float8e5b16", "float8e4b8") and (not is_hip_cdna3() or is_hip_hcu()):
+            pytest.skip(f"{in_type_str} only supported on AMD CDNA3 (not HCU)")
         if in_type_str in ("float8e5", "float8e4nv") and not (is_hip_cdna4() or is_hip_rdna4() or is_hip_gfx1250()):
             pytest.skip(f"{in_type_str} only supported on CDNA4, RDNA4 and above")
 
@@ -6207,6 +6226,9 @@ def test_override_arch(arch, env_var_override, device, fresh_knobs):
         pytest.skip(f"{arch} arch only for CUDA")
     elif arch.startswith("gfx") and not is_hip():
         pytest.skip(f"{arch} arch only for HIP")
+    # HCU toolchain only knows Hygon arches; AMD override targets are unsupported.
+    if is_hip_hcu() and arch in ("gfx942", "gfx950", "gfx1200"):
+        pytest.skip(f"{arch} override not supported on HCU")
 
     @triton.jit
     def simple(data, out):

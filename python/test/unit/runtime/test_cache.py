@@ -13,7 +13,7 @@ import torch
 
 import triton
 import triton.language as tl
-from triton._internal_testing import is_hip
+from triton._internal_testing import is_hip, is_hip_hcu
 from triton.runtime.cache import FileCacheManager, RemoteCacheManager
 
 
@@ -794,6 +794,7 @@ def test_hooks(device, fresh_triton_cache) -> None:
 
 
 @pytest.mark.skipif(reason="within_2g is a HIP specific optimization", condition=not is_hip())
+@pytest.mark.skipif(reason="HCU uses 4GB pointer_range for buffer ops (see is_within_4gb)", condition=is_hip_hcu())
 def test_within_2gb(device, fresh_triton_cache) -> None:
     default_buffer_ops = os.environ.get("AMDGCN_USE_BUFFER_OPS", "0")
     try:

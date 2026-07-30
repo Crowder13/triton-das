@@ -2,7 +2,7 @@ import pytest
 import torch
 import triton.language as tl
 import triton
-from triton._internal_testing import run_in_process
+from triton._internal_testing import run_in_process, is_hip
 
 
 def _run_device_assert(cond, mask, opt_flag, jit_flag, device):
@@ -52,6 +52,8 @@ def _run_expect_zero_device_assert(device):
 
 
 def test_expect_zero_device_assert(device):
+    if is_hip():
+        pytest.skip("HIP device_assert traps; no catchable RuntimeError")
     result = run_in_process(_run_expect_zero_device_assert, (device, ), env={"TRITON_DEBUG": "1"})
     assert isinstance(result.exc, RuntimeError)
 
@@ -63,6 +65,12 @@ def test_expect_zero_device_assert(device):
 @pytest.mark.parametrize('jit_flag', [True, False])
 def test_device_assert(cond, mask, opt_flag, env_var, jit_flag, device):
     is_debug = env_var or (opt_flag if opt_flag is not None else jit_flag)
+    # Skip before launch: HIP traps on device_assert and aborts the child process,
+    # so a post-run skip would never be reached (exit code -6).
+    if not cond and is_debug and mask is not False:
+        if is_hip():
+            pytest.skip("HIP device_assert traps; no catchable RuntimeError")
+
     result = run_in_process(_run_device_assert, (cond, mask, opt_flag, jit_flag, device),
                             env={"TRITON_DEBUG": str(int(env_var))})
 
@@ -125,6 +133,12 @@ def _run_overflow(x, y, x_dtype, y_dtype, debug, op, device):
     assert int(z) == int(ref_func(x, y))
 
 
+def _skip_hip_overflow_trap(debug, should_overflow):
+    # Must skip before launch: HIP aborts the child on sanitize traps.
+    if should_overflow and debug and is_hip():
+        pytest.skip("HIP overflow sanitize traps; no catchable RuntimeError")
+
+
 def _assert_overflow_result(result, debug, should_overflow):
     if should_overflow and debug:
         assert isinstance(result.exc, RuntimeError)
@@ -149,6 +163,7 @@ def _assert_overflow_result(result, debug, should_overflow):
     (2**15 - 1, 1, 'int16', 'int16', True, True),
 ])
 def test_sanitize_int_add_overflow(x, y, x_dtype, y_dtype, debug, should_overflow, device):
+    _skip_hip_overflow_trap(debug, should_overflow)
     result = run_in_process(_run_overflow, (x, y, x_dtype, y_dtype, debug, "add", device))
     _assert_overflow_result(result, debug, should_overflow)
 
@@ -165,6 +180,7 @@ def test_sanitize_int_add_overflow(x, y, x_dtype, y_dtype, debug, should_overflo
     (-2**30, 2, 'int32', 'int32', True, False),
 ])
 def test_sanitize_int_mul_overflow(x, y, x_dtype, y_dtype, debug, should_overflow, device):
+    _skip_hip_overflow_trap(debug, should_overflow)
     result = run_in_process(_run_overflow, (x, y, x_dtype, y_dtype, debug, "mul", device))
     _assert_overflow_result(result, debug, should_overflow)
 
@@ -180,5 +196,6 @@ def test_sanitize_int_mul_overflow(x, y, x_dtype, y_dtype, debug, should_overflo
     (-2**31, -1, 'int32', 'int32', True, False),
 ])
 def test_sanitize_int_sub_overflow(x, y, x_dtype, y_dtype, debug, should_overflow, device):
+    _skip_hip_overflow_trap(debug, should_overflow)
     result = run_in_process(_run_overflow, (x, y, x_dtype, y_dtype, debug, "sub", device))
     _assert_overflow_result(result, debug, should_overflow)

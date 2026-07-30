@@ -1,12 +1,12 @@
 import functools
 import os
 import subprocess
-import re
 import triton
 from pathlib import Path
 from triton import knobs
 from triton.backends.compiler import GPUTarget
-from triton.backends.driver import GPUDriver
+from triton.backends.driver import GPUDriver, decompose_descriptor, expand_signature
+from triton._utils import find_paths_if
 from triton.runtime import _allocation
 from triton.runtime.build import compile_module_from_src
 
@@ -193,6 +193,7 @@ class HCUUtils(object):
         src = src.replace('/*py_hip_get_device_properties_sym*/NULL', f'"{hip_dev_props_sym}"', 1)
         mod = compile_module_from_src(src=src, name="hip_utils", include_dirs=include_dirs)
         self.load_binary = mod.load_binary
+        self.unload_module = mod.unload_module
         self.get_device_properties = mod.get_device_properties
         self.create_tdm_descriptor = mod.create_tdm_descriptor
         global PyTDMDescriptor
@@ -203,7 +204,7 @@ class HCUUtils(object):
 def ty_to_cpp(ty):
     if ty.startswith('*'):
         return "hipDeviceptr_t"
-    if ty == "tensordesc":
+    if ty.startswith("tensordesc"):
         return "TDMDescriptor"
     return {
         "i1": "int8_t",
@@ -242,48 +243,18 @@ FLOAT_PACK_FUNCTION = {
 _BASE_ARGS_FORMAT = "piiiKKOOOOO"
 
 
+def _flatten_signature(sig, output):
+    """Flatten nested signature tuples without string-splitting on commas."""
+    if isinstance(sig, tuple):
+        for x in sig:
+            _flatten_signature(x, output)
+    else:
+        output.append(sig)
+
+
 def make_launcher(constants, signature, warp_size, tensordesc_meta):
 
-    def _expand_signature(signature):
-        output = []
-        tensordesc_idx = 0
-        for sig in signature:
-            if isinstance(sig, str) and sig.startswith("tensordesc"):
-                meta = tensordesc_meta[tensordesc_idx] if tensordesc_meta else None
-                tensordesc_idx += 1
-
-                match = re.match("tensordesc<([^[>]*)\\[([^]]*)\\]", sig)
-                dtype = match.group(1)
-                shape = match.group(2)
-                ndim = shape.count(",") + 1
-
-                # If there is no descriptor's metadata, the descriptor has been decomposed to base pointer, shape and strides
-                if meta is None:
-                    output.append("*" + dtype)
-                    for _ in range(2 * ndim):
-                        output.append("i64")
-                    output.append("i1")
-                else:
-                    output.append("tensordesc")
-
-                for _ in range(ndim):
-                    output.append("i32")
-                for _ in range(ndim):
-                    output.append("i64")
-            else:
-                output.append(sig)
-
-        return output
-
-    def _serialize_signature(sig):
-        if isinstance(sig, tuple):
-            return ','.join(map(_serialize_signature, sig))
-        return sig
-
     def _extracted_type(ty):
-        if isinstance(ty, tuple):
-            val = ','.join(map(_extracted_type, ty))
-            return f"[{val}]"
         if ty.startswith("*") or ty.startswith("tensordesc"):
             return "PyObject*"
         if ty == "constexpr":
@@ -291,6 +262,8 @@ def make_launcher(constants, signature, warp_size, tensordesc_meta):
         return ty_to_cpp(ty)
 
     def format_of(ty):
+        # Keep nested tuples in the ParseTuple format (like AMD): e.g. (OO).
+        # Flatten only afterward for C decls / hip launch params.
         if isinstance(ty, tuple):
             val = ''.join(map(format_of, ty))
             return f"({val})"
@@ -311,13 +284,17 @@ def make_launcher(constants, signature, warp_size, tensordesc_meta):
             "uint64_t": "K",
         }[ty_to_cpp(ty)]
 
-    signature = {idx: s for idx, s in enumerate(_expand_signature(signature.values()))}
-
-    args_format = ''.join([format_of(ty) for ty in signature.values()])
+    # Align with AMD/common: recursively expand tensordesc (including nested tuples).
+    # Build ParseTuple format from the nested expanded signature, then flatten for decls.
+    expanded = expand_signature(signature.values(), tensordesc_meta, "tensordesc")
+    args_format = ''.join([format_of(ty) for ty in expanded])
     format = _BASE_ARGS_FORMAT + args_format
-    signature = ','.join(map(_serialize_signature, signature.values()))
-    signature = list(filter(bool, signature.split(',')))
-    signature = {i: s for i, s in enumerate(signature)}
+
+    flat = []
+    for s in expanded:
+        _flatten_signature(s, flat)
+    signature = {i: s for i, s in enumerate(flat)}
+
     args_list = ', ' + ', '.join(f"&_arg{i}" for i, ty in signature.items()) if len(signature) > 0 else ''
     # Record the end of regular arguments;
     # subsequent arguments are architecture-specific descriptors, such as tensor descriptors for CUDA.
@@ -737,24 +714,24 @@ PyMODINIT_FUNC PyInit___triton_launcher(void) {{
     return src
 
 
-def make_tensordesc_arg(arg, kernel_metadata, tensordesc_metadata):
+def make_tensordesc_arg(arg, tensordesc_metadata, base_args):
     """
     Translate a tensor descriptor argument into the appropriate list of kernel
     arguments. If `tensordesc_metadata` is provided, we will create a
     TDMDescriptor object. Otherwise, we decompose the tensor descriptor into
-    base pointer, shape, strides, and padding flag. In both cases, we append the
-    shape and strides at the end to match the expected kernel signature.
+    base pointer, shape, strides, padding, and round_f32_to_tf32. In both cases,
+    we append the shape and strides at the end to match the expected kernel
+    signature.
+
+    Signature aligned with AMD/common: (arg, tensordesc_metadata, base_args).
     """
 
     if tensordesc_metadata is None:
-        # Currently the host side tensor descriptors get decomposed in
-        # the frontend to tensor desc, shape, and strides. We have no
-        # way to use these shape and strides when processing tensor
-        # descriptors which is why we provide our own decomposition
-        # above. Sadly this means we have to pass the shape and strides
-        # twice.
-        return [arg.base, *arg.shape, *arg.strides, arg.padding == "nan", *arg.shape, *arg.strides]
+        return decompose_descriptor(arg)
 
+    # HCU generated launcher: base meta args are
+    # coop, gridX/Y/Z, stream, function, profile_scratch, kernel_metadata, ...
+    kernel_metadata = base_args[7]
     shape = arg.shape
     strides = arg.strides
     base = arg.base.data_ptr()
@@ -780,42 +757,52 @@ def make_tensordesc_arg(arg, kernel_metadata, tensordesc_metadata):
 
 def wrap_handle_tensordesc(launcher, signature, tensordesc_metadata):
     """
-    Wrap a kernel launcher function to handle tensor descriptor arguments.
-    Use the provided `tensordesc_metadata` to determine whether to create
-    TDMDescriptor objects or decompose the tensor descriptors.
+    Wrap a kernel launcher to expand tensordesc args (including nested tuples)
+    into the structure expected by the generated C launcher ParseTuple format.
 
-    Args:
-        launcher (callable): The original kernel launcher function.
-        signature (Dict[int, str]): The kernel signature mapping argument indices to types.
-        tensordesc_metadata (List[Dict] or None): The list of tensor descriptor metadata, following the order
-                                                  of tensor descriptor arguments. If None, decompose tensor descriptors.
-    Returns:
-        launcher (callable): The wrapped kernel launcher function.
+    Nested non-tensordesc tuples stay nested (matching format `(OO)...`).
+    Tensordesc values are decomposed into leaves; inside a tuple those leaves
+    stay inside that nested tuple (matching expand_signature).
     """
 
-    has_tensor_desc_arg = any(isinstance(sig, str) and sig.startswith("tensordesc") for sig in signature.values())
-    if not has_tensor_desc_arg:
+    sig = tuple(signature.values())
+    tensordesc_paths = find_paths_if(sig, lambda _, x: isinstance(x, str) and x.startswith("tensordesc"))
+    if not tensordesc_paths:
         return launcher
 
-    tensordesc_indices = set(
-        [i for i, sig in enumerate(signature.values()) if isinstance(sig, str) and sig.startswith("tensordesc")])
-    assert not tensordesc_metadata or len(tensordesc_metadata) == len(tensordesc_indices)
     if not tensordesc_metadata:
-        tensordesc_metadata = [None] * len(tensordesc_indices)
+        tensordesc_metadata = [None] * len(tensordesc_paths)
+    else:
+        assert len(tensordesc_metadata) == len(tensordesc_paths)
+
+    def _expand(arg, s, meta_idx, base_args):
+        if isinstance(s, str) and s.startswith("tensordesc"):
+            out = make_tensordesc_arg(arg, tensordesc_metadata[meta_idx[0]], base_args)
+            meta_idx[0] += 1
+            return out  # list of leaf values
+        if isinstance(s, tuple):
+            out = []
+            for a, ss in zip(arg, s):
+                piece = _expand(a, ss, meta_idx, base_args)
+                if isinstance(piece, list):
+                    out.extend(piece)
+                else:
+                    out.append(piece)
+            return tuple(out)
+        return arg
 
     def inner(*args):
         meta_args = args[:len(_BASE_ARGS_FORMAT)]
         raw_kernel_args = args[len(_BASE_ARGS_FORMAT):]
+        meta_idx = [0]
         final_args = []
-        tensordesc_idx = 0
-        for i, arg in enumerate(raw_kernel_args):
-            if i in tensordesc_indices:
-                tensordesc_args = make_tensordesc_arg(arg, meta_args[7],  # kernel_metadata
-                                                      tensordesc_metadata[tensordesc_idx])
-                final_args.extend(tensordesc_args)
-                tensordesc_idx += 1
+        for arg, s in zip(raw_kernel_args, sig):
+            piece = _expand(arg, s, meta_idx, meta_args)
+            if isinstance(piece, list):
+                # Top-level tensordesc → flatten into argv (like AMD).
+                final_args.extend(piece)
             else:
-                final_args.append(arg)
+                final_args.append(piece)
         return launcher(*meta_args, *final_args)
 
     return inner
