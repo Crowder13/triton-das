@@ -83,8 +83,8 @@ The 2 kernels are not overlapped, however, the `kernel_gemm_rs_producer_fuse_sca
 Performance for M=2048,N=3584,K=14336
 ```bash
 # TFLOPS
-triton #0 553.9910907371834
-torch  #0 341.29252006259964
+triton #0 534.7323846641003
+torch  #0 564.2304831389768
 ```
 
 ## 02-intra-node-gemm-rs-producer-consumer.py
@@ -98,8 +98,8 @@ The 2 kernels are overlapped
 Performance for M=2048,N=3584,K=14336
 ```bash
 # TFLOPS
-triton #0 434.5652533482782
-torch  #0 340.81494492346724
+triton #0 443.27912961984055
+torch  #0 564.8360664060667
 ```
 
 ## 03-intra-node-ag-gemm-producer-consumer.py
@@ -109,8 +109,8 @@ This is AllGather-Gemm using Unfused Patterns, Multi-Stream Producer-Consumer, P
 Performance for M=2048,N=3584,K=14336
 ```bash
 # TFLOPS
-triton #0 220.251362686578
-torch  #0 165.906660967814
+triton #0 160.2267998173744
+torch  #0 226.36021893043176
 ```
 
 ## 04-intra-node-gemm-allreduce-fused-oneshot.py
@@ -119,8 +119,8 @@ This is Gemm-AllReduce using Fused Sequential Patterns, Using Only one Kernel
 
 ```bash
 # TFLOPS
-triton #0 292.62315371746337
-torch #0 296.6087376430715
+triton #0 253.77851532207077
+torch  #0 451.5238345313451
 ```
 
 ## 05-intra-node-gemm-allreduce-persist-ring.py
@@ -131,8 +131,8 @@ This results shows that Persistent Reduce Kernel affect the Gemm Kernel Performa
 Performance for M=2048,N=3584,K=14336
 ```bash
 # ms
-triton #0 2.913983154296875
-torch  #0 0.7062839984893798
+triton #0 1.0553276062011718
+torch  #0 0.4656798839569092
 ```
 
 ## 06-intra-node-gemm-allreduce-unfused-producer-consumer-ringreduce
@@ -142,6 +142,6 @@ This is Gemm-AllReduce using Unfused Patterns, Multi-Stream with Ring Reduce Ker
 Performance for M=2048,N=3584,K=14336
 ```bash
 # us
-triton #0 0.94708251953125
-torch #0 0.7060760974884033
+triton #0 1.4219518661499024
+torch  #0 0.4684800148010254
 ```
