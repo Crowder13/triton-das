@@ -11,7 +11,7 @@ variables:
   DTK_PKG: "/ArchivedFile/dtk-pkg/dtk26.04/DTK-26.04-rc4-centos8-x86_64.tar.gz"
   DEVPI_URL: "http://10.16.1.201:9929/"
   CISMI_TIMEOUT: "3600"
-  TORCH_VERSION: "2.10.0"
+  TORCH_VERSION: "2.12.0"
 
 build:triton-wheel:
   stage: build
@@ -76,6 +76,10 @@ publish:
     - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_REF_NAME =~ /^(release\/|staging)/'
   tags:
     - nmz
+  parallel:
+    matrix:
+      - TRITON_VERSION: ["3.7.0"]
+        TORCH_VERSION: "2.12.0"
   before_script:
     # 安装 DTK
     - cp -f ${DTK_PKG} /opt/
