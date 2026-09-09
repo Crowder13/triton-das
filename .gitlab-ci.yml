@@ -97,10 +97,8 @@ publish:
     - cd /opt && tar -xzf $(basename ${DTK_PKG}) && mv dtk-* dtk
     - source /opt/dtk/env.sh && cd ${CI_PROJECT_DIR}
     # 安装 AICC
-    - src_dir="/ArchivedFile/ai_cc/nightly"
-    - latest_run=$(cd "$src_dir" && ls dtk_llvm_*.run 2>/dev/null | sed 's/\.run$//' | sort -t '_' -k4 -nr | head -n1)
-    - 'echo "完整安装包路径: ${src_dir}/${latest_run}.run"'
-    - test -n "${latest_run}" && cp "${src_dir}/${latest_run}.run" ./ && chmod +x "${latest_run}.run" && yes | bash "${latest_run}.run" && echo "AICC 安装完成" || echo "跳过 AICC 安装"
+    - wget http://42.228.13.241:18000/ai_cc/Nightly/hcu_llvm_installer.sh
+    - bash hcu_llvm_installer.sh  --major 1.0.0
     # git 免密配置 (GIT_ASKPASS 方式，不修改 remote URL)
     - |
       cat > /tmp/git-askpass.sh << 'SCRIPT'
@@ -123,10 +121,10 @@ publish:
         --file_server_pwd "${FILE_SERVER_PWD_DECODED}"
     # manylinux repair
     - bash scripts/hcu/repair_manylinux.sh
-    # repair wheel
-    - CIUpload REPAIR --dtk_version $(echo ${DTK_PKG} | grep -oP 'dtk\K[0-9]+\.[0-9]+' | tr -d '.') --torch_version ${TORCH_VERSION} --git_commit $(git rev-parse --short=6 HEAD) --outputdir output -f dist/*.whl
+    # repair wheel (only manylinux wheels, plain linux_x86_64 is not uploaded)
+    - CIUpload REPAIR --dtk_version $(echo ${DTK_PKG} | grep -oP 'dtk\K[0-9]+\.[0-9]+' | tr -d '.') --torch_version ${TORCH_VERSION} --git_commit $(git rev-parse --short=6 HEAD) --outputdir output -f dist/*manylinux*.whl
     # upload
-    - CIUpload --devpi_url ${DEVPI_URL} --devpi_user ${devpi_nightly_user} --devpi_password ${devpi_nightly_password} --dtk_pkg_name $(basename ${DTK_PKG}) -f output/*.whl --record
+    - CIUpload NIGHTLY --password ${devpi_nightly_password} --dtk_pkg_name $(basename ${DTK_PKG}) -f output/*.whl --record
   artifacts:
     paths:
       - output/*.whl
