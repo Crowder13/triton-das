@@ -89,7 +89,7 @@ publish:
     - nmz
   parallel:
     matrix:
-      - TRITON_VERSION: ["3.7.0"]
+      - TRITON_VERSION: ["3.7.0", "3.8.0"]
         TORCH_VERSION: "2.12.0"
   before_script:
     # 安装 DTK
