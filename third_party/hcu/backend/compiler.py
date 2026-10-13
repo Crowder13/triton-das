@@ -28,6 +28,11 @@ def is_pingpong_schedule_enabled(arch, use_async_copy):
             ) if knobs.amd.use_block_pingpong is None else knobs.amd.use_block_pingpong
 
 
+def is_async_copy_enabled(arch):
+    # Align with amd backend: knobs may be None; pass APIs need a concrete bool.
+    return (arch in ["gfx950", "gfx1250"]) if knobs.amd.use_async_copy is None else knobs.amd.use_async_copy
+
+
 def is_in_thread_transpose_enabled(arch):
     return (arch == "gfx942") if knobs.amd.use_in_thread_transpose is None else knobs.amd.use_in_thread_transpose
 
@@ -57,6 +62,8 @@ class HIPOptions:
     max_num_imprecise_acc_default: int = 0
     backend_name: str = 'hip'
     instrumentation_mode: str = ""
+    # Accepted from knobs/runtime (3.9 jit always passes this); HCU pass wiring TBD.
+    fpsan_homomorphic_casts: bool = False
     optimize_epilogue: bool = True
     # 0: mfma
     # 1: mmac legacy
@@ -111,7 +118,13 @@ class HIPOptions:
     wdra_num_mma_regs_main: int = None
     wdra_num_mma_regs_tail: int = None
 
+    # Same default as upstream 3.9 so callers can pass the option. WGP/CU mode
+    # applies to gfx10, gfx11 and gfx120x; HCU does not emit it.
+    wgp_cu_mode: str = "wgp"
+
     def __post_init__(self):
+        if self.wgp_cu_mode not in ("wgp", "cu"):
+            raise ValueError("wgp_cu_mode must be 'wgp' or 'cu'")
         gfx_major = int(self.arch[3:-2])  # Drop "gfx" prefix and minor/patch number
         warp_size = 32 if gfx_major >= 10 else 64
         object.__setattr__(self, 'warp_size', warp_size)
@@ -175,9 +188,6 @@ class HIPBackend(BaseBackend):
             deprecated_fp8_dot_operand_dtypes.update({"fp8e5b16", "fp8e4b8"})
             args["deprecated_fp8_dot_operand_dtypes"] = tuple(sorted(deprecated_fp8_dot_operand_dtypes))
 
-        if "enable_fp_fusion" not in opts:
-            args["enable_fp_fusion"] = knobs.language.default_fp_fusion
-
         if "optimize_epilogue" not in opts:
             args["optimize_epilogue"] = knobs.amd.optimize_epilogue
 
@@ -188,6 +198,15 @@ class HIPBackend(BaseBackend):
 
         args.update({k: opts[k] for k in HIPOptions.__dataclass_fields__.keys() \
                      if k in opts and opts[k] is not None})
+        # 3.6 and the previous staging HCU turn fp fusion on when the caller
+        # omits it. Upstream 3.9's TRITON_DEFAULT_FP_FUSION knob defaults off;
+        # keep the old default unless that env var is set.
+        if opts.get("enable_fp_fusion") is None:
+            if os.getenv("TRITON_DEFAULT_FP_FUSION") is None:
+                args["enable_fp_fusion"] = True
+            else:
+                args["enable_fp_fusion"] = knobs.language.default_fp_fusion
+        args["enable_fp_fusion"] = knobs.language.fp_fusion_enabled(args["enable_fp_fusion"])
 
         # Consume the legacy `instruction_sched_variant` option and map it to
         # `schedule_hint`. If both are present, keep the explicit schedule_hint.
@@ -445,8 +464,11 @@ class HIPBackend(BaseBackend):
         if options.enable_fp_fusion:
             options_args.extend(["-mllvm=-fp-fuse=fast"])
 
+        # TEMP: DTK aillvm rejects amdgpuX.Y-amd-amdhsa from get_target_triple();
+        # use classic triple so llir->amdgcn can reach captures(none) parse errors.
+        # Revert to amd.get_target_triple(options.arch) once aillvm is upgraded.
         clang_args = [
-            "-target", amd.TARGET_TRIPLE,
+            "-target", "amdgcn-amd-amdhsa",
             f"-mcpu={options.arch}:xnack-",
             "-mllvm=-check-valu-data-forward-hazards=0",
             "-mllvm=-disable-cluster-lds-memops=true",
@@ -522,7 +544,7 @@ class HIPBackend(BaseBackend):
 
         global_prefetch = knobs.amd.global_prefetch
         local_prefetch = knobs.amd.local_prefetch
-        use_async_copy = knobs.amd.use_async_copy
+        use_async_copy = is_async_copy_enabled(options.arch)
 
         # The `local-prefetch` scheduling variant requires turning on buffer ops.
         if options.schedule_hint == "local-prefetch":
@@ -702,11 +724,12 @@ class HIPBackend(BaseBackend):
         llvm.init_targets()
         context = llvm.context()
         llvm_mod = llvm.to_module(mod, context)
-        amd.attach_target_triple(llvm_mod)
+        target_triple = amd.get_target_triple(options.arch)
+        amd.attach_target_triple(llvm_mod, options.arch)
         target_features = ''
         if knobs.compilation.enable_asan:
             target_features = '+xnack'
-        llvm.attach_datalayout(llvm_mod, amd.TARGET_TRIPLE, options.arch, target_features)
+        llvm.attach_datalayout(llvm_mod, target_triple, options.arch, target_features)
 
         # Set various control constants on the LLVM module so that device
         # libraries can resolve references to them.
@@ -813,6 +836,9 @@ class HIPBackend(BaseBackend):
         metadata["num_warps"] = total_num_warps
 
         amd.cleanup_bitcode_metadata(llvm_mod)
+        # Add Triton and LLVM versions to the dumped IR.
+        if knobs.compilation.dump_ir:
+            llvm.add_version_info(llvm_mod)
         # Disable inlining of print related functions,
         # because inlining of these function could slow down compilation significantly
         amd.disable_print_inline(llvm_mod)
@@ -919,6 +945,8 @@ class HIPBackend(BaseBackend):
             stages["ttir"] = lambda src, metadata: self.make_ttir(src, metadata, options)
             stages["ttgir"] = lambda src, metadata: self.make_ttgir(src, metadata, options)
         elif language == Language.GLUON:
+            # Align with amd backend / #11628: GluonASTSource.ext is "glir".
+            stages["glir"] = lambda src, metadata: src
             stages["ttgir"] = lambda src, metadata: self.gluon_to_ttgir(src, metadata, options)
         stages["llir"] = lambda src, metadata: self.make_llir(src, metadata, options)
         stages["amdgcn"] = lambda src, metadata: self.make_amdgcn(src, metadata, options)

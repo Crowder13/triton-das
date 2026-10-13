@@ -29,12 +29,14 @@
 #include "python/src/passes.h"
 #include "triton/Conversion/TritonToTritonGPU/Passes.h"
 #include "triton/Target/LLVMIR/Passes.h"
-#include <pybind11/pybind11.h>
-#include <pybind11/stl.h>
+#include <nanobind/nanobind.h>
+#include <nanobind/stl/string.h>
+#include <nanobind/stl/vector.h>
+#include <nanobind/stl/map.h>
 
-namespace py = pybind11;
+namespace py = nanobind;
 
-void init_triton_distributed_passes_ttgpuir_for_amd(py::module &&m) {
+void init_triton_distributed_passes_ttgpuir_for_amd(py::module_ &m) {
   using namespace mlir::triton;
   ADD_PASS_WRAPPER_1("add_lib_device_to_llvmir",
                      createConvertLibDeviceToLLVMPass, bool);
@@ -43,15 +45,17 @@ void init_triton_distributed_passes_ttgpuir_for_amd(py::module &&m) {
                      bool);
 }
 
-void init_triton_distributed_passes_ttir(py::module &&m) {
+void init_triton_distributed_passes_ttir(py::module_ &m) {
   using namespace mlir::triton;
   ADD_PASS_WRAPPER_4("add_convert_to_ttgpuir_ext",
                      createConvertTritonDistributedToTritonGPUPass,
                      const std::string &, int, int, int);
 }
 
-void init_triton_distributed_passes(py::module &&m) {
-  init_triton_distributed_passes_ttir(m.def_submodule("ttir"));
+void init_triton_distributed_passes(py::module_ &m) {
+  auto ttir = m.def_submodule("ttir");
+  init_triton_distributed_passes_ttir(ttir);
   auto ttgpuir = m.def_submodule("ttgpuir");
-  init_triton_distributed_passes_ttgpuir_for_amd(ttgpuir.def_submodule("amd"));
+  auto amd = ttgpuir.def_submodule("amd");
+  init_triton_distributed_passes_ttgpuir_for_amd(amd);
 }

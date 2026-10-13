@@ -1,6 +1,7 @@
 #include "TritonHCU/WaitCntHCUUtility.h"
 
 #include "Dialect/TritonAMDGPU/IR/Dialect.h"
+#include "third_party/amd/lib/TritonAMDGPUToLLVM/Utility.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 
 namespace mlir::triton::HCU {
@@ -19,7 +20,11 @@ bool needsStore0WaitAfterWtBufferStore(Operation *op) {
   //   amdg.buffer_store(cacheModifier = wt)
   //   => if next op is not memory_counter_wait(store=0), insert one.
   auto storeOp = dyn_cast<triton::amdgpu::BufferStoreOp>(op);
-  if (!storeOp || storeOp.getCache() != triton::CacheModifier::WT)
+  if (!storeOp)
+    return false;
+  auto cacheModifier =
+      LLVM::AMD::getCacheModifier(storeOp.getCachePolicyAttr());
+  if (failed(cacheModifier) || *cacheModifier != triton::CacheModifier::WT)
     return false;
   return !isStore0Waitcnt(op->getNextNode());
 }

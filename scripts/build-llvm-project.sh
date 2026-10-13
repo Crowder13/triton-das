@@ -10,7 +10,7 @@ LLVM_COMMIT_HASH=${LLVM_COMMIT_HASH:-$(jq -r '.llvm_hash' "$REPO_ROOT/cmake/llvm
 LLVM_PROJECT_PATH=${LLVM_PROJECT_PATH:-"$REPO_ROOT/llvm-project"}
 LLVM_BUILD_PATH=${LLVM_BUILD_PATH:-"$LLVM_PROJECT_PATH/build"}
 LLVM_INSTALL_PATH=${LLVM_INSTALL_PATH:-"$LLVM_PROJECT_PATH/install"}
-LLVM_PROJECT_URL=${LLVM_PROJECT_URL:-"ssh://git@10.65.42.70:8022/buhui/llvm-project.git"}
+LLVM_PROJECT_URL=${LLVM_PROJECT_URL:-"https://github.com/llvm/llvm-project"}
 
 # Build+link with clang+lld only when explicitly requested (the macOS toolchain
 # does not ship lld). Otherwise fall back to the default compiler and linker.

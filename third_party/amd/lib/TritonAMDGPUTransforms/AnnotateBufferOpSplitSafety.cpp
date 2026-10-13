@@ -63,7 +63,7 @@ static bool isLeafNonNegative(Value v, DataFlowSolver &solver) {
   // range is non-negative can still hide a negative summand.
   Value peeled = peelTransparentWrappers(v);
   Operation *def = peeled.getDefiningOp();
-  if (def && isa<arith::AddIOp, triton::CatOp, triton::JoinOp>(def))
+  if (def && isa<arith::AddIOp, triton::JoinOp>(def))
     return false;
   return hasNonNegativeRange(v, solver);
 }
@@ -93,7 +93,7 @@ static bool isNonNegative(Value v, DataFlowSolver &solver) {
     return true;
   }
 
-  if (isa<triton::CatOp, triton::JoinOp>(def)) {
+  if (isa<triton::JoinOp>(def)) {
     for (Value operand : def->getOperands())
       if (!isNonNegative(operand, solver))
         return false;

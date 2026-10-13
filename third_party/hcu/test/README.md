@@ -36,4 +36,4 @@ source gen_triton_wheel.sh --version 2.1.0 --llvm_build_dir path_to_llvm_build
 
 # Regression
 
-If you want to update llvm package, please modify the llvm-hash.txt to a new git commit hash.
+If you want to update llvm package, please modify llvm_hash in cmake/llvm-info.json to a new git commit hash.

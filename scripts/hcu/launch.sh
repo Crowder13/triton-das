@@ -208,8 +208,9 @@ function build_llvm() {
   password=${4:-"swadmin"}
   pushd ${SRC_HOME}
   package_path="/public/opendas/ArchivedFile/Jenkins/CompileDep/triton"
-  hash=`grep -m 1 -v '^$' cmake/llvm-hash.txt`
-  hash=${hash:0:8}
+  # 3.9 dropped cmake/llvm-hash.txt; the pin lives in llvm-info.json.
+  # Use the same 8-char prefix as python/build_helpers.py package names.
+  hash=$(python3 -c 'import json; print(json.load(open("cmake/llvm-info.json"))["llvm_hash"][:8])')
   platform=$(cat /etc/*release | grep '^ID=' | awk -F '=' '{print $2}' | tr -d '"')
   package_name=llvm-${hash}-${platform}-x64
   # Package not exist, build the package

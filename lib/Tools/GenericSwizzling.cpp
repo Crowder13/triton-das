@@ -143,6 +143,55 @@ LinearLayout buildReps(MLIRContext *ctx, const LinearLayout &src,
   return smemReps;
 }
 
+SmallVector<int32_t> complementBasis(ArrayRef<int32_t> basis, int32_t dim) {
+  const int32_t nRows = basis.size();
+  auto mat = std::make_unique<uint64_t[]>(nRows);
+  for (int r = 0; r < nRows; ++r)
+    mat[r] = static_cast<uint64_t>(basis[r]);
+
+  f2reduce::inplace_rref_strided(mat.get(), /*rows=*/nRows,
+                                 /*cols=*/dim, /*stride=*/1);
+
+  llvm::SmallDenseSet<int32_t> pivotCols;
+  for (int r = 0; r < nRows; ++r) {
+    if (mat[r]) {
+      pivotCols.insert(__builtin_ctzll(mat[r])); // leading-1 position
+    }
+  }
+
+  SmallVector<int32_t> comp;
+  for (int i = 0; i < dim; ++i)
+    if (!pivotCols.contains(i))
+      comp.push_back(1 << i);
+
+  return comp;
+}
+
+SmallVector<int32_t> intersectionBasis(ArrayRef<int32_t> b1,
+                                       ArrayRef<int32_t> b2, int32_t dim) {
+  // If needed to be generic, this can be done computing
+  // nullspaceBasis(concat(nullspaceBasis(b1), nullspaceBasis(b2)))
+  // but doing this returns the bases in an arbitrary order!
+  auto isPowerOf2 = [](int32_t x) { return llvm::isPowerOf2_32(x); };
+  bool powerOf2 = llvm::all_of(b1, isPowerOf2) && llvm::all_of(b2, isPowerOf2);
+  if (powerOf2) {
+    SmallVector<int32_t> result;
+    // Heuristic: We choose to retain the order relative to b1
+    SetVector<int32_t> set2(b2.begin(), b2.end());
+    for (int32_t b : b1) {
+      if (b != 0 && set2.contains(b)) {
+        result.push_back(b);
+      }
+    }
+    return result;
+  } else {
+    auto ns1 = nullspaceBasis(b1, dim);
+    auto ns2 = nullspaceBasis(b2, dim);
+    auto joint = llvm::to_vector(llvm::concat<int32_t>(ns1, ns2));
+    return nullspaceBasis(joint, dim);
+  }
+}
+
 // HCU Extension: Move bases that are vectorized in shared memory into the reps
 // dims.
 // Only bases that are registers in both the source and destination layouts are
@@ -202,31 +251,26 @@ SmallVector<int32_t> computeSegment(ArrayRef<int32_t> bankSrc,
                                     ArrayRef<int32_t> bankDst,
                                     ArrayRef<int32_t> blockBases, int32_t dim,
                                     int32_t lenSegment) {
-  llvm::SmallDenseSet<int32_t> setSrc(bankSrc.begin(), bankSrc.end());
-  llvm::SmallDenseSet<int32_t> setDst(bankDst.begin(), bankDst.end());
-  setSrc.insert(blockBases.begin(), blockBases.end());
-  setDst.insert(blockBases.begin(), blockBases.end());
-  // Remove the 0 as it's not a basis
-  setSrc.erase(0);
-  setDst.erase(0);
 
-  SmallVector<int32_t> segment;
-  for (int32_t b = 0; b < dim; ++b)
-    if (!setSrc.contains(1 << b) && !setDst.contains(1 << b))
-      segment.push_back(1 << b);
+  SmallVector<int32_t> srcPhase(bankSrc.begin(), bankSrc.end());
+  srcPhase.append(blockBases.begin(), blockBases.end());
+  SmallVector<int32_t> dstPhase(bankDst.begin(), bankDst.end());
+  dstPhase.append(blockBases.begin(), blockBases.end());
+
+  SmallVector<int32_t> joint(srcPhase.begin(), srcPhase.end());
+  joint.append(dstPhase.begin(), dstPhase.end());
+  auto segment = complementBasis(joint, dim);
   if (segment.size() >= lenSegment) {
     segment.resize(lenSegment);
     return segment;
   }
 
+  auto intersection = intersectionBasis(srcPhase, dstPhase, dim);
+  auto complement = complementBasis(intersection, dim);
+
   // A and B are the difference sets
-  SmallVector<int32_t> A, B;
-  for (int32_t v : setSrc)
-    if (!setDst.contains(v))
-      A.push_back(v);
-  for (int32_t v : setDst)
-    if (!setSrc.contains(v))
-      B.push_back(v);
+  auto A = intersectionBasis(complement, srcPhase, dim);
+  auto B = intersectionBasis(complement, dstPhase, dim);
   if (A.size() > B.size()) {
     std::swap(A, B);
   }
@@ -246,55 +290,6 @@ SmallVector<int32_t> computeSegment(ArrayRef<int32_t> bankSrc,
   if (segment.size() > lenSegment)
     segment.resize(lenSegment);
   return segment;
-}
-
-SmallVector<int32_t> complementBasis(ArrayRef<int32_t> basis, int32_t dim) {
-  const int32_t nRows = basis.size();
-  auto mat = std::make_unique<uint64_t[]>(nRows);
-  for (int r = 0; r < nRows; ++r)
-    mat[r] = static_cast<uint64_t>(basis[r]);
-
-  f2reduce::inplace_rref_strided(mat.get(), /*rows=*/nRows,
-                                 /*cols=*/dim, /*stride=*/1);
-
-  llvm::SmallDenseSet<int32_t> pivotCols;
-  for (int r = 0; r < nRows; ++r) {
-    if (mat[r]) {
-      pivotCols.insert(__builtin_ctzll(mat[r])); // leading-1 position
-    }
-  }
-
-  SmallVector<int32_t> comp;
-  for (int i = 0; i < dim; ++i)
-    if (!pivotCols.contains(i))
-      comp.push_back(1 << i);
-
-  return comp;
-}
-
-SmallVector<int32_t> intersectionBasis(ArrayRef<int32_t> b1,
-                                       ArrayRef<int32_t> b2, int32_t dim) {
-  // If needed to be generic, this can be done computing
-  // nullspaceBasis(concat(nullspaceBasis(b1), nullspaceBasis(b2)))
-  // but doing this returns the bases in an arbitrary order!
-  auto isPowerOf2 = [](int32_t x) { return llvm::isPowerOf2_32(x); };
-  bool powerOf2 = llvm::all_of(b1, isPowerOf2) && llvm::all_of(b2, isPowerOf2);
-  if (powerOf2) {
-    SmallVector<int32_t> result;
-    // Heuristic: We choose to retain the order relative to b1
-    SetVector<int32_t> set2(b2.begin(), b2.end());
-    for (int32_t b : b1) {
-      if (b != 0 && set2.contains(b)) {
-        result.push_back(b);
-      }
-    }
-    return result;
-  } else {
-    auto ns1 = nullspaceBasis(b1, dim);
-    auto ns2 = nullspaceBasis(b2, dim);
-    auto joint = llvm::to_vector(llvm::concat<int32_t>(ns1, ns2));
-    return nullspaceBasis(joint, dim);
-  }
 }
 
 } // namespace
@@ -329,6 +324,21 @@ SmallVector<int32_t> LocalMemOpTile::getLaneAddr(ArrayRef<int32_t> lane) const {
   return ret;
 }
 
+SmallVector<int32_t> LocalMemOpTile::getLaneMask(ArrayRef<int32_t> lane) const {
+  SmallVector<int32_t> ret;
+  ret.reserve(laneMask.size());
+  for (int32_t mask : laneMask) {
+    int32_t basis = 0;
+    for (auto [idx, laneBasis] : llvm::enumerate(lane)) {
+      if (mask & (1 << idx)) {
+        basis ^= laneBasis;
+      }
+    }
+    ret.push_back(basis);
+  }
+  return ret;
+}
+
 SmallVector<int32_t> getLaneTile(const LocalMemOpTile &tile,
                                  ArrayRef<int32_t> lane, int32_t vecSize,
                                  int32_t bitwidth, int32_t numBanks) {
@@ -336,13 +346,12 @@ SmallVector<int32_t> getLaneTile(const LocalMemOpTile &tile,
   auto log2Bank = llvm::Log2_32(numBanks);
   auto log2Phase = std::max<int32_t>(0, log2Vec + lane.size() - log2Bank);
   SmallVector<int32_t> res;
-  if (!tile.laneAddr.empty()) {
-    // The laneAddr field explicitly defines the lane basis indices for
-    // load/store instructions with non-sequential lane IDs within a single
-    // phase, like ds_read_b128.
-    res = tile.getLaneAddr(lane);
+  if (!tile.laneMask.empty()) {
+    // laneMask encodes the phase subspace when it is not spanned by plain lane
+    // bases, like ds_read_b128.
+    res = tile.getLaneMask(lane);
   } else {
-    // If laneAddr is empty, we fall back to the standard assumption for
+    // If laneMask is empty, we fall back to the standard assumption for
     // regular loads/stores: lane IDs are sequential within a single phase.
     res = to_vector(lane.drop_back(log2Phase));
   }
@@ -493,9 +502,10 @@ LinearLayout optimalSwizzling(const LinearLayout &src, const LinearLayout &dst,
   auto kReg = StringAttr::get(ctx, "register");
 
   auto regsNotZero = [kReg](const LinearLayout &ll) {
-    return llvm::all_of(
-        ll.getBases().lookup(kReg),
-        [](const std::vector<int32_t> &basis) { return basis[0] != 0; });
+    auto outDims = llvm::to_vector(ll.getOutDimNames());
+    unsigned regBits = ll.getInDimSizeLog2(kReg);
+    return getInputBasisMask(ll, kReg, outDims) ==
+           llvm::maskTrailingOnes<uint64_t>(regBits);
   };
   assert(
       regsNotZero(src) &&
@@ -699,7 +709,7 @@ LinearLayout optimalSwizzlingLdSt(const LinearLayout &src,
   // e.g for fp32
   // src = {reg = [], lane = [1, 2, 4, 8, 16], warp = [32]}
   // dst = {reg = [8, 32], lane = [0, 0, 1, 2, 4], warp = [16]}
-  if (log2Vec < 2) {
+  if (log2Vec < 2 && numBanks <= 32) {
     auto smemFlat = smem.flattenOuts();
     // For every bank line, find if it is in regSrc or regDst
     // and if so, store the index in the vector

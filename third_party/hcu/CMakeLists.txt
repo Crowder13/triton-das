@@ -1,4 +1,4 @@
-# HCU backend — Hygon DCU-specific passes, lowering, and pybind11 module.
+# HCU backend — Hygon DCU-specific passes, lowering, and nanobind module.
 # Depends on AMD shared libraries (TritonAMDGPUToLLVM, TritonAMDGPUTransforms, etc.).
 
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -30,5 +30,5 @@ if(TRITON_BUILD_PYTHON_MODULE)
     TritonAMDGPUTransforms
     TritonAMDGPUDialectToLLVM
   )
-  target_link_libraries(TritonHCU PRIVATE Python3::Module pybind11::headers lldCommon lldELF)
+  target_link_libraries(TritonHCU PRIVATE Python3::Module nanobind-static lldCommon lldELF)
 endif()

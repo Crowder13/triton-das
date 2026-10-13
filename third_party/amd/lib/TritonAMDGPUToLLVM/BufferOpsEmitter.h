@@ -2,7 +2,6 @@
 #define TRITON_THIRD_PARTY_AMD_LIB_TRITONAMDGPUTOLLVM_BUFFEROPSEMITTER_H_
 
 #include "TargetInfo.h"
-#include "TritonAMDGPUToLLVM/GCNAsmFormat.h"
 
 #include "mlir/Analysis/DataFlowFramework.h"
 #include "mlir/Conversion/LLVMCommon/Pattern.h"
@@ -65,25 +64,20 @@ struct BufferEmitter {
                 const DataFlowSolver *uniformitySolver);
 
   // Create a resource descriptor that points to the area of memory we want to
-  // load from
-  Value createResourceDescriptor(Value basePtr, Value inferredStride = nullptr);
+  // load from. `blockStride` enables HCU buffer cache swizzle when non-zero.
+  Value createResourceDescriptor(Value basePtr, Value blockStride = nullptr);
 
-  // Emit a predicated rocdl.raw.ptr.buffer.load. `splitSoffsetSafe` is
-  // set by the TTGIR `AnnotateBufferOpSplitSafety` pass when the offsets
-  // are provably non-negative; only then is it safe to lift uniform
-  // components into soffset (AMD raw buffer ops bound-check voffset
-  // alone, so a negative voffset on any lane OOB-drops the access).
+  // Emit a predicated rocdl.raw.ptr.buffer.load
   Value emitLoad(Type type, Value rsrcDesc, Value offset, Value pred,
-                 Value falseVal, CacheModifier cm,
-                 bool splitSoffsetSafe = false);
+                 Value falseVal, CacheModifier cm);
 
   // Emit a rocdl.raw.ptr.buffer.load.async.lds for direct-to-LDS loads.
   // Always emits the async variant since buffer_load_to_lds is only supported
   // on gfx942/gfx950 which use asyncmark-based synchronization.
-  ROCDL::RawPtrBufferLoadAsyncLdsOp
-  emitLoadToLds(Type type, Value byteWidth, Value rsrcDesc, Value offset,
-                Value dst, Value pred, CacheModifier cm,
-                bool splitSoffsetSafe = false);
+  ROCDL::RawPtrBufferLoadAsyncLdsOp emitLoadToLds(Type type, Value byteWidth,
+                                                  Value rsrcDesc, Value offset,
+                                                  Value dst, Value pred,
+                                                  CacheModifier cm);
 
   // Emit a predicated rocdl.raw.ptr.buffer.atomic.* RMWOp
   Value emitAtomicRMW(RMWOp rmwType, Type type, Value rsrcDesc, Value offset,
@@ -93,20 +87,19 @@ struct BufferEmitter {
   Value emitAtomicCAS(Type type, Value rsrcDesc, Value offset, Value casCmpVal,
                       Value casStoreVal, Value pred, bool hasUsers);
 
-  // Emit a predicated rocdl.raw.ptr.buffer.store. See `emitLoad` for
-  // the meaning of `splitSoffsetSafe`.
+  // Emit a predicated rocdl.raw.ptr.buffer.store
   void emitStore(Value rsrcDesc, Value offset, Value data, Value pred,
-                 CacheModifier cm, bool splitSoffsetSafe = false);
+                 CacheModifier cm);
 
 private:
   // Fill common buffer operation arguments.
   void fillCommonArgs(Type type, Value rsrcDesc, Value vOffsetElems, Value pred,
                       CacheModifier cm, bool isBufferLoad,
-                      SmallVector<Value> &args, bool splitSoffsetSafe = false);
+                      SmallVector<Value> &args, int32_t &aux);
 
   // Fill buffer atomics arguments
   void fillCommonArgsAtomics(Type type, Value rsrcDesc, Value vOffsetElems,
-                             Value pred, bool hasUsers,
+                             Value pred, bool hasUsers, int32_t &aux,
                              SmallVector<Value> &args);
 
   // Given a type, the buffer type can be either the same type

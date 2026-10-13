@@ -3,21 +3,18 @@ include_directories(${CMAKE_CURRENT_BINARY_DIR}/include)
 add_subdirectory(include)
 add_subdirectory(lib)
 if(TRITON_BUILD_PYTHON_MODULE)
-  set(GSAN_RUNTIME_SRC "${triton_SOURCE_DIR}/python/triton/experimental/gsan/src/GSanLibrary.cu")
-  set(GSAN_RUNTIME_HDRS
-    "${triton_SOURCE_DIR}/python/triton/experimental/gsan/src/GSan.h"
-    "${triton_SOURCE_DIR}/python/triton/experimental/gsan/src/Hash.cuh")
-  set(GSAN_RUNTIME_IR "${CMAKE_CURRENT_SOURCE_DIR}/backend/lib/gsan.ll")
+  if(TRITON_BUILD_NVIDIA_GSAN_RUNTIME)
+    set(GSAN_RUNTIME_SRC "${triton_SOURCE_DIR}/python/triton/experimental/gsan/src/GSanLibrary.cu")
+    set(GSAN_RUNTIME_HDRS
+      "${triton_SOURCE_DIR}/python/triton/experimental/gsan/src/GSan.h"
+      "${triton_SOURCE_DIR}/python/triton/experimental/gsan/src/Hash.cuh")
+    set(GSAN_RUNTIME_IR "${CMAKE_CURRENT_SOURCE_DIR}/backend/lib/gsan.ll")
 
-  add_triton_plugin(TritonNVIDIA ${CMAKE_CURRENT_SOURCE_DIR}/triton_nvidia.cc LINK_LIBS TritonNVIDIAGPUToLLVM NVGPUToLLVM)
-  target_link_libraries(TritonNVIDIA PRIVATE Python3::Module pybind11::headers)
-
-  if(DEFINED ENV{TRITON_BUILD_GSAN} AND "$ENV{TRITON_BUILD_GSAN}" STREQUAL "ON")
     find_program(TRITON_GSAN_CLANGXX NAMES clang++
                  PATHS "${LLVM_SYSPATH}/bin"
-                 NO_DEFAULT_PATH)
+                 REQUIRED NO_DEFAULT_PATH)
     if(NOT TRITON_GSAN_CLANGXX)
-      message(FATAL_ERROR "TRITON_BUILD_GSAN=ON but clang++ not found in ${LLVM_SYSPATH}/bin")
+      message(FATAL_ERROR "clang++ is required to build gsan.ll")
     endif()
 
     set(TRITON_GSAN_INCLUDE_FLAGS "")
@@ -50,9 +47,12 @@ if(TRITON_BUILD_PYTHON_MODULE)
         COMMENT "Building GSan runtime"
         VERBATIM)
     add_custom_target(TritonNVIDIAGSanRuntime ALL DEPENDS "${GSAN_RUNTIME_IR}")
+  endif()
+
+  add_triton_plugin(TritonNVIDIA ${CMAKE_CURRENT_SOURCE_DIR}/triton_nvidia.cc LINK_LIBS TritonNVIDIAGPUToLLVM NVGPUToLLVM)
+  target_link_libraries(TritonNVIDIA PRIVATE Python3::Module nanobind-static)
+  if(TRITON_BUILD_NVIDIA_GSAN_RUNTIME)
     add_dependencies(TritonNVIDIA TritonNVIDIAGSanRuntime)
-  else()
-    message(STATUS "GSan runtime build skipped (set TRITON_BUILD_GSAN=ON to enable)")
   endif()
 endif()
 if(TRITON_BUILD_UT)

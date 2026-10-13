@@ -1,4 +1,5 @@
 #include "Dialect/TritonAMDGPU/IR/Dialect.h"
+#include "TritonAMDGPUToLLVM/GCNAsmFormat.h"
 #include "third_party/amd/lib/TritonAMDGPUToLLVM/TargetInfo.h"
 #include "third_party/amd/lib/TritonAMDGPUToLLVM/Utility.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -11,6 +12,7 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 
 using namespace mlir;
+using mlir::triton::GCNBuilder;
 
 using mlir::triton::gpu::appendOrGetExternFuncOp;
 using mlir::triton::gpu::ElementwiseOpConversion;
@@ -2011,6 +2013,25 @@ struct FpToFpOpConversion
       return outVals;
     }
 
+    // Official 3.9 emits a direct fp16<->bf16 tt.fp_to_fp (RTNE). HCU has no
+    // native conversion; match AMD by going through fp32.
+    if ((srcElementType.isF16() && dstElementType.isBF16()) ||
+        (srcElementType.isBF16() && dstElementType.isF16())) {
+      auto rounding = roundingMode.value_or(RoundingMode::RTNE);
+      SmallVector<Value> outVals;
+      outVals.reserve(operands[0].size());
+      for (Value v : operands[0]) {
+        Value f32 = srcElementType.isBF16()
+                        ? convertBf16ToFp32(loc, rewriter, v, capBF16F32)
+                        : convertFp16ToFp32(loc, rewriter, v);
+        outVals.push_back(dstElementType.isBF16()
+                              ? convertFp32ToBf16(loc, rewriter, f32, rounding,
+                                                  capBF16F32)
+                              : cvtFp32ToFp16(loc, rewriter, f32, rounding));
+      }
+      return outVals;
+    }
+
     // numElements = 4 for conversions:
     // ocp bf8->bf16, or
     // ocp bf8->fp32/fp16 on non-CDNA4, or
@@ -2691,6 +2712,9 @@ void populateElementwiseOpToLLVMPatterns(
   patterns.add<mlir::triton::gpu::ElementwiseOpConversion<
       triton::PreciseDivFOp, LLVM::FDivOp>>(
       typeConverter, axisInfoAnalysis, benefit);
+  patterns.add<mlir::triton::gpu::ElementwiseToIntrinsicOpConversion<
+      triton::ApproxDivFOp>>(typeConverter, axisInfoAnalysis,
+                             "llvm.amdgcn.fdiv.fast", benefit);
 
   patterns.add<FDivOpConversion>(typeConverter, axisInfoAnalysis,
                                  targetInfo.getISAFamily(),
@@ -2735,8 +2759,8 @@ void populateElementwiseOpToLLVMPatterns(
   patterns.add<SqrtOpConversion>(typeConverter, axisInfoAnalysis, ftz, benefit);
   patterns.add<PreciseSqrtOpConversion>(typeConverter, axisInfoAnalysis, ftz,
                                         benefit);
-  triton::populateElementwiseOpToLLVMPatterns(
-      typeConverter, patterns, axisInfoAnalysis, targetInfo, benefit);
+  triton::populateElementwiseOpToLLVMPatterns(typeConverter, patterns,
+                                              axisInfoAnalysis, benefit);
   bool hwNanPropagationSupported = targetInfo.supportMaximumMinimum();
   triton::populateMinMaxFOpToLLVMPattern(typeConverter, patterns,
                                          axisInfoAnalysis,

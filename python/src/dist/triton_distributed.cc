@@ -24,16 +24,20 @@
 #include "triton/Dialect/Distributed/IR/Dialect.h"
 #include "mlir/Pass/PassManager.h"
 #include "passes.h"
-#include <pybind11/pybind11.h>
-#include <pybind11/stl.h>
-#include <pybind11/stl_bind.h>
+#include <nanobind/nanobind.h>
+#include <nanobind/stl/string.h>
+#include <nanobind/stl/vector.h>
+#include <nanobind/stl/map.h>
 
-namespace py = pybind11;
+namespace py = nanobind;
 
-void init_triton_distributed_passes(pybind11::module &&m);
-void init_triton_distributed_ir(py::module &&m);
+void init_triton_distributed_passes(nanobind::module_ &m);
+void init_triton_distributed_ir(py::module_ &m);
 
-void init_triton_distributed(py::module &&m) {
-  init_triton_distributed_passes(m.def_submodule("passes"));
-  init_triton_distributed_ir(m.def_submodule("ir"));
+void init_triton_distributed(py::module_ &m) {
+  // Keep lvalues: nanobind init takes module_ &, not a temporary.
+  auto passes = m.def_submodule("passes");
+  init_triton_distributed_passes(passes);
+  auto ir = m.def_submodule("ir");
+  init_triton_distributed_ir(ir);
 }

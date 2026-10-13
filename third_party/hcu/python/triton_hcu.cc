@@ -13,14 +13,14 @@
 #include "llvm/IR/Module.h"
 #include "llvm/TargetParser/TargetParser.h"
 #include "llvm/TargetParser/AMDGPUTargetParser.h"
-#include <pybind11/pybind11.h>
-#include <pybind11/stl.h>
+#include <nanobind/nanobind.h>
+#include <nanobind/stl/string.h>
 
-namespace py = pybind11;
+namespace py = nanobind;
 
 namespace {
 
-void init_triton_hcu_passes_ttgpuir(py::module &&m) {
+void init_triton_hcu_passes_ttgpuir(py::module_ &m) {
   using namespace mlir::triton;
   // HCU-specific passes whose implementations live in
   // third_party/hcu/lib/TritonHCUTransforms/ and TritonHCUToLLVM/.
@@ -57,10 +57,12 @@ void init_triton_hcu_passes_ttgpuir(py::module &&m) {
 
 } // namespace
 
-void init_triton_hcu(py::module &&m) {
+void init_triton_hcu(py::module_ &m) {
   m.doc() = "Python bindings to the HCU Triton backend";
   auto passes = m.def_submodule("passes");
-  init_triton_hcu_passes_ttgpuir(passes.def_submodule("ttgpuir"));
+  // Keep an lvalue: nanobind init takes module_ &, not a temporary.
+  auto ttgpuir = passes.def_submodule("ttgpuir");
+  init_triton_hcu_passes_ttgpuir(ttgpuir);
   m.def("add_wait_cnt", [](mlir::ModuleOp mod) {
     ::mlir::triton::HCU::addWaitCntHCU(mod);
   });

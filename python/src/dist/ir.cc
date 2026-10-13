@@ -2,9 +2,10 @@
  * Modification Copyright 2025 ByteDance Ltd. and/or its affiliates.
  */
 #include <optional>
-#include <pybind11/functional.h>
-#include <pybind11/pybind11.h>
-#include <pybind11/stl.h>
+#include <nanobind/nanobind.h>
+#include <nanobind/stl/string.h>
+#include <nanobind/stl/vector.h>
+#include <nanobind/stl/map.h>
 
 #include "mlir/Bytecode/BytecodeWriter.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlow.h"
@@ -42,7 +43,7 @@
 
 namespace {
 
-namespace py = pybind11;
+namespace py = nanobind;
 using namespace mlir;
 using namespace triton;
 
@@ -118,20 +119,19 @@ static ReproducerStreamFactory makeConsoleReproducer() {
 /* Python bindings for ir                                                    */
 /*****************************************************************************/
 
-void init_triton_distributed_ir(py::module &&m) {
-  using ret = py::return_value_policy;
-  using namespace pybind11::literals;
-
-  py::enum_<distributed::SignalOp>(m, "SIGNAL_OP", py::module_local())
+void init_triton_distributed_ir(py::module_ &m) {
+  using ret = nanobind::rv_policy;
+  
+  py::enum_<distributed::SignalOp>(m, "SIGNAL_OP")
       .value("SET", distributed::SignalOp::SET)
       .value("ADD", distributed::SignalOp::ADD)
-      .export_values();
+      ;
 
-  py::enum_<distributed::CommScope>(m, "COMM_SCOPE", py::module_local())
+  py::enum_<distributed::CommScope>(m, "COMM_SCOPE")
       .value("GPU", distributed::CommScope::GPU)
       .value("INTRA_NODE", distributed::CommScope::INTRA_NODE)
       .value("INTER_NODE", distributed::CommScope::INTER_NODE)
-      .export_values();
+      ;
 
   m.def("load_dialects", [](MLIRContext &context) {
     DialectRegistry registry;
@@ -152,10 +152,8 @@ void init_triton_distributed_ir(py::module &&m) {
   });
 
   // simt ops
-  py::class_<triton::simt::BlockYieldOp, OpState>(m, "BlockYieldOp",
-                                                  py::module_local());
-  py::class_<triton::simt::SIMTExecRegionOp, OpState>(m, "SIMTExecRegionOp",
-                                                      py::module_local())
+  py::class_<triton::simt::BlockYieldOp, OpState>(m, "BlockYieldOp");
+  py::class_<triton::simt::SIMTExecRegionOp, OpState>(m, "SIMTExecRegionOp")
       .def(
           "get_simt_entry_block",
           [](triton::simt::SIMTExecRegionOp &self) -> Block * {
@@ -168,7 +166,7 @@ void init_triton_distributed_ir(py::module &&m) {
   // builder without maintaining two builders on the Python side. Because the
   // `InsertionPoint` needs to be consistent between builders.
   py::class_<DistributedOpBuilder, TritonOpBuilder>(
-      m, "DistributedOpBuilder", py::module_local(), py::dynamic_attr())
+      m, "DistributedOpBuilder", nanobind::dynamic_attr())
       .def(py::init<MLIRContext *>())
       // SIMT ops
       .def("create_get_thread_id",
@@ -274,7 +272,7 @@ void init_triton_distributed_ir(py::module &&m) {
            });
 }
 
-void init_triton_distributed_env_vars(py::module &m) {
+void init_triton_distributed_env_vars(py::module_ &m) {
   m.def("get_cache_invalidating_env_vars",
         []() -> std::map<std::string, std::string> {
           std::map<std::string, std::string> ret;

@@ -1,3 +1,4 @@
+import ctypes
 import sys
 import uuid
 
@@ -142,6 +143,12 @@ def test_print(func: str, data_type: str, device: str):
         kernel_print_no_arg[(1, )](num_warps=num_warps)
     elif func == "device_print_hex":
         kernel_device_print_hex[(1, )](x, y, num_warps=num_warps, BLOCK=N)
+    elif func == "device_print_hex_fp32_canonical":
+        canonical = torch.tensor(
+            [1.0, 1.5, 0.1, -1.5, -0.0, float("inf"), float("-inf"), 6.0], dtype=torch.float32, device=device)
+        x = canonical.repeat(N // canonical.numel())
+        y = torch.zeros_like(x)
+        kernel_device_print_hex[(1, )](x, y, num_warps=num_warps, BLOCK=N)
     elif func == "device_print_pointer":
         kernel_print_pointer[(1, )](x, y, num_warps=num_warps, BLOCK=N)
     elif func == "device_print_2d_tensor":
@@ -160,9 +167,12 @@ def test_print(func: str, data_type: str, device: str):
     if func not in excluded_funcs:
         assert_close(y, x)
 
-    # Wait until driver complete all the jobs for the device_print, especially test_subprocess
-    # require this which captures stdout when child exits.
+    # Wait until the device finishes. DTK's hostcall listener then writes the
+    # text through libc stdout. Under pytest that fd is a pipe, so the FILE*
+    # is fully buffered and capfd sees nothing until it is flushed.
     getattr(torch, device).synchronize()
+    libc = ctypes.CDLL("libc.so.6")
+    libc.fflush(ctypes.c_void_p.in_dll(libc, "stdout"))
 
 
 if __name__ == "__main__":
