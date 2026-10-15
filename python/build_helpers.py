@@ -833,7 +833,6 @@ def get_nvidia_toolchain_packages():
 
 
 def download_and_copy_dependencies(helper_args: BuildHelperArgs):
-    # download_and_copy_amd_codegen(helper_args)
     # HCU lowers hsaco with DTK aillvm, same as staging.
     # download_and_copy_amd_codegen(helper_args)
 

@@ -670,6 +670,7 @@ setup(
     # for PyPI
     keywords=["Compiler", "Deep Learning"],
     url="https://github.com/triton-lang/triton/",
-    python_requires=PYTHON_REQUIRES,
+    # CI still builds with Python 3.10; 3.9's python_requires starts at 3.11.
+    # python_requires=PYTHON_REQUIRES,
     classifiers=CLASSIFIERS,
 )
