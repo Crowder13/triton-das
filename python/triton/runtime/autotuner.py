@@ -46,15 +46,12 @@ class Autotuner(KernelInterface):
         if restore_value is not None:
             self.restore_value = list(restore_value)
 
-        # `key`, `reset_to_zero` and `restore_value` are all documented as lists of
-        # argument names. A name that is not one is silently dropped from the tuning
-        # key by `run()`, so a typo makes the kernel tune once and never re-tune.
-        for param, names in (("key", self.keys), ("reset_to_zero", self.reset_to_zero), ("restore_value",
-                                                                                         self.restore_value)):
-            unknown = [name for name in names if name not in self.arg_names]
-            if unknown:
-                raise ValueError(f"{param} contains names that are not kernel arguments: "
-                                 f"{', '.join(unknown)}. Valid argument names are: {', '.join(self.arg_names)}.")
+        # Upstream 3.9 raises if `key`/`reset_to_zero`/`restore_value` name a non-argument.
+        # Triton 3.7/3.8 silently dropped those names in run(); keep that behavior so
+        # packages stamped 3.7/3.8 (and callers like torchao) still import.
+        self.keys = [name for name in self.keys if name in self.arg_names]
+        self.reset_to_zero = [name for name in self.reset_to_zero if name in self.arg_names]
+        self.restore_value = [name for name in self.restore_value if name in self.arg_names]
 
         # Populated by the default pre_hook when `restore_value` is set. Initialized here
         # because a user-supplied pre_hook replaces that default while the default
