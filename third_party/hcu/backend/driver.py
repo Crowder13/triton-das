@@ -240,7 +240,7 @@ FLOAT_PACK_FUNCTION = {
     "fp64": "pack_fp64",
 }
 
-_BASE_ARGS_FORMAT = "piiiKKOOOOO"
+_BASE_ARGS_FORMAT = "piiiKKOOOOOO"
 
 
 def _flatten_signature(sig, output):
@@ -488,10 +488,9 @@ static inline void gpuAssert(hipError_t code, const char *file, int line)
 
 #define HIP_CHECK(ans) {{ gpuAssert((ans), __FILE__, __LINE__); }}
 
-static void _launch(int gridX, int gridY, int gridZ, int num_warps, int num_ctas, int launch_cooperative_grid, int shared_memory, hipStream_t stream, hipFunction_t function, hipDeviceptr_t profile_scratch{', ' + arg_decls if len(arg_decls) > 0 else ''}) {{
+static void _launch(int gridX, int gridY, int gridZ, int num_warps, int num_ctas, int launch_cooperative_grid, int shared_memory, hipStream_t stream, hipFunction_t function, hipDeviceptr_t global_scratch, hipDeviceptr_t profile_scratch{', ' + arg_decls if len(arg_decls) > 0 else ''}) {{
   if (gridX * gridY * gridZ == 0)
     return;
-  hipDeviceptr_t global_scratch = 0;
   void *params[] = {{ {', '.join(params)} }};
   if(num_ctas > 1) {{
     if (!hipSymbolTable.hipDrvLaunchKernelEx) {{
@@ -619,6 +618,7 @@ static PyObject* launch(PyObject* self, PyObject* args) {{
   uint64_t _stream;
   uint64_t _function;
   int launch_cooperative_grid;
+  PyObject *global_scratch_obj = NULL;
   PyObject *profile_scratch_obj = NULL;
   PyObject *launch_enter_hook = NULL;
   PyObject *launch_exit_hook = NULL;
@@ -626,7 +626,8 @@ static PyObject* launch(PyObject* self, PyObject* args) {{
   PyObject *launch_metadata = NULL;
   {' '.join([f"{_extracted_type(ty)} _arg{i}; " for i, ty in signature.items()])}
   if(!PyArg_ParseTuple(args, \"{format}\", &launch_cooperative_grid,
-                                           &gridX, &gridY, &gridZ, &_stream, &_function, &profile_scratch_obj,
+                                           &gridX, &gridY, &gridZ, &_stream, &_function,
+                                           &global_scratch_obj, &profile_scratch_obj,
                                            &kernel_metadata, &launch_metadata,
                                            &launch_enter_hook, &launch_exit_hook {args_list})) {{
     return NULL;
@@ -645,6 +646,15 @@ static PyObject* launch(PyObject* self, PyObject* args) {{
     Py_DECREF(ret);
   }}
 
+  hipDeviceptr_t global_scratch = 0;
+  if (global_scratch_obj != Py_None) {{
+    DevicePtrInfo global_scratch_info = getPointer(global_scratch_obj, -1);
+    if (!global_scratch_info.valid) {{
+      return NULL;
+    }}
+    global_scratch = global_scratch_info.dev_ptr;
+  }}
+
   hipDeviceptr_t profile_scratch = 0;
   if (profile_scratch_obj != Py_None) {{
     DevicePtrInfo profile_scratch_info = getPointer(profile_scratch_obj, -1);
@@ -658,7 +668,7 @@ static PyObject* launch(PyObject* self, PyObject* args) {{
   {newline.join(tensor_desc_decls)}
   {newline.join(ptr_decls)}
   {newline.join(float_storage_decls)}
-  _launch(gridX, gridY, gridZ, num_warps, num_ctas, launch_cooperative_grid, shared_memory, (hipStream_t)_stream, (hipFunction_t)_function, (hipDeviceptr_t)profile_scratch{', ' + ', '.join(internal_args_list) if len(internal_args_list) > 0 else ''});
+  _launch(gridX, gridY, gridZ, num_warps, num_ctas, launch_cooperative_grid, shared_memory, (hipStream_t)_stream, (hipFunction_t)_function, (hipDeviceptr_t)global_scratch, (hipDeviceptr_t)profile_scratch{', ' + ', '.join(internal_args_list) if len(internal_args_list) > 0 else ''});
 
   if(launch_exit_hook != Py_None){{
     PyObject* ret = PyObject_CallOneArg(launch_exit_hook, launch_metadata);
@@ -730,8 +740,8 @@ def make_tensordesc_arg(arg, tensordesc_metadata, base_args):
         return decompose_descriptor(arg)
 
     # HCU generated launcher: base meta args are
-    # coop, gridX/Y/Z, stream, function, profile_scratch, kernel_metadata, ...
-    kernel_metadata = base_args[7]
+    # coop, gridX/Y/Z, stream, function, global_scratch, profile_scratch, kernel_metadata, ...
+    kernel_metadata = base_args[8]
     shape = arg.shape
     strides = arg.strides
     base = arg.base.data_ptr()
@@ -820,6 +830,8 @@ class HCULauncher(object):
         mod = compile_module_from_src(src=src, name="__triton_launcher", include_dirs=include_dirs)
         self.launch = wrap_handle_tensordesc(mod.launch, signature, tensordesc_meta)
         self.launch_cooperative_grid = metadata.launch_cooperative_grid
+        self.global_scratch_size = metadata.global_scratch_size
+        self.global_scratch_align = metadata.global_scratch_align
         self.profile_scratch_size = metadata.profile_scratch_size
         self.profile_scratch_align = metadata.profile_scratch_align
 
@@ -833,10 +845,12 @@ class HCULauncher(object):
                 return alloc_fn(alloc_size, align, stream)
             return None
 
+        global_scratch = allocate_scratch(self.global_scratch_size, self.global_scratch_align, _allocation._allocator)
         profile_scratch = allocate_scratch(self.profile_scratch_size, self.profile_scratch_align,
                                            _allocation._profile_allocator)
 
-        self.launch(self.launch_cooperative_grid, gridX, gridY, gridZ, stream, function, profile_scratch, *args)
+        self.launch(self.launch_cooperative_grid, gridX, gridY, gridZ, stream, function, global_scratch,
+                    profile_scratch, *args)
 
 
 class HCUDriver(GPUDriver):

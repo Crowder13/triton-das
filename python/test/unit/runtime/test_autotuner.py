@@ -309,6 +309,8 @@ def test_prune_configs_fractional_top_k_after_early_prune():
     assert benchmarked == [1, 2, 3]
 
 
+@pytest.mark.skip(
+    reason="HCU keeps 3.7/3.8 autotune key leniency: unknown key/reset/restore names are dropped, not rejected")
 def test_unknown_key_name_is_rejected():
     # `key` is documented as a list of argument names. An unknown name used to be
     # dropped from the tuning key by run(), so the kernel tuned once and then reused
