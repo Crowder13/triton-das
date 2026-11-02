@@ -1,5 +1,6 @@
 #include "TargetInfo.h"
 #include "Dialect/TritonAMDGPU/IR/Dialect.h"
+#include "TritonAMDGPUToLLVM/TargetUtils.h"
 #include "Utility.h"
 #include "amd/lib/TritonAMDGPUToLLVM/AsyncUtility.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -8,7 +9,6 @@
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 
 using mlir::LLVM::AMD::DppCtrl;
-using mlir::triton::amdgpu::ISAFamily;
 namespace mlir::triton::AMD {
 
 void registerTargetInfo() {
@@ -150,8 +150,8 @@ bool TargetInfo::supportsLDSTransLoadHCU(int bitWidth) const {
 
 int TargetInfo::getSharedMemoryBanks() const {
   switch (getISAFamily()) {
-  case ISAFamily::GFX1250:
-  case ISAFamily::CDNA4:
+  case amdgpu::ISAFamily::GFX1250:
+  case amdgpu::ISAFamily::CDNA4:
     return 64;
   default:
     return 32;
@@ -184,10 +184,10 @@ Value TargetInfo::getGlobalTimer(RewriterBase &rewriter, Location loc) const {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   Value timer;
   switch (getISAFamily()) {
-  case ISAFamily::RDNA3:
-  case ISAFamily::RDNA4m:
-  case ISAFamily::RDNA4:
-  case ISAFamily::GFX1250: {
+  case amdgpu::ISAFamily::RDNA3:
+  case amdgpu::ISAFamily::RDNA4m:
+  case amdgpu::ISAFamily::RDNA4:
+  case amdgpu::ISAFamily::GFX1250: {
     Value msg = b.i32_val(/*MSG_RTN_GET_REALTIME=*/131);
     timer = LLVM::createLLVMIntrinsicCallOp(
                 rewriter, loc, "llvm.amdgcn.s.sendmsg.rtn.i64", i64_ty, {msg})
@@ -451,7 +451,7 @@ static Value permuteAndReduce(RewriterBase &rewriter, Location loc,
 //   step 4: apply reduction to get the final results
 static bool warpReduceSwap16or32(RewriterBase &rewriter, Location loc,
                                  SmallVector<Value> &acc, triton::ReduceOp op,
-                                 unsigned reduceLaneIdMask) {
+                                 unsigned reduceLaneIdMask, StringRef arch) {
   Operation *reduxOp = op.getSingleCombiner();
   if (!reduxOp)
     return false;
@@ -466,12 +466,12 @@ static bool warpReduceSwap16or32(RewriterBase &rewriter, Location loc,
   if (bits > 32)
     return false;
 
-  StringRef intrinsic = "llvm.amdgcn.permlane32.swap";
+  StringRef intrinsic = getPermlane32SwapIntrinsic(arch);
   for (auto i = 0; i < acc.size(); i++) {
     Value redx = permuteAndReduce(rewriter, loc, intrinsic, acc[i], reduxOp);
 
     if (mfma16Case) {
-      intrinsic = "llvm.amdgcn.permlane16.swap";
+      intrinsic = getPermlane16SwapIntrinsic(arch);
       redx = permuteAndReduce(rewriter, loc, intrinsic, redx, reduxOp);
     }
 
@@ -486,8 +486,8 @@ bool TargetInfo::warpReduce(RewriterBase &rewriter, Location loc,
                             unsigned /*broadcastLaneIdMask*/) const {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
 
-  if (getISAFamily() == ISAFamily::CDNA4 &&
-      warpReduceSwap16or32(rewriter, loc, acc, op, reduceLaneIdMask))
+  if (getISAFamily() == amdgpu::ISAFamily::CDNA4 &&
+      warpReduceSwap16or32(rewriter, loc, acc, op, reduceLaneIdMask, getArch()))
     return true;
 
   if (reduceLaneIdMask != (getWarpSize() - 1))
@@ -878,13 +878,13 @@ bool TargetInfo::supportDppBroadcast() const {
 std::pair<mlir::triton::gpu::LocalMemOpTile, mlir::triton::gpu::LocalMemOpTile>
 TargetInfo::getSharedLdStTiles(int32_t vecBitwidth) const {
   switch (getISAFamily()) {
-  case ISAFamily::CDNA3:
-  case ISAFamily::RDNA3:
-  case ISAFamily::RDNA4m:
+  case amdgpu::ISAFamily::CDNA3:
+  case amdgpu::ISAFamily::RDNA3:
+  case amdgpu::ISAFamily::RDNA4m:
     if (vecBitwidth == 128)
       return {/*load tile*/ {{}, {}, {1, 2, 20}}, /*store tile*/ {}};
     break;
-  case ISAFamily::CDNA4:
+  case amdgpu::ISAFamily::CDNA4:
     if (vecBitwidth == 128)
       return {/*load tile*/ {{}, {}, {1, 2, 12, 20}}, /*store tile*/ {}};
     break;

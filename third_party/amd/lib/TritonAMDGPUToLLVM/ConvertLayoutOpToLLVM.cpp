@@ -1,5 +1,6 @@
 #include "Analysis/AMDGPUAllocation.h"
 #include "PatternTritonGPUOpToLLVM.h"
+#include "TritonAMDGPUToLLVM/TargetUtils.h"
 #include "triton/Conversion/TritonGPUToLLVM/PatternTritonGPUOpToLLVM.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Tools/LayoutUtils.h"
@@ -7,6 +8,7 @@
 using ::mlir::triton::gpu::AMDMfmaEncodingAttr;
 using ::mlir::triton::gpu::ConvertLayoutOp;
 using ::triton::gpu::LinearEncodingAttr;
+namespace AMD = mlir::triton::AMD;
 
 namespace {
 
@@ -95,8 +97,10 @@ public:
     auto loc = op.getLoc();
     auto b = TritonLLVMOpBuilder(loc, rewriter);
 
-    const char *instr0 = lBit == 5 ? "llvm.amdgcn.permlane32.swap"
-                                   : "llvm.amdgcn.permlane16.swap";
+    // gfx946: HCU permlane swap (aligned with triton3.6 e5f529a082)
+    const char *instr0 = lBit == 5
+                             ? AMD::getPermlane32SwapIntrinsic(amdTargInfo.getArch()).data()
+                             : AMD::getPermlane16SwapIntrinsic(amdTargInfo.getArch()).data();
     Type retTy = struct_ty({i32_ty, i32_ty});
     Value f = b.false_val();
     auto permlaneSwap = [&](Value v0, Value v1, auto instr) {
@@ -176,8 +180,9 @@ public:
         outVals[r1] = swapped0[1];
         if (isThreeCycle) {
           // E.g., we factor (r_i l5 l4) = (r_i l4)(r_i l5), read right to left.
-          const char *instr1 = lBit == 5 ? "llvm.amdgcn.permlane16.swap"
-                                         : "llvm.amdgcn.permlane32.swap";
+          const char *instr1 = lBit == 5
+                                   ? AMD::getPermlane16SwapIntrinsic(amdTargInfo.getArch()).data()
+                                   : AMD::getPermlane32SwapIntrinsic(amdTargInfo.getArch()).data();
           auto swapped1 = permlaneSwap(outVals[r0], outVals[r1], instr1);
           outVals[r0] = swapped1[0];
           outVals[r1] = swapped1[1];
