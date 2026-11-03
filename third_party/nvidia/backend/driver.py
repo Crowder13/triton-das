@@ -1,3 +1,4 @@
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 import functools
 import os
 import subprocess
@@ -387,7 +388,12 @@ class CudaDriver(GPUDriver):
 
     @staticmethod
     def is_active():
-        return _cuda_driver_is_active()
+        # Hygon deployments use triton.backends.hcu for HIP. DTK ships a CUDA
+        # compat stub (libcuda.so.1) that makes cuInit/cuDeviceGetCount succeed,
+        # so the stock probe would mark nvidia active alongside hcu and Triton
+        # would refuse to start (expected exactly one active driver).
+        # return _cuda_driver_is_active()
+        return False
 
     def map_python_to_cpp_type(self, ty: str) -> str:
         return ty_to_cpp(ty)
