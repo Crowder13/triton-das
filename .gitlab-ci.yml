@@ -5,9 +5,8 @@ stages:
 
 variables:
   LLVM_REPO: "http://42.228.13.241:10068/dcutoolkit/deeplearing/llvm-triton.git"
-  PIP_INDEX_URL: "http://10.16.1.201:9929/nightly/dtk2604/+simple/"
-  PIP_TRUSTED_HOST: "10.16.1.201"
-  DTK_PKG: "/ArchivedFile/dtk-pkg/dtk26.04/DTK-26.04-rc4-centos8-x86_64.tar.gz"
+  # PIP_INDEX_URL 由各 job 的 before_script 按 DTK 版本动态设置（dtk2604/dtk2610）
+  BASE_COMPILE_IMAGE: "10.16.1.152:5000/hcu/base/dtk:26.10-rockylinux8.6-py3.12"
   DEVPI_URL: "http://10.16.1.201:9929/"
   CISMI_TIMEOUT: "3600"
   TORCH_VERSION: "2.12.0"
@@ -20,27 +19,33 @@ quality-gate:
   tags:
     - nmz
   script:
-    - pip install hygon_quality_gate[scanners]
+    - pip install hygon_quality_gate[scanners] -i http://10.16.1.201:9929/nightly/dtk/+simple/ --trusted-host 10.16.1.201
     - python -m hygon_pr_gate.install_tools
     # 拉取目标分支，供 --base 对比
     - git fetch origin $CI_MERGE_REQUEST_TARGET_BRANCH_NAME
     - quality-pr-scan --base origin/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME} --head ${CI_COMMIT_SHA}
 
+# 版本对应关系: dtk26.04 -> AICC 1.0.0, dtk26.10 -> AICC 2.0.0
 build:triton-wheel:
   stage: build
+  image: ${BASE_COMPILE_IMAGE}
   timeout: 3h
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME =~ /^(release\/|staging)/'
   tags:
     - nmz
   before_script:
-    # 安装 DTK
-    - cp -f ${DTK_PKG} /opt/
-    - cd /opt && tar -xzf $(basename ${DTK_PKG}) && mv dtk-* dtk
+    # 加载 DTK 环境（镜像内已预装 DTK）
     - source /opt/dtk/env.sh && cd ${CI_PROJECT_DIR}
+    # 从镜像 tag 推导 DTK 版本，决定 AICC 大版本: dtk26.04 -> 1.0.0, dtk26.10 -> 2.0.0
+    - export DTK_VERSION=$(echo ${BASE_COMPILE_IMAGE##*dtk:} | grep -oP '^\K[0-9]+\.[0-9]+')
+    - test -n "${DTK_VERSION}" || (echo "Cannot parse DTK version from ${BASE_COMPILE_IMAGE}" && exit 1)
+    - case "${DTK_VERSION}" in 26.04) export AICC_MAJOR=1.0.0;; 26.10) export AICC_MAJOR=2.0.0;; *) echo "No AICC major mapped for DTK ${DTK_VERSION}" && exit 1;; esac
+    # 按镜像内 DTK 版本切换 pip 源，确保 torch 等包从对应 dtk 版本的索引下载
+    - export PIP_INDEX_URL="http://10.16.1.201:9929/nightly/dtk$(echo ${DTK_VERSION} | tr -d '.')/+simple/" PIP_TRUSTED_HOST="10.16.1.201"
     # 安装 AICC
     - wget http://42.228.13.241:18000/ai_cc/Nightly/hcu_llvm_installer.sh
-    - bash hcu_llvm_installer.sh  --major 1.0.0
+    - bash hcu_llvm_installer.sh --major ${AICC_MAJOR}
     # git 免密配置 (GIT_ASKPASS 方式，不修改 remote URL)
     - |
       cat > /tmp/git-askpass.sh << 'SCRIPT'
@@ -57,8 +62,9 @@ build:triton-wheel:
     - git fetch origin $CI_MERGE_REQUEST_TARGET_BRANCH_NAME
     - git merge origin/$CI_MERGE_REQUEST_TARGET_BRANCH_NAME --no-edit
     - pip install -r python/requirements.txt -r python/test-requirements.txt -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com
-    - pip install torch==${TORCH_VERSION} cismi amdsmi auditwheel patchelf==0.17.2.4
-    - pip install numpy==1.24.3
+    - pip install torch==${TORCH_VERSION} cismi auditwheel patchelf==0.17.2.4
+    - pip install numpy==2.1.0
+    - pip install amdsmi==1.0.0+630c16a6.dirty
     - yum install -y expect rsync
   script:
     - export FILE_SERVER_PWD_DECODED=$(echo -n "${FILE_SERVER_PWD}" | base64 -d)
@@ -72,6 +78,8 @@ build:triton-wheel:
     - pip install dist/*manylinux*.whl
     - export HIP_VISIBLE_DEVICES=$(CIsmi need 1 --timeout ${CISMI_TIMEOUT})
     - bash third_party/hcu/test/regression.sh
+    - python -m pytest -s third_party/hcu/test/test_hcutuner.py
+    - python -m pytest -s third_party/hcu/test/test_fast_jit.py
   artifacts:
     paths:
       - dist/*.whl
@@ -82,6 +90,7 @@ build:triton-wheel:
 
 publish:
   stage: publish
+  image: ${BASE_COMPILE_IMAGE}
   timeout: 3h
   rules:
     - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_REF_NAME =~ /^(release\/|staging)/'
@@ -92,13 +101,17 @@ publish:
       - TRITON_VERSION: ["3.7.0", "3.8.0", "3.9.0"]
         TORCH_VERSION: "2.12.0"
   before_script:
-    # 安装 DTK
-    - cp -f ${DTK_PKG} /opt/
-    - cd /opt && tar -xzf $(basename ${DTK_PKG}) && mv dtk-* dtk
+    # 加载 DTK 环境（镜像内已预装 DTK）
     - source /opt/dtk/env.sh && cd ${CI_PROJECT_DIR}
+    # 从镜像 tag 推导 DTK 版本，决定 AICC 大版本: dtk26.04 -> 1.0.0, dtk26.10 -> 2.0.0
+    - export DTK_VERSION=$(echo ${BASE_COMPILE_IMAGE##*dtk:} | grep -oP '^\K[0-9]+\.[0-9]+')
+    - test -n "${DTK_VERSION}" || (echo "Cannot parse DTK version from ${BASE_COMPILE_IMAGE}" && exit 1)
+    - case "${DTK_VERSION}" in 26.04) export AICC_MAJOR=1.0.0;; 26.10) export AICC_MAJOR=2.0.0;; *) echo "No AICC major mapped for DTK ${DTK_VERSION}" && exit 1;; esac
+    # 按镜像内 DTK 版本切换 pip 源，确保 torch 等包从对应 dtk 版本的索引下载
+    - export PIP_INDEX_URL="http://10.16.1.201:9929/nightly/dtk$(echo ${DTK_VERSION} | tr -d '.')/+simple/" PIP_TRUSTED_HOST="10.16.1.201"
     # 安装 AICC
     - wget http://42.228.13.241:18000/ai_cc/Nightly/hcu_llvm_installer.sh
-    - bash hcu_llvm_installer.sh  --major 1.0.0
+    - bash hcu_llvm_installer.sh --major ${AICC_MAJOR}
     # git 免密配置 (GIT_ASKPASS 方式，不修改 remote URL)
     - |
       cat > /tmp/git-askpass.sh << 'SCRIPT'
@@ -122,9 +135,9 @@ publish:
     # manylinux repair
     - bash scripts/hcu/repair_manylinux.sh
     # repair wheel (only manylinux wheels, plain linux_x86_64 is not uploaded)
-    - CIUpload REPAIR --dtk_version $(echo ${DTK_PKG} | grep -oP 'dtk\K[0-9]+\.[0-9]+' | tr -d '.') --torch_version ${TORCH_VERSION} --git_commit $(git rev-parse --short=6 HEAD) --outputdir output -f dist/*manylinux*.whl
+    - CIUpload REPAIR --dtk_version $(echo ${DTK_VERSION} | tr -d '.') --torch_version ${TORCH_VERSION} --git_commit $(git rev-parse --short=6 HEAD) --outputdir output -f dist/*manylinux*.whl
     # upload
-    - CIUpload NIGHTLY --password ${devpi_nightly_password} --dtk_pkg_name $(basename ${DTK_PKG}) -f output/*.whl --record
+    - CIUpload NIGHTLY --password ${devpi_nightly_password} --dtk_version $(echo ${DTK_VERSION} | tr -d '.') -f output/*.whl --record
   artifacts:
     paths:
       - output/*.whl
