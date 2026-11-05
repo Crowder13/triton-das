@@ -445,7 +445,7 @@ def get_llvm_system_suffix(helper_args: BuildHelperArgs):
 def get_hygon_llvm_download_base() -> str:
     return os.environ.get(
         "TRITON_LLVM_DOWNLOAD_BASE",
-        "http://10.16.1.201:8000/Jenkins/CompileDep/triton",
+        "http://42.228.13.241:18000/Jenkins/CompileDep/triton",
     )
 
 

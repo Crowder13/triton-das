@@ -1,7 +1,7 @@
 {
   "llvm_hash": "fffaf0d20255a1917322d1b6af746a2d5ec9af4e",
   "build_number": 1,
-  "download_base": "http://10.16.1.201:8000/Jenkins/CompileDep/triton",
+  "download_base": "http://42.228.13.241:18000/Jenkins/CompileDep/triton",
   "hygon_sha256sum": {},
   "sha256sum": {
     "almalinux-arm64": "726267d5bfd397602fa54abc0e62f7991545fed87475f2be3a392e7d318c5eb5",
