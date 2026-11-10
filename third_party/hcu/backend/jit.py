@@ -10,7 +10,7 @@ from pathlib import Path
 from collections import namedtuple
 from typing import Callable, Iterable, Optional, Union
 from triton.runtime.driver import driver
-from triton.runtime.jit import JITFunction as _JITFunction
+from triton.runtime.jit import JITFunction as _JITFunction, separate_xcd_metadata
 
 from triton.runtime.cache import FileCacheManager
 from triton.compiler.compiler import CompiledKernel, ASTSource
@@ -87,6 +87,11 @@ class FastJITFunction(_JITFunction):
         return str(tuple(key))
 
     def fallback(self, *args, grid, warmup, overwrite=False, **kwargs):
+        # Per-launch metadata and compiler options must not enter the cache key.
+        xcd_metadata = kwargs.pop("xcd_metadata", None)
+        key = self.get_key(*args, **kwargs)
+        if xcd_metadata is not None:
+            kwargs["xcd_metadata"] = xcd_metadata
         res = super().run(*args, grid=grid, warmup=warmup, **kwargs)
 
         # get kernel_path
@@ -94,7 +99,6 @@ class FastJITFunction(_JITFunction):
         kernel_path = os.path.basename(os.path.dirname(str(asm_files[0])))
 
         # save signature:path to files in triton cache dir
-        key = self.get_key(*args, **kwargs)
         path_cache_dir = f"{get_cache_dir()}/saved_kernel"
         os.makedirs(path_cache_dir, exist_ok=True)
         file_path = f"{path_cache_dir}/{self.saved_cache_key}.json"
@@ -106,6 +110,7 @@ class FastJITFunction(_JITFunction):
         return res
 
     def run(self, *args, grid, warmup, **kwargs):
+        xcd_metadata = separate_xcd_metadata(kwargs, self.arg_names)
         if self.saved_kernel_cache is None:
             fpath = f"{get_saved_kernel_cache_dir()}/{self.saved_cache_key}.json"
             if os.path.isfile(fpath):
@@ -122,6 +127,8 @@ class FastJITFunction(_JITFunction):
 
         if not self.saved_kernel_cache:
             logger.warning(f"{self.saved_cache_key}: Not found saved kernel in cache, fallback to triton.jit")
+            if xcd_metadata is not None:
+                kwargs["xcd_metadata"] = xcd_metadata
             return self.fallback(*args, grid=grid, warmup=warmup, **kwargs)
 
         bound_args, non_constexpr_vals = {}, []
@@ -132,15 +139,23 @@ class FastJITFunction(_JITFunction):
                 non_constexpr_vals.append(v)
         for p in self.params[len(args):]:
             name = p.name
-            bound_args[name] = kwargs[name]
+            if name in kwargs:
+                value = kwargs[name]
+            elif p.has_default:
+                value = p.default
+            else:
+                value = kwargs[name]
+            bound_args[name] = value
             if not p.is_constexpr:
-                non_constexpr_vals.append(kwargs[name])
+                non_constexpr_vals.append(value)
 
         # get kernel path
         kernel_key = self.get_key(*args, **kwargs)
         if kernel_key not in self.saved_kernel_cache:
             logger.warning(f"{self.saved_cache_key}: Not found saved kernel {kernel_key} in cache, "
                            "fallback to triton.jit")
+            if xcd_metadata is not None:
+                kwargs["xcd_metadata"] = xcd_metadata
             return self.fallback(*args, grid=grid, warmup=warmup, **kwargs)
         path = self.saved_kernel_cache[kernel_key]
 
@@ -207,6 +222,8 @@ class FastJITFunction(_JITFunction):
             metadata_path = metadata_group.get(metadata_filename)
             if not metadata_path:
                 logger.warning(f"{self.saved_cache_key}: Not found metadata in {get_cache_dir()}/{path}, fallback to triton.jit")
+                if xcd_metadata is not None:
+                    kwargs["xcd_metadata"] = xcd_metadata
                 return self.fallback(*args, grid=grid, warmup=warmup, overwrite=True, **kwargs)
             self.kernel_cache[path] = CompiledKernel(src, metadata_group, None)
 
@@ -231,10 +248,12 @@ class FastJITFunction(_JITFunction):
             launch_metadata = kernel.launch_metadata(grid, stream, *non_constexpr_vals)
             if triton_version_float >= 3.3:
                 kernel.run(grid_0, grid_1, grid_2, stream, kernel.function, kernel.packed_metadata, launch_metadata,
-                           knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook, *bound_args.values())
+                           knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook, *bound_args.values(),
+                           **({"xcd_metadata": xcd_metadata} if xcd_metadata is not None else {}))
             else:
                 kernel.run(grid_0, grid_1, grid_2, stream, kernel.function, kernel.packed_metadata, launch_metadata,
-                           kernel.launch_enter_hook, kernel.launch_exit_hook, *non_constexpr_vals)
+                           kernel.launch_enter_hook, kernel.launch_exit_hook, *non_constexpr_vals,
+                           **({"xcd_metadata": xcd_metadata} if xcd_metadata is not None else {}))
 
         return kernel
 
