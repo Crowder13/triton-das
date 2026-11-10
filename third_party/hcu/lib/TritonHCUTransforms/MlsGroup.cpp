@@ -180,6 +180,19 @@ auto getMlsInsnGroupAttrMap = []() -> const MlsInsnGroupMap & {
       }
     },
 
+    {{64, 64, false, 16, MlsElemBitTyKind::None, MlsInterleaveKind::Interleave2, 2},
+      {{64, 16, ROCDL::hcu_matrix_load_64X16_b16::getOperationName(), {0, 1024, 2048, 3072, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+        {32, 16, ROCDL::hcu_ds_read_matrix_format::getOperationName(),
+                MLS_DS_FLAGS_PACK(2, 2, 1, 1), {0, 1024, 2048, 3072, 4096, 5120, 6144, 7168, 0, 0, 0, 0, 0, 0, 0, 0}}
+      }
+    },
+    {{64, 64, true, 16, MlsElemBitTyKind::None, MlsInterleaveKind::Interleave2, 2},
+      {{16, 64, ROCDL::hcu_matrix_load_64X16_b16::getOperationName(), {0, 1024, 2048, 3072, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+        {32, 16, ROCDL::hcu_ds_read_matrix_trans_format::getOperationName(),
+                MLS_DS_FLAGS_PACK(2, 1, 2, 1), {0, 32, 4096, 4128, 2048, 2080, 6144, 6176, 0, 0, 0, 0, 0, 0, 0, 0}}
+      }
+    },
+
     // b8:
     // matrix_load_64x16_b8: AT/BN(transpose = 1), interleave 0,  mnk required elems tile: [16, 16, 64] -> load tile: [16, 16, 64] -> lds tile [16, 16, 64]
     {{16, 64, true, 8, MlsElemBitTyKind::None, MlsInterleaveKind::InterleaveNone, 2},
@@ -419,6 +432,7 @@ FailureOr<MlsInsn> MlsInsn::selectOrGetMlsInsn(unsigned nonKTile,
   oAttr.elemBitTyKind = elemBitTyKind;
   oAttr.interleaveKind = altKind;
   oAttr.mlsVersion = mlsVersion;
+  oAttr.msInsn = {};
   assert(oAttr.interleaveKind == static_cast<MlsInterleaveKind>(MLS_DS_FLAGS_GET_ALT2(iAttr.dsInfo.flags)));
 
   if (opIdx == 0) {
@@ -460,5 +474,60 @@ FailureOr<MlsInsn> MlsInsn::selectOrGetMlsInsn(unsigned nonKTile,
   return MlsInsn(oAttr);
 }
 
+namespace {
+struct MatrixStoreTileInfo {
+  std::array<unsigned, 2> tile;
+  StringLiteral insn;
+};
+
+constexpr std::array<MatrixStoreTileInfo, 2> matrixStoreTileTable = {{
+    {{16, 32}, "rocdl.matrix.store.32x16.b16"},
+    {{32, 32}, "rocdl.matrix.store.32x32.b16"},
+}};
+} // namespace
+
+FailureOr<MlsInsn> MlsInsn::selectOrGetMatrixStoreInsn(
+    unsigned mTile, unsigned nTile, unsigned elemBitWidth,
+    unsigned mlsVersion, MlsInterleaveKind interleaveKind, bool transpose) {
+  if (interleaveKind != MlsInterleaveKind::Interleave2 ||
+      elemBitWidth != 16 || !transpose ||
+      (mlsVersion != 2 && mlsVersion != 3))
+    return failure();
+
+  auto it = llvm::find_if(matrixStoreTileTable, [&](const auto &entry) {
+    return entry.tile == std::array<unsigned, 2>{mTile, nTile};
+  });
+  if (it == matrixStoreTileTable.end())
+    return failure();
+
+  MlsInsnAttr attr{};
+  attr.opIdx = 0;
+  attr.mlsTile = {mTile, nTile};
+  attr.kMajor = transpose;
+  attr.elemBitWidth = elemBitWidth;
+  attr.elemBitTyKind = MlsElemBitTyKind::None;
+  attr.interleaveKind = interleaveKind;
+  attr.mlsVersion = mlsVersion;
+  attr.msInsn.instrShape = attr.mlsTile;
+  attr.msInsn.instrsPerWarp = {1, 1};
+  attr.msInsn.instrOrder = transpose ? std::array<unsigned, 2>{1, 0}
+                                     : std::array<unsigned, 2>{0, 1};
+  attr.msInsn.insn = it->insn;
+  return MlsInsn(attr);
+}
+
+SmallVector<std::array<unsigned, 2>>
+MlsInsn::getMatrixStoreTileCandidates(
+    unsigned elemBitWidth, unsigned mlsVersion,
+    MlsInterleaveKind interleaveKind, bool transpose) {
+  SmallVector<std::array<unsigned, 2>> candidates;
+  for (const auto &entry : matrixStoreTileTable) {
+    if (succeeded(selectOrGetMatrixStoreInsn(
+            entry.tile[0], entry.tile[1], elemBitWidth, mlsVersion,
+            interleaveKind, transpose)))
+      candidates.push_back(entry.tile);
+  }
+  return candidates;
+}
 
 } // namespace mlir::triton::HCU

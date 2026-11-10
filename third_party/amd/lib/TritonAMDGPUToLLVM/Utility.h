@@ -36,16 +36,20 @@ enum class MemoryOp { Load, Store };
 
 Value shuffleXor(Location loc, RewriterBase &rewriter, Value val, int i,
                  mlir::triton::amdgpu::ISAFamily isaFamily =
-                     mlir::triton::amdgpu::ISAFamily::Unknown);
+                     mlir::triton::amdgpu::ISAFamily::Unknown,
+                 StringRef arch = {});
 Value shuffleUp(Location loc, RewriterBase &rewriter, Value val, int i,
                 mlir::triton::amdgpu::ISAFamily isaFamily =
-                    mlir::triton::amdgpu::ISAFamily::Unknown);
+                    mlir::triton::amdgpu::ISAFamily::Unknown,
+                StringRef arch = {});
 Value shuffleIdx(Location loc, RewriterBase &rewriter, Value val, int i,
                  mlir::triton::amdgpu::ISAFamily isaFamily =
-                     mlir::triton::amdgpu::ISAFamily::Unknown);
+                     mlir::triton::amdgpu::ISAFamily::Unknown,
+                 StringRef arch = {});
 Value shuffleIdx(Location loc, RewriterBase &rewriter, Value val, Value i,
                  mlir::triton::amdgpu::ISAFamily isaFamily =
-                     mlir::triton::amdgpu::ISAFamily::Unknown);
+                     mlir::triton::amdgpu::ISAFamily::Unknown,
+                 StringRef arch = {});
 
 Value permute(Location loc, RewriterBase &rewriter, Value a, Value b,
               Value selector);

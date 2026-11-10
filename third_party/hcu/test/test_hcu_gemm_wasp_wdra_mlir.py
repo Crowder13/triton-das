@@ -5,7 +5,7 @@ import os
 import pytest
 
 TRITON_ROOT = os.path.realpath(os.path.join(os.path.dirname(__file__), "../../.."))
-INPUTS = os.path.join(TRITON_ROOT, "test/TritonGPU/amd/Inputs")
+INPUTS = os.path.join(TRITON_ROOT, "test/TritonGPU/hcu/Inputs")
 
 
 def _read(name: str) -> str:

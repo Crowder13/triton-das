@@ -641,6 +641,10 @@ void init_triton_ir(py::module_ &m) {
              llvm::StringRef opName = self.getName().getStringRef();
              return opName.str();
            })
+      .def("has_attr",
+           [](Operation &self, const std::string &name) {
+             return self.hasAttr(name);
+           })
       .def("get_num_operands", &Operation::getNumOperands)
       .def("get_operand", &Operation::getOperand)
       .def("get_num_results", &Operation::getNumResults)
@@ -662,6 +666,16 @@ void init_triton_ir(py::module_ &m) {
              if (!ret)
                return py::none();
              return py::int_(ret.getInt());
+           })
+      .def("get_dense_i32_array_attr",
+           [](Operation &self, const std::string &name) -> py::object {
+             auto ret = self.getAttrOfType<DenseI32ArrayAttr>(name);
+             if (!ret)
+               return py::none();
+             py::list values;
+             for (int32_t value : ret.asArrayRef())
+               values.append(value);
+             return values;
            })
       .def("get_constant_value",
            [](Operation &self) -> py::object {
@@ -922,6 +936,11 @@ void init_triton_ir(py::module_ &m) {
       .def("get_int32_attr",
            [](TritonOpBuilder &self, int32_t value) {
              return self.getBuilder().getI32IntegerAttr(value);
+           })
+      .def("get_dense_i32_array_attr",
+           [](TritonOpBuilder &self,
+              const std::vector<int32_t> &values) -> Attribute {
+             return self.getBuilder().getDenseI32ArrayAttr(values);
            })
       .def("get_string_attr",
            [](TritonOpBuilder &self, std::string value) -> Attribute {
@@ -1593,6 +1612,18 @@ void init_triton_ir(py::module_ &m) {
                                         tensorShape),
                  indices, boundaryCheck, cacheModifier, evictionPolicy,
                  isVolatile);
+           })
+      .def("create_matrix_store",
+           [](TritonOpBuilder &self, Value &base, Value &value,
+              std::vector<Value> &shape, std::vector<Value> &strides,
+              std::vector<int32_t> &tensorShape, std::vector<Value> &indices,
+              std::vector<int32_t> &boundaryCheck,
+              CacheModifier cacheModifier, EvictionPolicy evictionPolicy) {
+             self.create<MatrixStoreOp>(
+                 base, value, shape, strides,
+                 DenseI32ArrayAttr::get(self.getBuilder().getContext(),
+                                        tensorShape),
+                 indices, boundaryCheck, cacheModifier, evictionPolicy);
            })
       .def(
           "create_masked_load",

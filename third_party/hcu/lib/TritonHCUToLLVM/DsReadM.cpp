@@ -1,4 +1,5 @@
 #include "PatternTritonGPUOpToLLVM.h"
+#include "TritonHCU/DsReadMLayout.h"
 #include "TritonHCU/MlsGroup.h"
 #include "mlir/Conversion/LLVMCommon/Pattern.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
@@ -17,7 +18,7 @@ using namespace mlir::triton::HCU;
 
 namespace {
 
-enum class DsReadMKind { B16, B8 };
+enum class DsReadMKind { B32, B16, B8 };
 
 struct DsReadMPlan {
   DsReadMKind kind;
@@ -26,37 +27,70 @@ struct DsReadMPlan {
   int64_t maxPhase;
   unsigned warpsN;
   unsigned nPanels;
-  unsigned kTiles; // b16: BK/16; b8: BK/32
+  unsigned kTiles; // b32: BK/8; b16: BK/16; b8: BK/32
+  int64_t ldsBk = 0;
+  int64_t ldsBn = 0;
+  bool panelMajor = false;
 };
 
-std::optional<unsigned> getDsReadMBitWidth(Type srcElemTy, Type dstElemTy) {
+struct DsReadMPanelViewPlan {
+  int64_t ldsBk;
+  int64_t ldsBn;
+};
+
+DsReadMKind dsReadMKind(const DsReadMLayoutSpec &spec) {
+  switch (spec.elementBitWidth) {
+  case 32:
+    return DsReadMKind::B32;
+  case 8:
+    return DsReadMKind::B8;
+  default:
+    return DsReadMKind::B16;
+  }
+}
+
+std::optional<DsReadMLayoutSpec>
+getDsReadMLayoutSpecForTypes(Type srcElemTy, Type dstElemTy) {
   if (!srcElemTy.isIntOrFloat() || !dstElemTy.isIntOrFloat())
     return std::nullopt;
 
   unsigned srcBits = srcElemTy.getIntOrFloatBitWidth();
   unsigned dstBits = dstElemTy.getIntOrFloatBitWidth();
-  if (srcBits != dstBits || (srcBits != 8 && srcBits != 16))
+  if (srcBits != dstBits)
     return std::nullopt;
-  return srcBits;
+  return getDsReadMLayoutSpec(srcBits);
 }
 
 // TODO: ds_read_m may not strictly require maxPhase to match this
-int64_t getExpectedMaxPhase(unsigned elemBits, int64_t bn) {
-  return elemBits == 8 ? std::min<int64_t>(4, bn / 16) : 2;
-}
-
 bool hasExpectedSharedLayout(SwizzledSharedEncodingAttr sharedEnc,
-                             unsigned elemBits, int64_t bn) {
+                             const DsReadMLayoutSpec &spec, int64_t bn) {
   if (!sharedEnc || sharedEnc.getOrder().size() != 2 ||
       sharedEnc.getOrder()[0] != 1 || sharedEnc.getOrder()[1] != 0)
     return false;
 
-  if (elemBits == 16)
-    return sharedEnc.getVec() == 8 && sharedEnc.getPerPhase() == 2 &&
-           sharedEnc.getMaxPhase() == getExpectedMaxPhase(elemBits, bn);
+  return sharedEnc.getVec() == spec.vec &&
+         sharedEnc.getPerPhase() == spec.perPhase &&
+         sharedEnc.getMaxPhase() == getDsReadMFlatMaxPhase(spec, bn);
+}
 
-  return sharedEnc.getVec() == 16 && sharedEnc.getPerPhase() == 1 &&
-         sharedEnc.getMaxPhase() == getExpectedMaxPhase(elemBits, bn);
+std::optional<DsReadMPanelViewPlan>
+buildDsReadMPanelViewPlan(MemDescType viewTy, unsigned elementBitWidth,
+                          unsigned kPerTile) {
+  auto panelEncoding =
+      dyn_cast<SharedLinearEncodingAttr>(viewTy.getEncoding());
+  ArrayRef<int64_t> viewShape = viewTy.getShape();
+  ArrayRef<int64_t> allocShape = viewTy.getAllocShape();
+  if (!panelEncoding || viewShape.size() != 2 || allocShape.size() < 2)
+    return std::nullopt;
+
+  ArrayRef<int64_t> panelShape = allocShape.take_back(2);
+  if (!isDsReadMPanelEncoding(panelEncoding, panelShape[0], panelShape[1],
+                              elementBitWidth) ||
+      viewShape[1] != panelShape[1] || viewShape[0] > panelShape[0] ||
+      viewShape[0] % kPerTile != 0)
+    return std::nullopt;
+
+  return DsReadMPanelViewPlan{panelShape[0], 32};
 }
 
 std::optional<DsReadMPlan> canUseDsReadM(LocalLoadOp op) {
@@ -76,23 +110,31 @@ std::optional<DsReadMPlan> canUseDsReadM(LocalLoadOp op) {
       dotEnc.getOpIdx() != 1)
     return std::nullopt;
 
-  auto bitWidth =
-      getDsReadMBitWidth(srcTy.getElementType(), dstTy.getElementType());
+  auto spec = getDsReadMLayoutSpecForTypes(srcTy.getElementType(),
+                                            dstTy.getElementType());
+  if (!spec)
+    return std::nullopt;
+  unsigned kPerTile = spec->kPerTile;
+  unsigned kWidth = spec->kWidth;
+  std::optional<DsReadMPanelViewPlan> panelViewPlan =
+      buildDsReadMPanelViewPlan(srcTy, spec->elementBitWidth, kPerTile);
+  bool panelMajor =
+      spec->elementBitWidth != 32 && panelViewPlan.has_value();
   auto sharedEnc = dyn_cast<SwizzledSharedEncodingAttr>(srcTy.getEncoding());
   // Dense N-major B[BK, BN] only; affine/sliced LDS needs a separate vaddr path.
-  if (!bitWidth ||
-      LLVM::SharedMemoryObject::isAffineSharedMemoryAccess(srcTy))
+  if (LLVM::SharedMemoryObject::isAffineSharedMemoryAccess(srcTy) &&
+      !panelMajor)
     return std::nullopt;
 
   // b16: ds_read_m32x16 covers K=16; b8: ds_read_m32x32 covers K=32.
   int64_t bk = dstTy.getShape()[0], bn = dstTy.getShape()[1];
-  unsigned kPerTile = *bitWidth == 8 ? 32 : 16;
-  unsigned kWidth = *bitWidth == 8 ? 8 : 4;
-  if (bn < 32 || bn % 32 || bk < kPerTile || bk % kPerTile ||
-      !hasExpectedSharedLayout(sharedEnc, *bitWidth, bn))
+  if (!isDsReadMTileShape(bk, bn, *spec) ||
+      (!panelMajor && !hasExpectedSharedLayout(sharedEnc, *spec, bn)))
     return std::nullopt;
 
-  auto mfmaEnc = cast<AMDMfmaEncodingAttr>(dotEnc.getParent());
+  auto mfmaEnc = dyn_cast<AMDMfmaEncodingAttr>(dotEnc.getParent());
+  if (!mfmaEnc)
+    return std::nullopt;
   auto instrShape = mfmaEnc.getInstrShape();
   auto warpsPerCTA = mfmaEnc.getWarpsPerCTA();
   auto tilesPerWarp = mfmaEnc.getTilesPerWarp();
@@ -105,13 +147,18 @@ std::optional<DsReadMPlan> canUseDsReadM(LocalLoadOp op) {
       tilesPerWarp[1] != 2 || warpsN == 0 || bn % (warpsN * 32))
     return std::nullopt;
 
-  return DsReadMPlan{*bitWidth == 8 ? DsReadMKind::B8 : DsReadMKind::B16,
-                     bk,
-                     bn,
-                     getExpectedMaxPhase(*bitWidth, bn),
-                     warpsN,
-                     static_cast<unsigned>(bn / (warpsN * 32)),
-                     static_cast<unsigned>(bk / kPerTile)};
+  DsReadMPlan plan{dsReadMKind(*spec),
+                   bk,
+                   bn,
+                   panelMajor ? spec->panelMaxPhase
+                              : getDsReadMFlatMaxPhase(*spec, bn),
+                   warpsN,
+                   static_cast<unsigned>(bn / (warpsN * 32)),
+                   static_cast<unsigned>(bk / kPerTile)};
+  plan.panelMajor = panelMajor;
+  plan.ldsBk = panelMajor ? panelViewPlan->ldsBk : bk;
+  plan.ldsBn = panelMajor ? panelViewPlan->ldsBn : bn;
+  return plan;
 }
 
 Value createDsReadM32x16B16(Location loc, RewriterBase &rewriter,
@@ -130,6 +177,14 @@ Value createDsReadM32x32B8(Location loc, RewriterBase &rewriter,
   return call.getResult(0);
 }
 
+Value createDsReadM32x8B32(Location loc, RewriterBase &rewriter,
+                           Type resultType, Value addr, Value offset) {
+  auto call = LLVM::createLLVMIntrinsicCallOp(rewriter, loc,
+                                              "llvm.hcu.ds.read.m32x8.b32",
+                                              {resultType}, {addr, offset});
+  return call.getResult(0);
+}
+
 SmallVector<Value> unpackI32Regs(Location loc, Type elemTy,
                                  ArrayRef<Value> regs, TritonLLVMOpBuilder &b) {
   SmallVector<Value> elems;
@@ -141,6 +196,37 @@ SmallVector<Value> unpackI32Regs(Location loc, Type elemTy,
       elems.push_back(b.extract_element(elemTy, regVec, b.i32_val(i)));
   }
   return elems;
+}
+
+SmallVector<SmallVector<Value>>
+emitB32Reads(Location loc, RewriterBase &rewriter, TritonLLVMOpBuilder &b,
+             Type smemPtrTy, Type elemTy, Value smemBase, Value laneId,
+             Value warpId, const DsReadMPlan &plan) {
+  SmallVector<SmallVector<Value>> elemsByKTile;
+  Type i32Ty = rewriter.getI32Type();
+  Type vecTy = vec_ty(i32Ty, 4);
+
+  Value vaddrElem =
+      b.add(b.mul(b.lshr(laneId, b.i32_val(3)), b.i32_val(plan.bn)),
+            b.add(b.mul(warpId, b.i32_val(32)),
+                  b.mul(b.and_(laneId, b.i32_val(7)), b.i32_val(4))));
+  Value loadAddress = b.gep(smemPtrTy, elemTy, smemBase, vaddrElem);
+
+  for (unsigned nPanel = 0; nPanel < plan.nPanels; ++nPanel) {
+    for (unsigned kTile = 0; kTile < plan.kTiles; ++kTile) {
+      int64_t offsetBytes =
+          (static_cast<int64_t>(kTile) * 8 * plan.bn +
+           static_cast<int64_t>(nPanel) * plan.warpsN * 32) * 4;
+      Value dsValue = createDsReadM32x8B32(
+          loc, rewriter, vecTy, loadAddress, b.i32_val(offsetBytes));
+      SmallVector<Value> elems;
+      for (int i = 0; i < 4; ++i)
+        elems.push_back(b.bitcast(
+            b.extract_element(i32Ty, dsValue, b.i32_val(i)), elemTy));
+      elemsByKTile.push_back(std::move(elems));
+    }
+  }
+  return elemsByKTile;
 }
 
 // Emit ds_read_m32x16_b16 for each (nPanel, kTile).
@@ -170,6 +256,32 @@ emitB16Reads(Location loc, RewriterBase &rewriter, TritonLLVMOpBuilder &b,
   Type vecTy = vec_ty(elemTy, 8);
 
   Value colInQuad = b.and_(laneId, b.i32_val(3)); // c = lane & 3
+  if (plan.panelMajor) {
+    Value kAddr = b.lshr(laneId, b.i32_val(2));
+    Value phase = b.and_(b.lshr(kAddr, b.i32_val(1)), b.i32_val(1));
+    Value nGroup = b.xor_(colInQuad, phase);
+    Value vaddrElem =
+        b.add(b.add(b.mul(kAddr, b.i32_val(plan.ldsBn)),
+                    b.mul(nGroup, b.i32_val(8))),
+              b.mul(warpId, b.i32_val(plan.ldsBk * plan.ldsBn)));
+    Value loadAddress = b.gep(smemPtrTy, elemTy, smemBase, vaddrElem);
+    for (unsigned nPanel = 0; nPanel < plan.nPanels; ++nPanel) {
+      for (unsigned kTile = 0; kTile < plan.kTiles; ++kTile) {
+        int64_t offsetBytes =
+            (static_cast<int64_t>(kTile) * 16 * plan.ldsBn +
+             static_cast<int64_t>(nPanel) * plan.warpsN * plan.ldsBk *
+                 plan.ldsBn) * 2;
+        Value dsValue = createDsReadM32x16B16(
+            loc, rewriter, vecTy, loadAddress, b.i32_val(offsetBytes));
+        SmallVector<Value> elems;
+        for (int i = 0; i < 8; ++i)
+          elems.push_back(b.extract_element(elemTy, dsValue, b.i32_val(i)));
+        elemsByKTile.push_back(elems);
+      }
+    }
+    return elemsByKTile;
+  }
+
   for (unsigned nPanel = 0; nPanel < plan.nPanels; ++nPanel) {
     for (unsigned kTile = 0; kTile < plan.kTiles; ++kTile) {
       // k_addr = (lane >> 2) + kTile * 16
@@ -186,8 +298,7 @@ emitB16Reads(Location loc, RewriterBase &rewriter, TritonLLVMOpBuilder &b,
       Value vaddrElem =
           b.add(b.mul(kAddr, b.i32_val(plan.bn)), b.mul(nGroup, b.i32_val(8)));
 
-      Value loadAddress = b.gep(smemPtrTy, elemTy, smemBase, vaddrElem,
-                                LLVM::GEPNoWrapFlags::inbounds);
+      Value loadAddress = b.gep(smemPtrTy, elemTy, smemBase, vaddrElem);
       Value dsValue = createDsReadM32x16B16(loc, rewriter, vecTy, loadAddress,
                                             b.i32_val(0));
 
@@ -228,6 +339,40 @@ emitB8Reads(Location loc, RewriterBase &rewriter, TritonLLVMOpBuilder &b,
   SmallVector<SmallVector<Value>> elemsByPanel;
   Value colInPair = b.and_(laneId, b.i32_val(1)); // c = lane & 1
   Type vecTy = vec_ty(rewriter.getI32Type(), 4);
+  if (plan.panelMajor) {
+    Value kAddr = b.lshr(laneId, b.i32_val(1));
+    Value phase = b.and_(kAddr, b.i32_val(1));
+    Value nGroup = b.xor_(colInPair, phase);
+    for (unsigned nPanel = 0; nPanel < plan.nPanels; ++nPanel) {
+      Value panelId = b.add(warpId, b.i32_val(nPanel * plan.warpsN));
+      Value panelK = b.and_(panelId, b.i32_val(3));
+      Value physicalK = b.xor_(kAddr, panelK);
+      Value vaddrElem =
+          b.add(b.add(b.mul(physicalK, b.i32_val(plan.ldsBn)),
+                      b.mul(nGroup, b.i32_val(16))),
+                b.mul(warpId, b.i32_val(plan.ldsBk * plan.ldsBn)));
+      Value loadAddress = b.gep(smemPtrTy, elemTy, smemBase, vaddrElem);
+      for (unsigned kTile = 0; kTile < plan.kTiles; ++kTile) {
+        int64_t offsetBytes =
+            static_cast<int64_t>(kTile) * 32 * plan.ldsBn +
+            static_cast<int64_t>(nPanel) * plan.warpsN * plan.ldsBk *
+                plan.ldsBn;
+        Value dsValue = createDsReadM32x32B8(
+            loc, rewriter, vecTy, loadAddress, b.i32_val(offsetBytes));
+        SmallVector<Value> regs;
+        for (int i = 0; i < 4; ++i)
+          regs.push_back(
+              b.extract_element(rewriter.getI32Type(), dsValue, b.i32_val(i)));
+        ArrayRef<Value> regRef(regs);
+        elemsByPanel.push_back(
+            unpackI32Regs(loc, elemTy, regRef.take_front(2), b));
+        elemsByPanel.push_back(
+            unpackI32Regs(loc, elemTy, regRef.drop_front(2), b));
+      }
+    }
+    return elemsByPanel;
+  }
+
   for (unsigned nPanel = 0; nPanel < plan.nPanels; ++nPanel) {
     for (unsigned kTile = 0; kTile < plan.kTiles; ++kTile) {
       // k_addr = (lane >> 1) + kTile * 32
@@ -244,8 +389,7 @@ emitB8Reads(Location loc, RewriterBase &rewriter, TritonLLVMOpBuilder &b,
       Value vaddrElem = b.add(b.mul(kAddr, b.i32_val(plan.bn)),
                               b.mul(nGroup, b.i32_val(16)));
 
-      Value loadAddress = b.gep(smemPtrTy, elemTy, smemBase, vaddrElem,
-                                LLVM::GEPNoWrapFlags::inbounds);
+      Value loadAddress = b.gep(smemPtrTy, elemTy, smemBase, vaddrElem);
       Value dsValue = createDsReadM32x32B8(loc, rewriter, vecTy, loadAddress,
                                            b.i32_val(0));
 
@@ -269,7 +413,7 @@ SmallVector<Value>
 packDsReadMFragments(const SmallVector<SmallVector<Value>> &elemsByKTile,
                      const DsReadMPlan &plan) {
   SmallVector<Value> outVals;
-  outVals.reserve(static_cast<size_t>(plan.bk) * plan.nPanels);
+  outVals.reserve(static_cast<size_t>(plan.bk) / 2 * plan.nPanels);
 
   if (plan.kind == DsReadMKind::B16) {
     // Triton's B dot operand struct is ordered by N-rep then K-rep.
@@ -279,6 +423,20 @@ packDsReadMFragments(const SmallVector<SmallVector<Value>> &elemsByKTile,
           for (int k = 0; k < 4; ++k)
             outVals.push_back(
                 elemsByKTile[nPanel * plan.kTiles + kTile][nRep * 4 + k]);
+    return outVals;
+  }
+
+  if (plan.kind == DsReadMKind::B32) {
+    for (unsigned nPanel = 0; nPanel < plan.nPanels; ++nPanel) {
+      for (int nRep = 0; nRep < 2; ++nRep) {
+        for (unsigned kTile = 0; kTile < plan.kTiles; ++kTile) {
+          const SmallVector<Value> &frag =
+              elemsByKTile[nPanel * plan.kTiles + kTile];
+          outVals.push_back(frag[nRep * 2]);
+          outVals.push_back(frag[nRep * 2 + 1]);
+        }
+      }
+    }
     return outVals;
   }
 
@@ -325,7 +483,10 @@ struct HCUDsReadMConversion : public ConvertOpToLLVMPattern<LocalLoadOp> {
     Type smemPtrTy = ptr_ty(rewriter.getContext(), 3);
 
     SmallVector<SmallVector<Value>> elemsByKTile =
-        plan->kind == DsReadMKind::B16
+        plan->kind == DsReadMKind::B32
+            ? emitB32Reads(loc, rewriter, b, smemPtrTy, elemTy,
+                           smemObj.getBase(), laneId, warpN, *plan)
+            : plan->kind == DsReadMKind::B16
             ? emitB16Reads(loc, rewriter, b, smemPtrTy, elemTy,
                            smemObj.getBase(), laneId, warpN, *plan)
             : emitB8Reads(loc, rewriter, b, smemPtrTy, elemTy,

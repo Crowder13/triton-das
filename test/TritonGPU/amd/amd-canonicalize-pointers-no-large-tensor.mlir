@@ -19,6 +19,33 @@ module attributes {"ttg.num-warps" = 4 : i32} {
 // CHECK: %[[ADDPTR:.*]] = tt.addptr
 // CHECK:                = tt.load %[[ADDPTR]]
 
+// -----
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx946", "ttg.threads-per-warp" = 64 : i32} {
+  // CHECK-LABEL: tt.func @warp_specialize_pointer_captures
+  // CHECK-NOT: builtin.unrealized_conversion_cast
+  // CHECK: tt.return
+  tt.func @warp_specialize_pointer_captures(%input: !tt.ptr<f32> {tt.pointer_range = 32 : i32}, %output: !tt.ptr<f32> {tt.pointer_range = 32 : i32}, %offset: i32) {
+    ttg.warp_specialize(%input, %output, %offset)
+    default {
+      ttg.warp_yield
+    }
+    partition0(%input_capture: !tt.ptr<f32>, %output_capture: !tt.ptr<f32>, %offset_capture: i32) num_warps(4) {
+      %input_ptr = tt.addptr %input_capture, %offset_capture : !tt.ptr<f32>, i32
+      %value = tt.load %input_ptr : !tt.ptr<f32>
+      tt.store %output_capture, %value : !tt.ptr<f32>
+      ttg.warp_return
+    }
+    partition1(%input_capture: !tt.ptr<f32>, %output_capture: !tt.ptr<f32>, %offset_capture: i32) num_warps(4) {
+      %output_ptr = tt.addptr %output_capture, %offset_capture : !tt.ptr<f32>, i32
+      %value = tt.load %input_capture : !tt.ptr<f32>
+      tt.store %output_ptr, %value : !tt.ptr<f32>
+      ttg.warp_return
+    } : (!tt.ptr<f32>, !tt.ptr<f32>, i32) -> ()
+    tt.return
+  }
+}
+
 // ---
 // Verify that a scalar select no longer crashes
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "hip:gfx942", "ttg.threads-per-warp" = 64 : i32} {

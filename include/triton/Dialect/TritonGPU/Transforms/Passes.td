@@ -391,12 +391,6 @@ def TritonGPUAutomaticWarpSpecializationHCU : Pass<"tritongpu-automatic-warp-spe
     Option<"wdraEnabled", "wdra-enabled",
            "bool", /*default*/"false",
            "flag to indicate wdra is enabled">,
-    Option<"waspNumLoadWarps", "wasp-num-load-warps",
-           "int32_t", /*default*/"4",
-           "total num of warps for load when wasp is enabled">,
-    Option<"waspNumMmaWarps", "wasp-num-mma-warps",
-           "int32_t", /*default*/"8",
-           "total num of warps for mma when wasp is enabled">,
   ];
 }
 
@@ -446,11 +440,7 @@ def TritonGPUOptimizePartitionWarpsHCU : Pass<"tritongpu-optimize-partition-warp
 
   let options = [
     Option<"wdraEnabled", "wdra-enabled", "bool", /*default*/"false",
-           "flag to indicate wdra is enabled">,
-    Option<"waspNumLoadWarps", "wasp-num-load-warps", "int32_t", /*default*/"4",
-           "total num of warps for load when wasp is enabled">,
-    Option<"waspNumMmaWarps", "wasp-num-mma-warps", "int32_t", /*default*/"8",
-           "total num of warps for mma when wasp is enabled">
+           "flag to indicate wdra is enabled">
   ];
 
 }
@@ -482,10 +472,6 @@ def TritonGPULoadMMASpecializationHCU : Pass<"tritongpu-load-mma-specialization-
            "number of pipeline stages">,
     Option<"wdraEnabled", "wdra-enabled", "bool", /*default*/"false",
            "flag to indicate wdra is enabled">,
-    Option<"waspNumLoadWarps", "wasp-num-load-warps", "int32_t", /*default*/"4",
-           "total num of warps for load when wasp is enabled">,
-    Option<"waspNumMmaWarps", "wasp-num-mma-warps", "int32_t", /*default*/"8",
-           "total num of warps for mma when wasp is enabled">,
   ];
 }
 

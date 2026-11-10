@@ -51,23 +51,6 @@ LogicalResult verifyPartitionAttrs(Operation *op) {
              << kWarpSpecializeAttrName
              << " which is expected only on `scf.for` or `scf.while` ops";
     }
-
-    Operation *failedOp = nullptr;
-    op->walk([&](Operation *childOp) {
-      if (isa<ub::PoisonOp>(childOp))
-        return WalkResult::advance();
-      if (!childOp->hasAttr(kPartitionAttrName)) {
-        failedOp = childOp;
-        return WalkResult::interrupt();
-      }
-      return WalkResult::advance();
-    });
-    if (failedOp) {
-      return failedOp->emitOpError("does not have expected attribute ")
-             << kPartitionAttrName
-             << " which is expected on all child ops of an op with attribute `"
-             << kWarpSpecializeAttrName << "`";
-    }
   }
 
   if (auto partitionAttr = op->getAttr(kPartitionAttrName)) {
@@ -85,34 +68,6 @@ LogicalResult verifyPartitionAttrs(Operation *op) {
     for (Attribute attr : arrayAttr) {
       if (failed(verifyPartitionIdsAttr(op, kPartitionOutputsAttrName, attr))) {
         return failure();
-      }
-    }
-  }
-
-  if (op->hasAttr(kPartitionAttrName) && op->getNumRegions() != 0) {
-    SetVector<int> expectedIds;
-    for (Region &region : op->getRegions()) {
-      for (Block &block : region.getBlocks()) {
-        for (Operation &childOp : block.getOperations()) {
-          if (isa<scf::YieldOp, ub::PoisonOp>(childOp))
-            continue;
-          if (!childOp.hasAttr(kPartitionAttrName)) {
-            return childOp.emitOpError("does not have expected attribute ")
-                   << kPartitionAttrName
-                   << " which is expected for ops whose parent has partitions";
-          }
-          auto ids = getPartitionIds(&childOp);
-          expectedIds.insert(ids.begin(), ids.end());
-        }
-      }
-    }
-
-    auto partitionIds = getPartitionIds(op);
-    for (auto id : expectedIds) {
-      if (!partitionIds.contains(id)) {
-        return op->emitOpError("partition ids in attr ")
-               << kPartitionAttrName
-               << " does not contain partition ids of all child ops";
       }
     }
   }
@@ -371,7 +326,10 @@ Partition *WarpSchedule::getPartition(Operation *op) {
   if (!hasPartition(op))
     return nullptr;
   auto ids = getPartitionIds(op);
-  assert(ids.size() == 1 && "Expected a uniquely assigned partition");
+  // Empty and multi-id attrs are not a unique assignment. Callers that walk
+  // parents treat nullptr as "keep looking".
+  if (ids.size() != 1)
+    return nullptr;
   return PartitionSet::getPartition(ids[0]);
 }
 
@@ -379,11 +337,14 @@ const Partition *WarpSchedule::getPartition(Operation *op) const {
   if (!hasPartition(op))
     return nullptr;
   auto ids = getPartitionIds(op);
-  assert(ids.size() == 1 && "Expected a uniquely assigned partition");
+  if (ids.size() != 1)
+    return nullptr;
   return partitions[ids[0]].get();
 }
 
-bool WarpSchedule::isScheduled(Operation *op) const { return hasPartition(op); }
+bool WarpSchedule::isScheduled(Operation *op) const {
+  return getPartition(op) != nullptr;
+}
 
 void WarpSchedule::insert(Partition *partition, Operation *op) {
   setPartition(op, partition);

@@ -49,8 +49,9 @@ class WDRATuner:
 
         # Kernel Specific（仅考虑 WASP + WDRA 模式）
         self.default_num_warps = 0
-        self.load_num_warps = config["wasp_num_load_warps"]
-        self.mma_num_warps = config["wasp_num_mma_warps"]
+        waves = tuple(config["wasp_partition_warps"])
+        self.load_num_warps = waves[0]
+        self.mma_num_warps = waves[-1]
         self.waves_per_tg = self.default_num_warps + self.load_num_warps + self.mma_num_warps
         self.waves_per_eu = int(self.waves_per_tg / self.eus_per_cu)
         self.vgpr_limit = int(self.total_num_vgpr / (self.waves_per_tg / self.eus_per_cu))
@@ -258,19 +259,21 @@ class WDRATuner:
         return partition_allocation
 
     def update_config(self, branch_allocation: Tuple[int, ...], mode: str):
-        if self.config.get("wasp_enabled", False) and self.config.get("wdra_enabled", False):
+        if self.config.get("wasp_wdra", False):
             partition_allocation = self.branch_allocation_to_partition_allocation(
                 mode, branch_allocation
             )
+            regs = list(self.config.get("wasp_partition_regs", ()))
             if "load" in partition_allocation:
-                self.config["wdra_num_load_regs"] = partition_allocation["load"]
+                regs[0] = partition_allocation["load"]
             if "mma_main" in partition_allocation:
-                self.config["wdra_num_mma_regs_main"] = partition_allocation["mma_main"]
+                regs[1] = partition_allocation["mma_main"]
             # 始终传 tail：单 mma 分支时固定为 0（不作为一路 wave 分支参与 validate_allocation）
             if self.num_mma_branches == 1:
-                self.config["wdra_num_mma_regs_tail"] = 0
+                regs = regs[:2]
             elif "mma_tail" in partition_allocation:
-                self.config["wdra_num_mma_regs_tail"] = partition_allocation["mma_tail"]
+                regs.append(partition_allocation["mma_tail"])
+            self.config["wasp_partition_regs"] = tuple(regs)
 
         with open(self.config_path, "w") as f:
             json.dump(self.config, f)
@@ -372,10 +375,11 @@ class WDRATuner:
         mode = "local-wave"
 
         probe_config = dict(self.config)
-        probe_config["wdra_num_load_regs"] = test_values["load"]
-        probe_config["wdra_num_mma_regs_main"] = test_values["mma_main"]
-        probe_config["wdra_num_mma_regs_tail"] = (
-            0 if self.num_mma_branches == 1 else test_values["mma_tail"]
+        probe_config["wasp_partition_regs"] = (
+            (test_values["load"], test_values["mma_main"])
+            if self.num_mma_branches == 1
+            else (test_values["load"], test_values["mma_main"],
+                  test_values["mma_tail"])
         )
 
         with open(self.config_path, "w") as f:
@@ -637,7 +641,7 @@ def _tune_one_config(
         "status_line": "",
     }
 
-    if not (config.get("wasp_enabled", False) and config.get("wdra_enabled", False)):
+    if not config.get("wasp_wdra", False):
         result["skip"] = True
         result["ok"] = True
         result["status_line"] = f"config {config_idx}/{n}: skipped"
@@ -647,8 +651,9 @@ def _tune_one_config(
             lf.write(f"config: {json.dumps(config, ensure_ascii=False, indent=2)}\n")
         return result
 
-    wasp_load = config.get("wasp_num_load_warps")
-    wasp_mma = config.get("wasp_num_mma_warps")
+    waves = tuple(config.get("wasp_partition_warps", ()))
+    wasp_load = waves[0] if waves else None
+    wasp_mma = waves[-1] if waves else None
     if wasp_load != 4 or wasp_mma not in (4, 8):
         result["skip"] = True
         result["ok"] = True
@@ -657,7 +662,7 @@ def _tune_one_config(
             lf.write(f"config {config_idx}/{n}: skipped\n")
             lf.write(
                 "reason: unsupported WASP wave config "
-                f"(wasp_num_load_warps={wasp_load}, wasp_num_mma_warps={wasp_mma})\n"
+                f"(wasp_partition_warps={waves})\n"
             )
             lf.write(f"config: {json.dumps(config, ensure_ascii=False, indent=2)}\n")
         return result
@@ -826,10 +831,9 @@ if __name__ == "__main__":
             "BLOCK_SIZE_N": BN,
             "BLOCK_SIZE_K": BK,
             "GROUP_SIZE_M": GM,
-            "wasp_enabled": True,
-            "wdra_enabled": True,
-            "wasp_num_load_warps": 4,
-            "wasp_num_mma_warps": num_mma_warps,
+            "wasp_wdra": True,
+            "wasp_partition_warps": (4, 4) if num_mma_warps == 4 else (4, 4, 4),
+            "wasp_partition_regs": (88, 144) if num_mma_warps == 4 else (88, 144, 140),
         }
         for BM in [32, 64, 128]
         for BN in [32, 64, 128]

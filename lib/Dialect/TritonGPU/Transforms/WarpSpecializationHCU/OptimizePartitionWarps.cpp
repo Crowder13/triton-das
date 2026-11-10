@@ -6,13 +6,19 @@
 #include "triton/Conversion/TritonToTritonGPU/Passes.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h"
+#include "triton/Dialect/TritonGPU/Transforms/Utility.h"
+#include "TritonHCU/WaspSplitPlan.h"
+#include "third_party/amd/include/Dialect/TritonAMDGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "llvm/ADT/ScopeExit.h"
+#include <climits>
+#include <memory>
 
 using namespace mlir;
 using namespace triton;
 using namespace triton::gpu;
 namespace ttng = triton::nvidia_gpu;
+namespace tta = triton::amdgpu;
 
 //===----------------------------------------------------------------------===//
 // relayoutWarps
@@ -82,10 +88,61 @@ static void extractPartitionBody(OwningOpRef<ModuleOp> container,
   partition->takeBody(containerFunc.getBody());
 }
 
+static SmallVector<unsigned> resizeWarpsPerCTA(ArrayRef<unsigned> oldWarps,
+                                               unsigned newNumWarps,
+                                               unsigned growAxis) {
+  SmallVector<unsigned> warps(oldWarps);
+  unsigned numWarps = product(warps);
+  while (numWarps > newNumWarps) {
+    *llvm::max_element(warps) /= 2;
+    numWarps /= 2;
+  }
+  while (numWarps < newNumWarps) {
+    warps[growAxis] *= 2;
+    numWarps *= 2;
+  }
+  return warps;
+}
+
 // Reset the layouts of operations in a region and re-run layout assignment.
 static LogicalResult relayoutWarps(ModuleAxisInfoAnalysis &axisInfo,
                                    Region *partition, int prevNumWarps,
                                    int newNumWarps, RunPipelineFn runPipeline) {
+  bool hasMlsOperand = false;
+  partition->walk([&](LocalLoadOp load) {
+    hasMlsOperand |=
+        isa<HCUMlsSharedEncodingAttr>(load.getSrc().getType().getEncoding());
+  });
+  if (hasMlsOperand) {
+    AttrTypeReplacer replacer;
+    replacer.addReplacement([&](AMDMfmaEncodingAttr encoding) -> Attribute {
+      return AMDMfmaEncodingAttr::get(
+          encoding.getContext(), encoding.getVersion(),
+          resizeWarpsPerCTA(encoding.getWarpsPerCTA(), newNumWarps,
+                            /*growAxis=*/0),
+          encoding.getInstrShape(), encoding.getIsTransposed(),
+          encoding.getCGALayout(), encoding.getTilesPerWarp(),
+          encoding.getElementBitWidth(), encoding.getMmacLayout());
+    });
+    replacer.addReplacement([&](BlockedEncodingAttr encoding) -> Attribute {
+      return BlockedEncodingAttr::get(
+          encoding.getContext(), encoding.getSizePerThread(),
+          encoding.getThreadsPerWarp(),
+          resizeWarpsPerCTA(encoding.getWarpsPerCTA(), newNumWarps,
+                            /*growAxis=*/0),
+          encoding.getOrder(), encoding.getCGALayout());
+    });
+    for (Operation &op : partition->front())
+      replacer.recursivelyReplaceElementsIn(&op, /*replaceAttrs=*/true,
+                                            /*replaceLocs=*/false,
+                                            /*replaceTypes=*/true);
+    partition->walk([](arith::ConstantOp op) {
+      if (auto value = dyn_cast<DenseElementsAttr>(op.getValue()))
+        op.setValueAttr(value.reshape(cast<ShapedType>(op.getType())));
+    });
+    return success();
+  }
+
   OwningOpRef<ModuleOp> container =
       takeIntoFunction(axisInfo, partition, prevNumWarps);
 
@@ -150,12 +207,121 @@ static unsigned getTensorNumI32Regs(RankedTensorType ty) {
   return numElems * elSize / 32;
 }
 
+static bool regionIsLoadPartition(Region *region) {
+  bool hasProducer = false;
+  bool hasDot = false;
+  region->walk([&](Operation *op) {
+    if (isa<LoadOp, LocalStoreOp, tta::MatrixLoadToLocalOp>(op))
+      hasProducer = true;
+    if (isa<triton::DotOpInterface>(op))
+      hasDot = true;
+  });
+  return hasProducer && !hasDot;
+}
+
+static int regionMinTaskId(Region *region) {
+  int minId = INT_MAX;
+  region->walk([&](Operation *op) {
+    if (auto attr = op->getAttrOfType<DenseI32ArrayAttr>("async_task_id"))
+      for (int32_t taskId : attr.asArrayRef())
+        minId = std::min(minId, static_cast<int>(taskId));
+  });
+  return minId == INT_MAX ? 0 : minId;
+}
+
+static void reorderPartitionsLoadFirst(WarpSpecializeOp wsOp) {
+  auto regions = llvm::to_vector(wsOp.getPartitionRegions());
+  SmallVector<unsigned> order;
+  for (unsigned index = 0; index < regions.size(); ++index)
+    order.push_back(index);
+  llvm::stable_sort(order, [&](unsigned lhs, unsigned rhs) {
+    bool lhsLoad = regionIsLoadPartition(regions[lhs]);
+    bool rhsLoad = regionIsLoadPartition(regions[rhs]);
+    if (lhsLoad != rhsLoad)
+      return lhsLoad;
+    return regionMinTaskId(regions[lhs]) < regionMinTaskId(regions[rhs]);
+  });
+  SmallVector<std::unique_ptr<Region>> bodies;
+  for (Region *region : regions) {
+    bodies.push_back(std::make_unique<Region>());
+    bodies.back()->takeBody(*region);
+  }
+  SmallVector<int32_t> oldWarps(wsOp.getPartitionNumWarps());
+  SmallVector<int32_t> newWarps;
+  for (auto [index, source] : llvm::enumerate(order)) {
+    regions[index]->takeBody(*bodies[source]);
+    newWarps.push_back(oldWarps[source]);
+  }
+  wsOp.setPartitionNumWarps(newWarps);
+}
+
+static unsigned estimateProducerRegs(Region *partition, unsigned fallback) {
+  bool hasGlobalLoad = false;
+  bool hasBufferLoadLds = false;
+  bool hasRegisterLoad = false;
+  unsigned loadRegs = 0;
+  unsigned maxTensorRegs = 0;
+  partition->walk([&](Operation *op) {
+    if (isa<tta::MatrixLoadToLocalOp>(op))
+      hasGlobalLoad = true;
+    if (auto load = dyn_cast<tta::BufferLoadToLocalOp>(op)) {
+      hasGlobalLoad = true;
+      hasBufferLoadLds = true;
+      unsigned elements = getTotalElemsPerThread(load.getOffsets().getType());
+      unsigned bits = load.getDest().getType().getElementTypeBitWidth();
+      loadRegs += llvm::divideCeil(elements * bits, 32u);
+    }
+    for (Type type :
+         llvm::concat<Type>(op->getOperandTypes(), op->getResultTypes())) {
+      auto tensor = dyn_cast<RankedTensorType>(type);
+      if (!tensor || isa<PointerType>(tensor.getElementType()))
+        continue;
+      unsigned words = llvm::divideCeil(
+          getTotalElemsPerThread(tensor) * tensor.getElementTypeBitWidth(), 32u);
+      maxTensorRegs = std::max(maxTensorRegs, words);
+    }
+    if (isa<LoadOp, tta::BufferLoadOp>(op)) {
+      if (auto tensor = dyn_cast<RankedTensorType>(op->getResult(0).getType())) {
+        hasGlobalLoad = true;
+        hasRegisterLoad = true;
+        unsigned elements = getTotalElemsPerThread(tensor);
+        unsigned bits = isa<PointerType>(tensor.getElementType())
+                            ? 64
+                            : tensor.getElementTypeBitWidth();
+        loadRegs += llvm::divideCeil(elements * bits, 32u) + elements;
+      }
+    }
+  });
+  unsigned copies = hasBufferLoadLds && !hasRegisterLoad ? 1u : 2u;
+  return hasGlobalLoad
+             ? llvm::alignTo(24u + std::max(loadRegs, copies * maxTensorRegs), 4u)
+             : fallback;
+}
+
 static LogicalResult optimizePartitionNumWarps(ModuleAxisInfoAnalysis &axisInfo,
                                                WarpSpecializeOp wsOp,
                                                RunPipelineFn runPipeline,
-                                               bool wdraEnabled,
-                                               int waspNumLoadWarps,
-                                               int waspNumMmaWarps) {
+                                               ArrayRef<int32_t>
+                                                   requestedPartitionWarps,
+                                               bool wdraEnabled) {
+  ModuleOp mod = axisInfo.getModuleOp();
+  auto topology = triton::HCU::getWaspTopologyFromModule(mod);
+  if (!topology ||
+      wsOp.getPartitionNumWarps().size() != topology->numPartitions())
+    return wsOp.emitError()
+           << "WASP partition count does not match topology: got "
+           << wsOp.getPartitionNumWarps().size() << ", expected "
+           << (topology ? topology->numPartitions() : 0);
+  if (wdraEnabled && llvm::any_of(requestedPartitionWarps,
+                                 [](int count) { return count != 4; }))
+    return wsOp.emitError("HCU WDRA requires 4 waves per partition");
+  if (mod->hasAttr("hcu.wasp_explicit_partitions")) {
+    if (wsOp.getPartitionNumWarps() != requestedPartitionWarps)
+      return wsOp.emitError(
+          "WASP partition waves do not match wasp_partition_warps");
+  } else {
+    reorderPartitionsLoadFirst(wsOp);
+  }
   // Extremely rough estimate of the number of registers needed per partition.
   // For each partition, get the number of i32 registers used by the largest
   // tensor value.
@@ -195,18 +361,12 @@ static LogicalResult optimizePartitionNumWarps(ModuleAxisInfoAnalysis &axisInfo,
 
   SmallVector<int32_t> partitionNumWarps =
       llvm::to_vector(wsOp.getPartitionNumWarps());
-
-  if (wdraEnabled && waspNumMmaWarps > 4) {
-      partitionNumWarps[0] = 4; // mma main
-      partitionNumWarps[1] = 4; // load
-      partitionNumWarps[2] = 4; // mma tail
-  } else if (wdraEnabled) {
-      partitionNumWarps[0] = 4; // mma
-      partitionNumWarps[1] = 4; // load
-  } else {
-      partitionNumWarps[0] = waspNumMmaWarps;   // mma
-      partitionNumWarps[1] = waspNumLoadWarps;  // load
-  }
+  if (partitionNumWarps.size() != requestedPartitionWarps.size())
+    return wsOp.emitError("WASP topology has ")
+           << requestedPartitionWarps.size() << " entries but warp "
+           << "specialization created " << partitionNumWarps.size()
+           << " partitions";
+  llvm::copy(requestedPartitionWarps, partitionNumWarps.begin());
   /*
   // Determine if a partition has a lower limit on the number of warps.
   SmallVector<int32_t> minWarpsForPartition(partitionNumWarps.size(), 1);
@@ -272,8 +432,24 @@ static LogicalResult optimizePartitionNumWarps(ModuleAxisInfoAnalysis &axisInfo,
   for (auto [partition, newNumWarps, prevNumWarps, tensorRegs, estRegs] :
        llvm::zip(wsOp.getPartitionRegions(), partitionNumWarps,
                  wsOp.getPartitionNumWarps(), maxTensorRegs, estRegUsage)) {
-    // "Guess" the register usage for each partition.
-    estRegs = tensorRegs ? 88 : 24;
+    estRegs = llvm::alignTo(
+        llvm::divideCeil(tensorRegs, threadsPerWarp * newNumWarps) + 24u, 4u);
+
+    if (newNumWarps != prevNumWarps) {
+      partition->walk([&](tta::MatrixLoadToLocalOp load) {
+        auto encoding = load->getAttrOfType<tta::MlsEncodingAttr>(
+            tta::MlsEncodingAttr::getMnemonic());
+        auto warpsPerCTA = resizeWarpsPerCTA(
+            encoding.getWarpsPerCTA(), newNumWarps, encoding.getOrder()[0]);
+        load->setAttr(
+            tta::MlsEncodingAttr::getMnemonic(),
+            tta::MlsEncodingAttr::get(
+                encoding.getContext(), encoding.getOpIdx(),
+                encoding.getMlsTile(), encoding.getElemBitWidth(),
+                encoding.getElemBitTyKind(), encoding.getAlt2Kind(),
+                encoding.getVersion(), encoding.getOrder(), warpsPerCTA));
+      });
+    }
 
     // Layouts need to be reassigned if the number of warps changed and there
     // are tensor computations.
@@ -284,7 +460,44 @@ static LogicalResult optimizePartitionNumWarps(ModuleAxisInfoAnalysis &axisInfo,
                              runPipeline)))
       return failure();
   }
-  wsOp.setRequestedRegisters(estRegUsage);
+  if (wdraEnabled && !mod->hasAttr("hcu.wasp_partition_regs")) {
+    auto arch = getAMDArch(mod);
+    if (!arch || *arch != "gfx946")
+      return wsOp.emitError("HCU WDRA requires gfx946");
+    unsigned producers = topology->numLoadGroups();
+    auto partitions = wsOp.getPartitionRegions();
+    for (unsigned index = 0; index < producers; ++index)
+      estRegUsage[index] =
+          estimateProducerRegs(partitions[index], estRegUsage[index]);
+    unsigned alignment = 4 * estRegUsage.size();
+    int remaining = llvm::alignDown(512u, alignment);
+    for (unsigned index = 0; index < producers; ++index)
+      remaining -= estRegUsage[index];
+    for (unsigned index = producers; index < estRegUsage.size(); ++index) {
+      int partitionsLeft = estRegUsage.size() - index;
+      estRegUsage[index] =
+          std::clamp(remaining / partitionsLeft / 4 * 4, 4, 256);
+      remaining -= estRegUsage[index];
+    }
+    int sum = std::accumulate(estRegUsage.begin(), estRegUsage.end(), 0);
+    int padding = (alignment - sum % alignment) % alignment;
+    for (int index = estRegUsage.size() - 1; index >= 0 && padding; --index) {
+      int extra = std::min(padding, std::max(0, 256 - estRegUsage[index]));
+      estRegUsage[index] += extra;
+      padding -= extra;
+    }
+    mod->setAttr("hcu.wasp_partition_regs",
+                 DenseI32ArrayAttr::get(wsOp.getContext(), estRegUsage));
+  }
+  SmallVector<int32_t> requestedRegisters = estRegUsage;
+  if (auto attr =
+          mod->getAttrOfType<DenseI32ArrayAttr>("hcu.wasp_partition_regs")) {
+    requestedRegisters.assign(attr.asArrayRef().begin(), attr.asArrayRef().end());
+    if (requestedRegisters.size() != partitionNumWarps.size())
+      return wsOp.emitError(
+          "WASP register quota count does not match partition count");
+  }
+  wsOp.setRequestedRegisters(requestedRegisters);
   wsOp.setPartitionNumWarps(partitionNumWarps);
   return success();
 }
@@ -310,6 +523,12 @@ struct OptimizePartitionWarps
 } // namespace
 
 void OptimizePartitionWarps::runOnOperation() {
+  auto topology = triton::HCU::getWaspTopologyFromModule(getOperation());
+  if (!topology) {
+    getOperation().emitError("missing or invalid hcu.wasp_partition_warps");
+    return signalPassFailure();
+  }
+  ArrayRef<int32_t> requestedPartitionWarps = topology->getPartitionWarps();
   ModuleAxisInfoAnalysis axisInfo(getOperation());
   auto runPipelineFn = [&](OpPassManager &pm, ModuleOp container) {
     // The module must be directly nested under the current op for `runPipeline`
@@ -320,11 +539,13 @@ void OptimizePartitionWarps::runOnOperation() {
   };
   WalkResult result = getOperation().walk([&](WarpSpecializeOp wsOp) {
     if (failed(optimizePartitionNumWarps(axisInfo, wsOp, runPipelineFn,
-                                         wdraEnabled, waspNumLoadWarps,
-                                         waspNumMmaWarps)))
+                                         requestedPartitionWarps,
+                                         wdraEnabled)))
       return WalkResult::interrupt();
     return WalkResult::skip();
   });
+  if (result.wasInterrupted())
+    return signalPassFailure();
 
   ModuleOp mod = getOperation();
   int maxNumWarps = 0;
@@ -357,6 +578,4 @@ void OptimizePartitionWarps::runOnOperation() {
     op.setWarpGroupStartIds(startIds);
   });
 
-  if (result.wasInterrupted())
-    return signalPassFailure();
 }

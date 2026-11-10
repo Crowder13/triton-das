@@ -64,7 +64,7 @@ public:
     rewriter.setInsertionPoint(matrixOp);
     auto sharedMemorySpace = ttg::SharedMemorySpaceAttr::get(matrixTy.getContext());
     auto cgaLayout = ttg::getCGALayout(matrixTy.getEncoding());
-    auto mlsSharedEncoding = ttg::AMDMlsSharedEncodingAttr::get(
+    auto mlsSharedEncoding = ttg::HCUMlsSharedEncodingAttr::get(
                                   matrixOp.getContext(), mlsAttr.getOpIdx(), mlsAttr.getMlsTile(),
                                   mlsAttr.getElemBitWidth(),
                                   static_cast<ttg::MlsElemBitTyKind>(mlsAttr.getElemBitTyKind()),
@@ -106,6 +106,39 @@ public:
     // 4. replace the original op
     rewriter.replaceOp(matrixOp, localLoadOp.getResult());
 
+    return success();
+  }
+};
+
+class MlsMatrixStoreLowering : public OpRewritePattern<tt::MatrixStoreOp> {
+public:
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(tt::MatrixStoreOp storeOp,
+                                PatternRewriter &rewriter) const override {
+    auto mlsAttr = storeOp->getAttrOfType<tta::MlsStoreEncodingAttr>(
+        tta::MlsStoreEncodingAttr::getMnemonic());
+    if (!mlsAttr)
+      return failure();
+
+    auto value = storeOp.getValue();
+    auto valueTy = cast<RankedTensorType>(value.getType());
+    auto mfmaEnc = dyn_cast<ttg::AMDMfmaEncodingAttr>(valueTy.getEncoding());
+    if (!valueTy.getElementType().isF16() || !mfmaEnc ||
+        mfmaEnc.getElementBitWidth() != 32 ||
+        mfmaEnc.getMmacLayout() != ttg::MmacLayout::TRANSPOSE ||
+        mlsAttr.getInterleaveKind() !=
+            static_cast<unsigned>(tt::HCU::MlsInterleaveKind::Interleave2))
+      return failure();
+
+    auto matrixStoreFromRegOp = tta::MatrixStoreFromRegOp::create(
+        rewriter, storeOp.getLoc(), storeOp.getBase(), value,
+        storeOp.getShape(), storeOp.getStrides(), storeOp.getTensorShape(),
+        storeOp.getIndices(), storeOp.getBoundaryCheck(), storeOp.getCache(),
+        storeOp.getEvict());
+    matrixStoreFromRegOp->setAttr(tta::MlsStoreEncodingAttr::getMnemonic(),
+                                  mlsAttr);
+    rewriter.eraseOp(storeOp);
     return success();
   }
 };
@@ -193,7 +226,7 @@ public:
     MLIRContext *context = &getContext();
     ModuleOp mod = getOperation();
     mlir::RewritePatternSet patterns(context);
-    patterns.add<MlsMatrixLoadLowering,
+    patterns.add<MlsMatrixLoadLowering, MlsMatrixStoreLowering,
                  MlsConvertOpCanonicalization,
                  MlsPrintOpCanonicalization>( context);
     if (applyPatternsGreedily(mod, std::move(patterns)).failed())

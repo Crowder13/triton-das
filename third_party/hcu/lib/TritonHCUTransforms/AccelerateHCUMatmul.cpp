@@ -1,6 +1,8 @@
 #include "TritonAMDGPUToLLVM/TargetUtils.h"
 #include "TritonAMDGPUTransforms/MfmaGroup.h"
+#include "TritonHCU/DsReadMLayout.h"
 #include "TritonHCU/MlsGroup.h"
+#include "TritonHCU/WaspSplitPlan.h"
 #include "TritonAMDGPUTransforms/Passes.h"
 #include "TritonHCU/Passes.h"
 #include "TritonHCU/Utility.h"
@@ -26,7 +28,6 @@ using namespace ::mlir::triton::HCU;
 #include <array>
 namespace tt = mlir::triton;
 namespace ttg = mlir::triton::gpu;
-using ::mlir::LLVM::AMD::isChainDotHead;
 using ::mlir::LLVM::AMD::isChainDotTail;
 using ::mlir::LLVM::AMD::scaleDotElemTypeToMLIRType;
 using mlir::triton::gpu::chooseScaledMfmaScaleLayout;
@@ -49,6 +50,81 @@ bool isDsReadMEnabled() {
   if (auto v = triton::tools::isEnvValueBool(s))
     return *v;
   return true;
+}
+
+bool isNContiguousGlobalLoad(Value value) {
+  if (auto convert = value.getDefiningOp<ttg::ConvertLayoutOp>())
+    value = convert.getSrc();
+  if (!value.getDefiningOp<tt::LoadOp>())
+    return false;
+  auto type = dyn_cast<RankedTensorType>(value.getType());
+  if (!type || !isa<ttg::DistributedEncodingTrait>(type.getEncoding()))
+    return false;
+  SmallVector<unsigned> order = ttg::getOrder(type);
+  return order.size() == 2 && order[0] == 1;
+}
+
+struct DsReadMStagingPlan {
+  int64_t blockK;
+  int64_t blockN;
+  unsigned elementBitWidth;
+  SmallVector<unsigned, 3> warpsPerTile;
+  bool panelMajor;
+};
+
+std::optional<DsReadMStagingPlan> buildDsReadMStagingPlan(
+    tt::DotOp dotOp, Value b, Type bElementType, Type mfmaAElementType,
+    Type mfmaBElementType, ArrayRef<int64_t> resultShape, int numWarps,
+    Attribute resultEncoding, int64_t blockK, int64_t blockN, unsigned kBase,
+    int kPack, const DsReadMLayoutSpec &layoutSpec,
+    ArrayRef<unsigned> defaultWarpsPerTile, unsigned instrM) {
+  unsigned kWidth = kBase;
+  bool isDotChainTail = isChainDotTail(dotOp);
+  if (!isDotChainTail)
+    kWidth *= kPack;
+  if ((mfmaAElementType.isF16() || mfmaAElementType.isBF16()) &&
+      isDotChainTail)
+    kWidth = 4;
+
+  auto bType = cast<RankedTensorType>(b.getType());
+  if (resultShape.size() != 2 || ttg::getNumCTAs(resultEncoding) != 1 ||
+      bElementType != mfmaBElementType || kWidth != layoutSpec.kWidth ||
+      !isa<ttg::DistributedEncodingTrait>(bType.getEncoding()) ||
+      ttg::getNumCTAs(bType.getEncoding()) != 1 ||
+      !isDsReadMTileShape(blockK, blockN, layoutSpec))
+    return std::nullopt;
+
+  int64_t resultTileCapacity =
+      (resultShape[0] / instrM) * (resultShape[1] / 16);
+  if (resultTileCapacity <= 0 || numWarps > resultTileCapacity)
+    return std::nullopt;
+
+  auto warpsSplitPanelsExactly = [&](ArrayRef<unsigned> warps) {
+    return warps.size() == 2 && warps[1] != 0 &&
+           blockN % (warps[1] * 32) == 0;
+  };
+  if (!warpsSplitPanelsExactly(defaultWarpsPerTile))
+    return std::nullopt;
+
+  if (layoutSpec.elementBitWidth == 32)
+    return DsReadMStagingPlan{
+        blockK, blockN, layoutSpec.elementBitWidth,
+        SmallVector<unsigned, 3>(defaultWarpsPerTile), /*panelMajor=*/false};
+
+  if (!isNContiguousGlobalLoad(b) ||
+      !isDsReadMPanelShape(blockK, blockN, layoutSpec))
+    return std::nullopt;
+
+  SmallVector<unsigned, 3> panelWarpsPerTile(defaultWarpsPerTile);
+  if (numWarps == 8 && resultShape[0] >= 2 * instrM &&
+      resultShape[1] >= 4 * 32)
+    panelWarpsPerTile = {2, 4};
+  if (!warpsSplitPanelsExactly(panelWarpsPerTile))
+    return std::nullopt;
+
+  return DsReadMStagingPlan{
+      blockK, blockN, layoutSpec.elementBitWidth,
+      std::move(panelWarpsPerTile), /*panelMajor=*/true};
 }
 
 struct MatrixLoadInfo {
@@ -236,6 +312,60 @@ bool hasReduceInChainDots(Operation *dotOp) {
   }
   return false;
 }
+bool isChainDotHeadInSameRegion(tt::DotOpInterface dotOp, unsigned opIdx) {
+  auto filter = [&dotOp](Operation *op) {
+    return op->getParentRegion() == dotOp->getParentRegion();
+  };
+  ForwardSliceOptions fwdOpt;
+  fwdOpt.filter = filter;
+  SetVector<Operation *> fwdSlices;
+  getForwardSlice(dotOp, &fwdSlices, fwdOpt);
+  for (Operation *op : fwdSlices) {
+    auto chainedDot = dyn_cast<tt::DotOpInterface>(op);
+    if (!chainedDot)
+      continue;
+    Value dotOperand =
+        opIdx == 0 ? chainedDot.getA() : chainedDot.getB();
+    if (Operation *definingOp = dotOperand.getDefiningOp();
+        definingOp && fwdSlices.contains(definingOp))
+      return true;
+  }
+  return false;
+}
+void shrinkMlsTilesToWarpSplit(SmallVector<unsigned> &tilesPerWarp,
+                               ArrayRef<unsigned> warpsPerTile,
+                               ArrayRef<int64_t> shape, unsigned mIndex,
+                               unsigned instM,
+                               ArrayRef<std::pair<unsigned, unsigned>>
+                                   mlsElemsTiles) {
+  if (instM == 0 || mIndex >= tilesPerWarp.size() ||
+      mIndex >= warpsPerTile.size() || mIndex >= shape.size())
+    return;
+  for (unsigned i = 0; i < warpsPerTile.size(); ++i)
+    if (i != mIndex && warpsPerTile[i] != 1)
+      return;
+  unsigned warpsM = warpsPerTile[mIndex];
+  unsigned tilesM = tilesPerWarp[mIndex];
+  if (warpsM <= 1 || tilesM <= 1)
+    return;
+  int64_t denom = static_cast<int64_t>(warpsM) * instM;
+  if (shape[mIndex] % denom != 0)
+    return;
+  int64_t covered = denom * tilesM;
+  if (covered <= shape[mIndex])
+    return;
+  unsigned newTiles =
+      std::max<unsigned>(1, static_cast<unsigned>(shape[mIndex] / denom));
+  unsigned newNonK = newTiles * instM;
+  bool hasTile = false;
+  for (auto tile : mlsElemsTiles)
+    if (tile.first == newNonK)
+      hasTile = true;
+  if (!hasTile)
+    return;
+  tilesPerWarp[mIndex] = newTiles;
+}
+
 bool hasTransInDefChain(tt::DotOpInterface dotOp, unsigned opIdx) {
   SmallVector<Value> worklist{dotOp->getOperand(opIdx)};
   DenseSet<Value> seen;
@@ -301,7 +431,7 @@ warpsPerTile(Operation *dotOp, ArrayRef<int64_t> shape, int numWarps,
   // Case 2: For FA-like pattern, i.e. result of 1st tl.dot is used as the opA
   // of the 2nd dot, we will set warpsPerCTA differently for 1st and 2nd dot
   auto ttDotOp = cast<tt::DotOpInterface>(dotOp);
-  bool isHeadDot = isChainDotHead(ttDotOp);
+  bool isHeadDot = isChainDotHeadInSameRegion(ttDotOp, 0);
   bool isTailDot = isChainDotTail(ttDotOp);
   // For the 1st dot in chain-dot, we always set warpsPerCTA={numWarps, 1}
   // because this eliminates
@@ -329,6 +459,11 @@ warpsPerTile(Operation *dotOp, ArrayRef<int64_t> shape, int numWarps,
   }
   // Case 3: Regular cases
   SmallVector<int64_t, 2> tensorShape = {shape[0], shape[1]};
+  int64_t mSlots = tensorShape[0] / shapePerWarp.first;
+  int64_t nSlots = tensorShape[1] / shapePerWarp.second;
+  if (mSlots > 0 && nSlots > 0 && numWarps > mSlots * nSlots)
+    return {static_cast<unsigned>(numWarps / nSlots),
+            static_cast<unsigned>(nSlots)};
   SmallVector<unsigned, 3> ret = {1, 1};
   do {
     if (ret[0] * ret[1] >= numWarps)
@@ -345,7 +480,12 @@ warpsPerTile(Operation *dotOp, ArrayRef<int64_t> shape, int numWarps,
     }
   } while (true);
   if (ret[1] * shapePerWarp.second > tensorShape[1]) {
-    return {ret[1], ret[0]};
+    auto replication = [&](unsigned warpsM, unsigned warpsN) {
+      return std::max<int64_t>(1, warpsM * shapePerWarp.first / tensorShape[0]) *
+             std::max<int64_t>(1, warpsN * shapePerWarp.second / tensorShape[1]);
+    };
+    if (replication(ret[1], ret[0]) <= replication(ret[0], ret[1]))
+      return {ret[1], ret[0]};
   }
   return ret;
 }
@@ -399,7 +539,8 @@ chooseMfmaInstructionWithMLS(tt::DotOpInterface dot,
                              int mfmaVersion, int enforcedNonKDim,
                              std::optional<MatrixLoadInfo> &aMatInfo,
                              std::optional<MatrixLoadInfo> &bMatInfo,
-                             HCUISAFeature features) {
+                             HCUISAFeature features,
+                             const HCU::WaspSplitPlan *waspPlan = nullptr) {
   (void)enforcedNonKDim;
   RankedTensorType aType = cast<RankedTensorType>(dot.getA().getType());
   RankedTensorType bType = cast<RankedTensorType>(dot.getB().getType());
@@ -414,6 +555,11 @@ chooseMfmaInstructionWithMLS(tt::DotOpInterface dot,
   auto rank = resShape.size();
   auto M = resShape[rank - 2];
   auto N = resShape[rank - 1];
+  if (waspPlan) {
+    auto effectiveShape = HCU::getWaspEffectiveResultShape(dot, *waspPlan);
+    M = effectiveShape[effectiveShape.size() - 2];
+    N = effectiveShape[effectiveShape.size() - 1];
+  }
   if (auto dotScaled = dyn_cast<tt::DotScaledOp>(dot.getOperation())) {
     auto ctx = dotScaled.getContext();
     aElemType = scaleDotElemTypeToMLIRType(ctx, dotScaled.getAElemType());
@@ -963,10 +1109,12 @@ public:
     bool withScale = false;
     auto [aMatInfo, bMatInfo] = getDotOperandMatrixLoadInfo(dotOp, features);
     bool useMatrixLoad = aMatInfo.has_value() || bMatInfo.has_value();
+    auto waspPlan = HCU::getWaspSplitPlan(dotOp);
     FailureOr<MfmaIntrinsic> mfmaInstr;
     if (useMatrixLoad) {
       mfmaInstr = chooseMfmaInstructionWithMLS(dotOp, mfmaVersion, nonKDim,
-                                               aMatInfo, bMatInfo, features);
+                                               aMatInfo, bMatInfo, features,
+                                               waspPlan ? &*waspPlan : nullptr);
     } else {
       // If mfmaVersion == 4 and both inputs are of F8F6F4 types, we will try to
       // use the V_MFMA_*_F8F6F4 instructions since it has higher FLOPs per cycle.
@@ -1019,26 +1167,39 @@ public:
       tilesPerWarp[mIndex] = tileM/instM;
       tilesPerWarp[nIndex] = tileN/instN;
       warpsPerTile = warpsPerTileMFMA(dotOp, retShape, numWarps, {tileM, tileN});
+      ArrayRef<std::pair<unsigned, unsigned>> mlsTiles;
+      if (aMatInfo.has_value())
+        mlsTiles = aMatInfo->elemsTileCands;
+      shrinkMlsTilesToWarpSplit(tilesPerWarp, warpsPerTile, retShape, mIndex,
+                                instM, mlsTiles);
     }
 
-    // ds_read_m on buffer-load B (not MLS): tileN=32 panel, same split as MLS.
-    // b16 -> K=16; b8 -> K=32.
+    // ds_read_m on buffer-load B (not MLS): b32 uses flat N-major staging;
+    // b16/b8 use panel-major staging when the source and shape prove it.
     bool dsReadMDot = false;
+    std::optional<DsReadMStagingPlan> dsReadMStagingPlan;
     unsigned bits =
         aElemType.isIntOrFloat() ? aElemType.getIntOrFloatBitWidth() : 0;
-    unsigned dsKPerTile = bits == 16 ? 16 : bits == 8 ? 32 : 0;
     int64_t bK = oldBType.getShape()[0];
     int64_t bN = oldBType.getShape()[1];
-    if (isDsReadMEnabled() && !useMatrixLoad && rank == 2 && mDim == 16 &&
-        nDim == 16 && dsKPerTile && kDim == dsKPerTile &&
-        bElemType.isIntOrFloat() &&
-        bElemType.getIntOrFloatBitWidth() == bits && bK >= dsKPerTile &&
-        bK % dsKPerTile == 0 && bN >= 32 && bN % 32 == 0 &&
-        bN == retShape[1] && oldAType.getShape()[1] == bK) {
+    auto dsReadMSpec = getDsReadMLayoutSpec(bits);
+    if (isDsReadMEnabled() && !useMatrixLoad && rank == 2 &&
+        mDim == 16 && nDim == 16 && dsReadMSpec &&
+        kDim == dsReadMSpec->kPerTile && bElemType.isIntOrFloat() &&
+        bElemType.getIntOrFloatBitWidth() == bits &&
+        isDsReadMTileShape(bK, bN, *dsReadMSpec) &&
+        bK == oldAType.getShape()[1] && bN == retShape[1]) {
       unsigned tileM = mDim, tileN = 32;
       tilesPerWarp = {tileM / mDim, tileN / nDim}; // {1, 2}
       warpsPerTile =
           warpsPerTileMFMA(dotOp, retShape, numWarps, {tileM, tileN});
+      dsReadMStagingPlan = buildDsReadMStagingPlan(
+          dotOp, b, bElemType, mfmaInstr->aElementType,
+          mfmaInstr->bElementType, retShape, numWarps,
+          oldRetType.getEncoding(), bK, bN, kBase, kPack, *dsReadMSpec,
+          warpsPerTile, mDim);
+      if (dsReadMStagingPlan)
+        warpsPerTile = dsReadMStagingPlan->warpsPerTile;
       dsReadMDot = true;
     }
 
@@ -1059,12 +1220,13 @@ public:
     if (!dsReadMDot && mfmaVersion >= 3 && is16BitElemTy &&
         mDim == 16 && nDim == 16 && rank == 2 && !hasPreShuffledScale &&
         !useMatrixLoad && (features & HCUISAFeature::MMAC_LAYOUT) != 0) {
-      if (isChainDotHead(dotOp, 0u) &&
+      if (isChainDotHeadInSameRegion(dotOp, 0u) &&
           retShape.front() >= 16 * 2 * warpsPerTile.front() &&
           retShape.back() == 16 && warpsPerTile.back() == 1) {
         isTransposed = true;
         tilesPerWarp = {2, 1};
-      } else if (isChainDotHead(dotOp, 1u) && retShape.front() == 16 &&
+      } else if (isChainDotHeadInSameRegion(dotOp, 1u) &&
+                 retShape.front() == 16 &&
                  retShape.back() >= 16 * 2 * warpsPerTile.back() &&
                  warpsPerTile.front() == 1) {
         isTransposed = false;
@@ -1173,12 +1335,38 @@ public:
                                                            newBEncoding, aMatInfo, bMatInfo);
       a = convertAndCastTensor(rewriter, a, newAEncoding,
                                mfmaInstr->aElementType, compatibleAEncoding);
-      b = convertAndCastTensor(rewriter, b, newBEncoding,
-                               mfmaInstr->bElementType, compatibleBEncoding);
+      if (dsReadMStagingPlan) {
+        Attribute stagingEncoding;
+        if (dsReadMStagingPlan->panelMajor) {
+          stagingEncoding = getDsReadMPanelEncoding(
+              ctx, dsReadMStagingPlan->blockK, dsReadMStagingPlan->blockN,
+              dsReadMStagingPlan->elementBitWidth);
+        } else {
+          stagingEncoding = getDsReadMFlatEncoding(
+              ctx, *dsReadMSpec, dsReadMStagingPlan->blockN, CGALayout);
+        }
+        Value source = b;
+        while (auto convert = source.getDefiningOp<ttg::ConvertLayoutOp>())
+          source = convert.getSrc();
+        auto stagingType = ttg::MemDescType::get(
+            oldBType.getShape(), oldBType.getElementType(), stagingEncoding,
+            ttg::SharedMemorySpaceAttr::get(ctx));
+        auto alloc = ttg::LocalAllocOp::create(rewriter, dotOp.getLoc(),
+                                               stagingType, source);
+        auto dotType = RankedTensorType::get(oldBType.getShape(),
+                                             oldBType.getElementType(),
+                                             newBEncoding);
+        b = ttg::LocalLoadOp::create(rewriter, dotOp.getLoc(), dotType, alloc);
+      } else {
+        b = convertAndCastTensor(rewriter, b, newBEncoding,
+                                 mfmaInstr->bElementType, compatibleBEncoding);
+      }
       newDot = tt::DotOp::create(rewriter, dotOp.getLoc(), newAcc.getType(), a,
                                  b, newAcc, dotOp.getInputPrecision(),
                                  dotOp.getMaxNumImpreciseAcc());
     }
+    if (waspPlan)
+      HCU::setWaspSplitPlan(newDot.getDefiningOp(), *waspPlan);
     Value dotOutput =
         convertAndCastTensor(rewriter, newDot, oldRetType.getEncoding(),
                              oldRetType.getElementType());
@@ -1470,12 +1658,14 @@ public:
     //                                      "num_warps==1 is not supported");
     auto [aMatInfo, bMatInfo] = getDotOperandMatrixLoadInfo(dotOp, hcuFeatures);
     bool useMatrixLoad = aMatInfo.has_value() || bMatInfo.has_value();
+    auto waspPlan = HCU::getWaspSplitPlan(dotOp);
     unsigned aScaledExt = aMatInfo.has_value() ? MLS_GEN_SCALED_EXT(aMatInfo.value().mlsElemBitTyKind, aMatInfo.value().isNonKPack) : 0;
     unsigned bScaledExt = bMatInfo.has_value() ? MLS_GEN_SCALED_EXT(bMatInfo.value().mlsElemBitTyKind, bMatInfo.value().isNonKPack) : 0;
     FailureOr<MfmaIntrinsic> mfmaInstr;
     if (useMatrixLoad) {
       mfmaInstr = chooseMfmaInstructionWithMLS(dotOp, mfmaVersion, nonKDim,
-                                               aMatInfo, bMatInfo, hcuFeatures);
+                                               aMatInfo, bMatInfo, hcuFeatures,
+                                               waspPlan ? &*waspPlan : nullptr);
     } else {
       // Choose a suitable Scaled MFMA instruction for this scaled dot op.
       mfmaInstr = chooseMfmaInstruction(dotOp, mfmaVersion, nonKDim);
@@ -1515,6 +1705,11 @@ public:
       tilesPerWarp[nIndex] = tileN/instN;
       warpsPerTile = warpsPerTileMFMA(dotOp, oldShape, numWarps,
                                       {tileM, tileN});
+      ArrayRef<std::pair<unsigned, unsigned>> mlsTiles;
+      if (aMatInfo.has_value())
+        mlsTiles = aMatInfo->elemsTileCands;
+      shrinkMlsTilesToWarpSplit(tilesPerWarp, warpsPerTile, oldShape, mIndex,
+                                instM, mlsTiles);
     }
     auto effectiveMmacLayout =
         mmacLayout == MmacLayout::MFMA
@@ -1665,6 +1860,8 @@ public:
         rewriter, dotOp.getLoc(), newRetType, a, b, newAcc, newAScale, newBScale,
         aElemType, bElemType, dotOp.getFastMath(), dotOp.getLhsKPack(),
         dotOp.getRhsKPack());
+    if (waspPlan)
+      HCU::setWaspSplitPlan(newDot, *waspPlan);
     rewriter.replaceOpWithNewOp<ttg::ConvertLayoutOp>(dotOp, oldRetType,
                                                       newDot);
     return success();

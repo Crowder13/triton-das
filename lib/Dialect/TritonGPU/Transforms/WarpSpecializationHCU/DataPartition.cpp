@@ -11,9 +11,13 @@
 //===----------------------------------------------------------------------===//
 
 #include "mlir/Pass/Pass.h"
+#include "mlir/Analysis/TopologicalSortUtils.h"
+#include "TritonHCU/MlsGroup.h"
+#include "TritonHCU/WaspSplitPlan.h"
 #include "mlir/Transforms/Passes.h"
 #include "mlir/Transforms/RegionUtils.h"
 #include "triton/Analysis/Utility.h"
+#include "Dialect/TritonAMDGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
@@ -22,6 +26,8 @@ using namespace mlir;
 using namespace mlir::triton;
 using namespace mlir::triton::gpu;
 namespace ttng = mlir::triton::nvidia_gpu;
+namespace tta = mlir::triton::amdgpu;
+namespace hcuMls = mlir::triton::HCU;
 
 namespace mlir {
   namespace hcu {
@@ -45,17 +51,28 @@ namespace mlir {
       return asyncTaskIds;
     }
 
+    SmallVector<AsyncTaskId> getAsyncTaskIdsFromAttr(Operation *op) {
+      SmallVector<AsyncTaskId> ids;
+      if (auto attr = op->getAttrOfType<DenseI32ArrayAttr>("async_task_id")) {
+        for (AsyncTaskId id : attr.asArrayRef())
+          if (ids.empty() || ids.back() != id)
+            ids.push_back(id);
+      }
+      return ids;
+    }
+
     bool hasAsyncTaskId(Operation *op, AsyncTaskId asyncTaskId) {
       return llvm::is_contained(hcu::getAsyncTaskIds(op), asyncTaskId);
     }
 
     void setAsyncTaskIds(Operation *op, ArrayRef<AsyncTaskId> asyncTaskIds) {
+      if (asyncTaskIds.empty()) {
+        op->removeAttr("async_task_id");
+        return;
+      }
       SmallVector<AsyncTaskId> sortedAsyncTaskIds(asyncTaskIds.begin(),
                                                   asyncTaskIds.end());
       sort(sortedAsyncTaskIds);
-      auto i32Ty = IntegerType::get(op->getContext(), 32);
-      auto size = static_cast<int64_t>(sortedAsyncTaskIds.size());
-      auto vecTy = VectorType::get(size, i32Ty);
       op->setAttr("async_task_id",
                   DenseI32ArrayAttr::get(op->getContext(), sortedAsyncTaskIds));
     }
@@ -196,6 +213,7 @@ static void fixTaskId(triton::FuncOp &funcOp) {
 // rematerialization is not possible.
 struct DataPartitionScheme {
   unsigned numPartitions = 0;
+  bool producerSliced = false;
   // All operations that participate in this partitioning scheme.
   SetVector<Operation *> ops;
   // Which dimension to partition. For dot, dim 0 means along M dimension, 1
@@ -207,12 +225,14 @@ struct DataPartitionScheme {
   DenseMap<Operation *, SetVector<unsigned>> rematerializedOps;
   // Ops should not be partitioned due to rematerialization.
   DenseSet<Operation *> opsToSkip;
+  DenseMap<Operation *, Operation *> sharedMlsClones;
 
   // op with noOpPartitionDim will be duplicated instead of partitioned.
   // Use -2 to avoid conflict with Empty/Tombstone value.
   static const unsigned noOpPartitionDim = ~0U - 2;
 
   void append(DataPartitionScheme &other) {
+    producerSliced = producerSliced || other.producerSliced;
     for (auto op : other.ops)
       ops.insert(op);
     for (auto op : other.opPartitionDims)
@@ -223,6 +243,8 @@ struct DataPartitionScheme {
       rematerializedOps.insert(op);
     for (auto op : other.opsToSkip)
       opsToSkip.insert(op);
+    for (auto &op : other.sharedMlsClones)
+      sharedMlsClones.insert(op);
   }
 
   bool partitionIsCompatible() { return true; }
@@ -303,11 +325,464 @@ static SmallVector<int64_t> getShape(Type type) {
 
 static SmallVector<int64_t> getShape(Value v) { return getShape(v.getType()); }
 
+static Attribute repairMfmaEncodingForShape(Attribute encoding,
+                                            ArrayRef<int64_t> shape) {
+  if (!encoding)
+    return encoding;
+  auto mfma = dyn_cast<AMDMfmaEncodingAttr>(encoding);
+  if (mfma) {
+    SmallVector<unsigned> tiles(mfma.getTilesPerWarp().begin(),
+                                mfma.getTilesPerWarp().end());
+    auto warps = mfma.getWarpsPerCTA();
+    auto instr = mfma.getInstrShape();
+    bool changed = false;
+    unsigned dims = std::min<unsigned>(
+        {static_cast<unsigned>(shape.size()),
+         static_cast<unsigned>(tiles.size()),
+         static_cast<unsigned>(warps.size()),
+         static_cast<unsigned>(instr.size())});
+    for (unsigned dim = 0; dim < dims; ++dim) {
+      if (tiles[dim] <= 1 || shape[dim] <= 0)
+        continue;
+      int64_t perTile = static_cast<int64_t>(warps[dim]) * instr[dim];
+      if (perTile <= 0 || shape[dim] % perTile != 0)
+        continue;
+      unsigned neededTiles = static_cast<unsigned>(shape[dim] / perTile);
+      if (neededTiles >= 1 && neededTiles < tiles[dim] &&
+          tiles[dim] % neededTiles == 0) {
+        tiles[dim] = neededTiles;
+        changed = true;
+      }
+    }
+    if (!changed)
+      return encoding;
+    return AMDMfmaEncodingAttr::get(
+        mfma.getContext(), mfma.getVersion(), mfma.getWarpsPerCTA(),
+        mfma.getInstrShape(), mfma.getIsTransposed(), mfma.getCGALayout(),
+        tiles, mfma.getElementBitWidth(), mfma.getMmacLayout());
+  }
+  if (auto slice = dyn_cast<SliceEncodingAttr>(encoding)) {
+    auto parent = dyn_cast<AMDMfmaEncodingAttr>(slice.getParent());
+    if (!parent)
+      return encoding;
+    unsigned parentRank = parent.getWarpsPerCTA().size();
+    SmallVector<int64_t> parentShape(parentRank, 1);
+    auto warps = parent.getWarpsPerCTA();
+    auto tiles = parent.getTilesPerWarp();
+    auto instr = parent.getInstrShape();
+    for (unsigned dim = 0; dim < parentRank; ++dim)
+      parentShape[dim] =
+          static_cast<int64_t>(warps[dim]) * tiles[dim] * instr[dim];
+    unsigned sliceDim = slice.getDim();
+    for (unsigned parentDim = 0, shapeDim = 0; parentDim < parentRank;
+         ++parentDim) {
+      if (parentDim == sliceDim)
+        continue;
+      if (shapeDim < shape.size())
+        parentShape[parentDim] = shape[shapeDim++];
+    }
+    Attribute newParent = repairMfmaEncodingForShape(parent, parentShape);
+    if (newParent == Attribute(parent))
+      return encoding;
+    return SliceEncodingAttr::get(slice.getContext(), slice.getDim(),
+                                  cast<DistributedEncodingTrait>(newParent));
+  }
+  if (auto dot = dyn_cast<DotOperandEncodingAttr>(encoding)) {
+    auto parent = dyn_cast<AMDMfmaEncodingAttr>(dot.getParent());
+    if (!parent || shape.size() < 2)
+      return encoding;
+    unsigned nonK = dot.getOpIdx() == 0 ? 0 : 1;
+    auto warps = parent.getWarpsPerCTA();
+    auto tiles = parent.getTilesPerWarp();
+    auto instr = parent.getInstrShape();
+    SmallVector<int64_t> parentShape(warps.size(), 1);
+    for (unsigned dim = 0;
+         dim < warps.size() && dim < tiles.size() && dim < instr.size();
+         ++dim)
+      parentShape[dim] =
+          static_cast<int64_t>(warps[dim]) * tiles[dim] * instr[dim];
+    parentShape[nonK] = shape[nonK];
+    Attribute newParent = repairMfmaEncodingForShape(parent, parentShape);
+    if (newParent == Attribute(dot.getParent()))
+      return encoding;
+    return DotOperandEncodingAttr::get(
+        dot.getContext(), dot.getOpIdx(), newParent, dot.getKWidth(),
+        dot.getMlsScaledExt());
+  }
+  return encoding;
+}
+
+static void setRankedTensorEncoding(Value value, Attribute encoding) {
+  auto type = dyn_cast<RankedTensorType>(value.getType());
+  if (!type || encoding == type.getEncoding())
+    return;
+  auto newType =
+      RankedTensorType::get(type.getShape(), type.getElementType(), encoding);
+  if (auto constant = value.getDefiningOp<arith::ConstantOp>()) {
+    if (auto dense = dyn_cast<DenseElementsAttr>(constant.getValueAttr())) {
+      constant.setValueAttr(
+          DenseElementsAttr::get(newType, dense.getSplatValue<Attribute>()));
+      constant.getResult().setType(newType);
+      return;
+    }
+  }
+  value.setType(newType);
+}
+
+static void syncMfmaFamilyEncodings(triton::FuncOp funcOp) {
+  SmallVector<AMDMfmaEncodingAttr> targetMfmas;
+  auto sameMfmaFamily = [](AMDMfmaEncodingAttr lhs,
+                           AMDMfmaEncodingAttr rhs) {
+    return lhs.getVersion() == rhs.getVersion() &&
+           lhs.getWarpsPerCTA() == rhs.getWarpsPerCTA() &&
+           lhs.getInstrShape() == rhs.getInstrShape() &&
+           lhs.getIsTransposed() == rhs.getIsTransposed() &&
+           lhs.getCGALayout() == rhs.getCGALayout() &&
+           lhs.getElementBitWidth() == rhs.getElementBitWidth() &&
+           lhs.getMmacLayout() == rhs.getMmacLayout();
+  };
+  auto findTarget = [&](AMDMfmaEncodingAttr encoding) {
+    for (auto target : targetMfmas)
+      if (sameMfmaFamily(encoding, target))
+        return target;
+    return AMDMfmaEncodingAttr();
+  };
+
+  funcOp.walk([&](Operation *op) {
+    if (!isa<DotOpInterface>(op) || op->getNumOperands() < 3 ||
+        op->getNumResults() == 0)
+      return;
+    auto resultType =
+        dyn_cast<RankedTensorType>(op->getResult(0).getType());
+    if (!resultType ||
+        !isa<AMDMfmaEncodingAttr>(resultType.getEncoding()))
+      return;
+    auto repaired = cast<AMDMfmaEncodingAttr>(
+        repairMfmaEncodingForShape(resultType.getEncoding(),
+                                   resultType.getShape()));
+    setRankedTensorEncoding(op->getResult(0), repaired);
+    Value accumulator = op->getOperand(2);
+    setRankedTensorEncoding(accumulator, repaired);
+    if (auto blockArg = dyn_cast<BlockArgument>(accumulator)) {
+      if (auto forOp =
+              dyn_cast<scf::ForOp>(blockArg.getOwner()->getParentOp())) {
+        unsigned argNumber = blockArg.getArgNumber();
+        if (argNumber >= 1 && argNumber - 1 < forOp.getInitArgs().size()) {
+          unsigned resultIndex = argNumber - 1;
+          setRankedTensorEncoding(forOp.getInitArgs()[resultIndex], repaired);
+          setRankedTensorEncoding(forOp.getResult(resultIndex), repaired);
+        }
+      }
+    } else if (auto def = accumulator.getDefiningOp()) {
+      if (isa<ConvertLayoutOp>(def) && def->getNumOperands() == 1) {
+        Value source = def->getOperand(0);
+        auto sourceType = dyn_cast<RankedTensorType>(source.getType());
+        if (sourceType &&
+            isa<AMDMfmaEncodingAttr>(sourceType.getEncoding()))
+          setRankedTensorEncoding(source, repaired);
+      }
+    }
+
+    if (isa<triton::DotScaledOp>(op)) {
+      auto mfma = repaired;
+      SmallVector<unsigned> tiles(mfma.getTilesPerWarp());
+      for (unsigned side : {0u, 1u}) {
+        auto load = op->getOperand(side).getDefiningOp<LocalLoadOp>();
+        if (!load)
+          continue;
+        auto shared = dyn_cast<HCUMlsSharedEncodingAttr>(
+            load.getSrc().getType().getEncoding());
+        if (!shared)
+          continue;
+        unsigned nonK = side;
+        unsigned k = 1 - side;
+        auto tile = shared.getMlsTile();
+        auto mlsInsn = hcuMls::MlsInsn::selectOrGetMlsInsn(
+            tile[nonK], tile[k], shared.getElemBitWidth(),
+            static_cast<MlsElemBitTyKind>(shared.getElemBitTyKind()), side,
+            shared.getOrder()[0] == k, shared.getVersion(),
+            static_cast<hcuMls::MlsInterleaveKind>(shared.getAlt2Kind()));
+        if (failed(mlsInsn))
+          continue;
+        unsigned instrSize = mfma.getInstrShape()[side];
+        unsigned readSize =
+            mlsInsn->getDsReadMatrixInsnAttr().instrShape[nonK];
+        unsigned minTiles = llvm::divideCeil(readSize, instrSize);
+        unsigned maxTiles = tile[nonK] / instrSize;
+        tiles[side] = std::clamp(tiles[side], minTiles, maxTiles);
+      }
+      repaired = AMDMfmaEncodingAttr::get(
+          mfma.getContext(), mfma.getVersion(), mfma.getWarpsPerCTA(),
+          mfma.getInstrShape(), mfma.getIsTransposed(), mfma.getCGALayout(),
+          tiles, mfma.getElementBitWidth(), mfma.getMmacLayout());
+      setRankedTensorEncoding(op->getResult(0), repaired);
+      setRankedTensorEncoding(accumulator, repaired);
+    }
+    if (!findTarget(repaired))
+      targetMfmas.push_back(repaired);
+
+    for (unsigned operandIndex : {0u, 1u}) {
+      Value operand = op->getOperand(operandIndex);
+      auto operandType = dyn_cast<RankedTensorType>(operand.getType());
+      if (!operandType)
+        continue;
+      auto dotEncoding =
+          dyn_cast<DotOperandEncodingAttr>(operandType.getEncoding());
+      if (!dotEncoding)
+        continue;
+      setRankedTensorEncoding(
+          operand,
+          DotOperandEncodingAttr::get(
+              dotEncoding.getContext(), dotEncoding.getOpIdx(), repaired,
+              dotEncoding.getKWidth(), dotEncoding.getMlsScaledExt()));
+    }
+  });
+
+  if (targetMfmas.empty())
+    return;
+
+  auto rewriteEncoding = [&](Attribute encoding) -> Attribute {
+    if (auto mfma = dyn_cast<AMDMfmaEncodingAttr>(encoding)) {
+      auto target = findTarget(mfma);
+      return target ? Attribute(target) : encoding;
+    }
+    if (auto slice = dyn_cast<SliceEncodingAttr>(encoding)) {
+      auto parent = dyn_cast<AMDMfmaEncodingAttr>(slice.getParent());
+      auto target = parent ? findTarget(parent) : AMDMfmaEncodingAttr();
+      if (!target)
+        return encoding;
+      return SliceEncodingAttr::get(slice.getContext(), slice.getDim(),
+                                    cast<DistributedEncodingTrait>(target));
+    }
+    if (auto dot = dyn_cast<DotOperandEncodingAttr>(encoding)) {
+      auto parent = dyn_cast<AMDMfmaEncodingAttr>(dot.getParent());
+      auto target = parent ? findTarget(parent) : AMDMfmaEncodingAttr();
+      if (!target)
+        return encoding;
+      return DotOperandEncodingAttr::get(
+          dot.getContext(), dot.getOpIdx(), target, dot.getKWidth(),
+          dot.getMlsScaledExt());
+    }
+    return encoding;
+  };
+
+  funcOp.walk([&](Operation *op) {
+    auto rewriteValue = [&](Value value) {
+      auto type = dyn_cast<RankedTensorType>(value.getType());
+      if (!type || !type.getEncoding())
+        return;
+      setRankedTensorEncoding(value, rewriteEncoding(type.getEncoding()));
+    };
+    for (Value result : op->getResults())
+      rewriteValue(result);
+    if (auto forOp = dyn_cast<scf::ForOp>(op))
+      for (Value arg : forOp.getRegionIterArgs())
+        rewriteValue(arg);
+  });
+}
+
+static bool mlsTileFitsShape(ArrayRef<unsigned> tile, ArrayRef<int64_t> shape,
+                             unsigned numWarps) {
+  if (tile.size() != 2 || shape.size() < 2)
+    return false;
+  auto matrixShape = shape.take_back(2);
+  int64_t tileElems = 1;
+  int64_t shapeElems = 1;
+  for (unsigned i = 0; i < 2; ++i) {
+    if (tile[i] == 0 || matrixShape[i] <= 0 ||
+        matrixShape[i] % tile[i] != 0)
+      return false;
+    tileElems *= tile[i];
+    shapeElems *= matrixShape[i];
+  }
+  return tileElems * static_cast<int64_t>(numWarps) <= shapeElems;
+}
+
+static SmallVector<unsigned>
+warpsPerCTAMatrixLoad(ArrayRef<int64_t> shape, ArrayRef<unsigned> shapePerWarp,
+                      ArrayRef<unsigned> order, unsigned numWarps) {
+  unsigned rank = shape.size();
+  SmallVector<unsigned> warpsPerCTA(rank, 1);
+  if (rank == 0 || order.size() != rank || numWarps == 0)
+    return warpsPerCTA;
+
+  unsigned remainingWarps = numWarps;
+  unsigned previousWarps = 1;
+  for (unsigned dim = 0; dim + 1 < rank; ++dim) {
+    unsigned axis = order[dim];
+    unsigned maxWarpsInDim =
+        std::max<unsigned>(1, static_cast<unsigned>(shape[axis]) /
+                                  shapePerWarp[axis]);
+    warpsPerCTA[axis] =
+        std::clamp<unsigned>(remainingWarps, 1, maxWarpsInDim);
+    remainingWarps /= warpsPerCTA[axis];
+    previousWarps *= warpsPerCTA[axis];
+  }
+  warpsPerCTA[order[rank - 1]] =
+      std::max<unsigned>(1, numWarps / previousWarps);
+  return warpsPerCTA;
+}
+
+static bool opIdxKMajor(unsigned opIdx, ArrayRef<unsigned> order) {
+  if (order.size() < 2)
+    return opIdx == 0;
+  return opIdx == 0 ? order[0] == 1 : order[0] == 0;
+}
+
+static SmallVector<unsigned>
+reselectMlsTileForShape(unsigned opIdx, bool kMajor, unsigned bitwidth,
+                        MlsElemBitTyKind elemBitTyKind, unsigned version,
+                        ArrayRef<int64_t> shape, unsigned numWarps,
+                        ArrayRef<unsigned> fallbackTile) {
+  auto candidates = hcuMls::MlsInsn::getMlsElemsTileCandidates(
+      opIdx, kMajor, bitwidth, elemBitTyKind, version,
+      hcuMls::MlsInterleaveKind::InterleaveNone);
+  for (int index = static_cast<int>(candidates.size()) - 1; index >= 0;
+       --index) {
+    unsigned nonKTile = candidates[index].first;
+    unsigned kTile = candidates[index].second;
+    SmallVector<unsigned> tile =
+        opIdx == 0 ? SmallVector<unsigned>{nonKTile, kTile}
+                   : SmallVector<unsigned>{kTile, nonKTile};
+    SmallVector<unsigned> storageTile = tile;
+    if (elemBitTyKind != MlsElemBitTyKind::None) {
+      auto instruction = hcuMls::MlsInsn::selectOrGetMlsInsn(
+          nonKTile, kTile, bitwidth, elemBitTyKind, opIdx, kMajor, version,
+          hcuMls::MlsInterleaveKind::InterleaveNone);
+      if (failed(instruction))
+        continue;
+      storageTile =
+          instruction->getMlsTile(hcuMls::MlsTileKind::Shared);
+    }
+    if (mlsTileFitsShape(storageTile, shape, numWarps))
+      return tile;
+  }
+  return SmallVector<unsigned>(fallbackTile.begin(), fallbackTile.end());
+}
+
+static MemDescType retypeMlsMemDesc(MemDescType memTy,
+                                    ArrayRef<int64_t> shape,
+                                    unsigned numWarpsForTile) {
+  Attribute encoding = memTy.getEncoding();
+  if (auto shared = dyn_cast_or_null<HCUMlsSharedEncodingAttr>(encoding)) {
+    SmallVector<int64_t> matrixShape;
+    if (shape.size() >= 2)
+      matrixShape.assign(shape.end() - 2, shape.end());
+    SmallVector<unsigned> mlsTile(shared.getMlsTile().begin(),
+                                  shared.getMlsTile().end());
+    if (matrixShape.size() == 2 && mlsTile.size() == 2 &&
+        !mlsTileFitsShape(mlsTile, matrixShape, numWarpsForTile)) {
+      SmallVector<unsigned> order(shared.getOrder().begin(),
+                                  shared.getOrder().end());
+      mlsTile = reselectMlsTileForShape(
+          shared.getOpIdx(), opIdxKMajor(shared.getOpIdx(), order),
+          shared.getElemBitWidth(),
+          static_cast<MlsElemBitTyKind>(shared.getElemBitTyKind()),
+          shared.getVersion(), matrixShape, numWarpsForTile, mlsTile);
+    }
+    encoding = HCUMlsSharedEncodingAttr::get(
+        memTy.getContext(), shared.getOpIdx(), mlsTile,
+        shared.getElemBitWidth(), shared.getElemBitTyKind(),
+        shared.getAlt2Kind(), shared.getVersion(), shared.getOrder(),
+        shared.getCGALayout());
+  }
+  return MemDescType::get(shape, memTy.getElementType(), encoding,
+                          memTy.getMemorySpace(), memTy.getMutableMemory());
+}
+
+static bool getBackwardSliceToPartition(Value v,
+                                        DataPartitionScheme &partitionScheme,
+                                        unsigned currentDim);
+
+static bool isMlsProducerOp(Operation *op) {
+  return isa<tta::MatrixLoadToLocalOp>(op);
+}
+
+static bool isMlsSharedValue(Value value) {
+  auto memDescType = dyn_cast<MemDescType>(value.getType());
+  return memDescType &&
+         isa<HCUMlsSharedEncodingAttr>(memDescType.getEncoding());
+}
+
+static bool trackMlsProducerChain(Value dest,
+                                  DataPartitionScheme &partitionScheme,
+                                  unsigned currentDim);
+
+static bool trackLocalStoreProducerChain(
+    Value dest, DataPartitionScheme &partitionScheme, unsigned currentDim);
+
+static bool trackMlsProducerChain(Value dest,
+                                  DataPartitionScheme &partitionScheme,
+                                  unsigned currentDim) {
+  for (Operation *user : dest.getUsers()) {
+    auto mlsOp = dyn_cast<tta::MatrixLoadToLocalOp>(user);
+    if (!mlsOp)
+      continue;
+    auto it = partitionScheme.opPartitionDims.find(user);
+    if (it != partitionScheme.opPartitionDims.end()) {
+      if (it->second != currentDim)
+        return false;
+    } else {
+      partitionScheme.ops.insert(user);
+      partitionScheme.opPartitionDims[user] = currentDim;
+    }
+    for (Operation *commitUser : user->getUsers()) {
+      auto commit = dyn_cast<AsyncCommitGroupOp>(commitUser);
+      if (!commit)
+        continue;
+      partitionScheme.ops.insert(commit);
+      partitionScheme.opPartitionDims[commit] = currentDim;
+      for (Operation *waitUser : commit->getUsers()) {
+        if (isa<AsyncWaitOp>(waitUser)) {
+          partitionScheme.ops.insert(waitUser);
+          partitionScheme.opPartitionDims[waitUser] = currentDim;
+        }
+      }
+    }
+    if (!getBackwardSliceToPartition(mlsOp.getBase(), partitionScheme,
+                                     currentDim))
+      return false;
+    for (Value index : mlsOp.getIndices())
+      if (!getBackwardSliceToPartition(index, partitionScheme, currentDim))
+        return false;
+  }
+  return true;
+}
+
+static bool trackLocalStoreProducerChain(
+    Value dest, DataPartitionScheme &partitionScheme, unsigned currentDim) {
+  for (Operation *user : dest.getUsers()) {
+    auto storeOp = dyn_cast<LocalStoreOp>(user);
+    if (!storeOp)
+      continue;
+    auto it = partitionScheme.opPartitionDims.find(storeOp);
+    if (it != partitionScheme.opPartitionDims.end()) {
+      if (it->second != currentDim)
+        return false;
+    } else {
+      partitionScheme.ops.insert(storeOp);
+      partitionScheme.opPartitionDims[storeOp] = currentDim;
+    }
+    if (!getBackwardSliceToPartition(storeOp.getSrc(), partitionScheme,
+                                     currentDim))
+      return false;
+  }
+  return true;
+}
+
 static bool needToSlice(Value v, unsigned dim, int size) {
+  auto shape = getShape(v);
+  if (shape.empty())
+    return false;
   if (dim == DataPartitionScheme::noOpPartitionDim)
     return true;
-  auto shape = getShape(v);
   return shape.size() > dim && shape[dim] > size;
+}
+
+static bool isPureTensorOp(Operation *op) {
+  return op->getNumRegions() == 0 && op->getNumResults() == 1 &&
+         isa<RankedTensorType>(op->getResult(0).getType()) &&
+         isMemoryEffectFree(op);
 }
 
 // Duplicate the op for different partition dims.
@@ -319,19 +794,21 @@ static bool rematerializeOp(Operation *op, DataPartitionScheme &partitionScheme,
     return true;
   }
 
-  if (isa<LocalAllocOp, arith::ConstantOp>(op)) {
+  if (isa<LocalAllocOp, arith::ConstantOp>(op) || isPureTensorOp(op)) {
     // assert op has a conflicting partition dim.
     auto existingDim = partitionScheme.opPartitionDims[op];
     assert(existingDim != currentDim && "op has no conflicting partition dim");
     partitionScheme.rematerializedOps[op].insert(existingDim);
     partitionScheme.rematerializedOps[op].insert(currentDim);
-    // Undo the partition of the dependency ops in the backward slice.
-    SetVector<Operation *> slice;
-    BackwardSliceOptions opt;
-    opt.omitBlockArguments = true;
-    (void)getBackwardSlice(op, &slice);
-    for (auto depOp : slice)
-      partitionScheme.undoPartition(depOp);
+    if (!isPureTensorOp(op)) {
+      // Undo the partition of the dependency ops in the backward slice.
+      SetVector<Operation *> slice;
+      BackwardSliceOptions opt;
+      opt.omitBlockArguments = true;
+      (void)getBackwardSlice(op, &slice);
+      for (auto depOp : slice)
+        partitionScheme.undoPartition(depOp);
+    }
     return true;
   }
   return false;
@@ -344,29 +821,36 @@ static bool getBackwardSliceToPartition(Value v,
   if (!needToSlice(v, currentDim, partitionScheme.numPartitions))
     return true;
   if (auto op = v.getDefiningOp()) {
-    // Check dim compatibility
+    // Keep the first partition dimension for the op itself. Pure tensor
+    // computations can be rematerialized along another path, whose operands
+    // still need to be visited with that path's dimension.
     if (!partitionScheme.ops.insert(op)) {
-      if (!isControlFlowOp(op) &&
-          partitionScheme.opPartitionDims[op] != currentDim) {
-        // Duplicate the op if possible.
-        if (!rematerializeOp(op, partitionScheme, currentDim)) {
-          LLVM_DEBUG({
-            LDBG("incompatible partitioning during backwards:");
-            LDBG("dim " << currentDim);
-            op->dump();
-          });
-          return false;
-        }
+      if (isControlFlowOp(op) ||
+          partitionScheme.opPartitionDims[op] == currentDim ||
+          (partitionScheme.rematerializedOps.contains(op) &&
+           partitionScheme.rematerializedOps[op].contains(currentDim)))
+        return true;
+      if (!rematerializeOp(op, partitionScheme, currentDim)) {
+        LLVM_DEBUG({
+          LDBG("incompatible partitioning during backwards:");
+          LDBG("dim " << currentDim);
+          op->dump();
+        });
+        return false;
       }
-      return true;
+      if (!isPureTensorOp(op))
+        return true;
+    } else {
+      partitionScheme.opPartitionDims[op] = currentDim;
     }
-    partitionScheme.opPartitionDims[op] = currentDim;
 
     // Flip dim when op is trans
     if (isa<TransOp, MemDescTransOp>(op))
       currentDim = partitionScheme.flipPartitionDim(currentDim);
 
-    if (auto expandDimsOp = dyn_cast<ExpandDimsOp>(op)) {
+    if (auto expandDimsOp = dyn_cast<ExpandDimsOp>(op);
+        expandDimsOp &&
+        currentDim != DataPartitionScheme::noOpPartitionDim) {
       // currentDim is the dim after expansion.
       assert(expandDimsOp.getAxis() != currentDim &&
              "expanded dim always has shape 1");
@@ -381,7 +865,7 @@ static bool getBackwardSliceToPartition(Value v,
             BroadcastOp, ExpandDimsOp, MakeRangeOp, SplatOp, ConvertLayoutOp,
             LoadOp, TransOp, MemDescTransOp,
             AtomicRMWOp, triton::AddPtrOp, DescriptorLoadOp,
-            LocalLoadOp,
+            LocalLoadOp, AsyncCommitGroupOp, AsyncWaitOp,
             nvidia_gpu::TMEMAllocOp, nvidia_gpu::TMEMLoadOp, FpToFpOp>(op)) {
       for (Value operand : op->getOperands())
         if (!getBackwardSliceToPartition(operand, partitionScheme, currentDim))
@@ -390,21 +874,64 @@ static bool getBackwardSliceToPartition(Value v,
       for (Value operand : op->getOperands())
         if (!getBackwardSliceToPartition(operand, partitionScheme, currentDim))
           return false;
-    } else if (isa<MemDescIndexOp>(op)) {
-      for (Value operand : op->getOperands())
-        if (!getBackwardSliceToPartition(operand, partitionScheme, currentDim + 1))
+    } else if (auto mlsOp = dyn_cast<tta::MatrixLoadToLocalOp>(op)) {
+      if (!getBackwardSliceToPartition(mlsOp.getDest(), partitionScheme,
+                                       currentDim) ||
+          !getBackwardSliceToPartition(mlsOp.getBase(), partitionScheme,
+                                       currentDim))
+        return false;
+      for (Value index : mlsOp.getIndices())
+        if (!getBackwardSliceToPartition(index, partitionScheme, currentDim))
           return false;
+      for (Value shape : mlsOp.getShape())
+        if (!getBackwardSliceToPartition(shape, partitionScheme, currentDim))
+          return false;
+      for (Value stride : mlsOp.getStrides())
+        if (!getBackwardSliceToPartition(stride, partitionScheme, currentDim))
+          return false;
+    } else if (isa<MemDescIndexOp>(op)) {
+      unsigned parentDim =
+          currentDim == DataPartitionScheme::noOpPartitionDim
+              ? currentDim
+              : currentDim + 1;
+      for (Value operand : op->getOperands())
+        if (!getBackwardSliceToPartition(operand, partitionScheme, parentDim))
+          return false;
+      if (isMlsSharedValue(op->getResult(0))) {
+        if (!trackMlsProducerChain(op->getResult(0), partitionScheme,
+                                   currentDim))
+          return false;
+      } else if (partitionScheme.producerSliced &&
+                 !trackLocalStoreProducerChain(op->getResult(0),
+                                               partitionScheme, currentDim)) {
+        return false;
+      }
     } else if (auto dotOp = dyn_cast<DotOpInterface>(op)) {
-      if (!getBackwardSliceToPartition(dotOp.getA(), partitionScheme, currentDim))
+      unsigned operandDim = currentDim == 0 ? 0 : 1;
+      partitionScheme.dotPartitionOperand[dotOp] = operandDim;
+      if (!getBackwardSliceToPartition(dotOp->getOperand(operandDim),
+                                       partitionScheme, currentDim))
         return false;
-      if (!getBackwardSliceToPartition(dotOp.getB(), partitionScheme, currentDim))
+      unsigned otherOperandDim = 1 - operandDim;
+      if (!getBackwardSliceToPartition(
+              dotOp->getOperand(otherOperandDim), partitionScheme,
+              DataPartitionScheme::noOpPartitionDim))
         return false;
-      if (!getBackwardSliceToPartition(dotOp->getOperand(2), partitionScheme, currentDim))
+      if (!getBackwardSliceToPartition(dotOp->getOperand(2), partitionScheme,
+                                       currentDim))
         return false;
-      partitionScheme.dotPartitionOperand[dotOp] = currentDim == 0 ? 0 : 1;
     } else if (isa<ttng::ReinterpretTensorDescOp, MakeTensorDescOp>(op)) {
       return true;
     } else if (auto allocOp = dyn_cast<triton::gpu::LocalAllocOp>(op)) {
+      if (partitionScheme.producerSliced && !allocOp.getSrc()) {
+        for (Operation *user : allocOp->getUsers()) {
+          if (isa<triton::gpu::LocalDeallocOp>(user)) {
+            partitionScheme.ops.insert(user);
+            partitionScheme.opPartitionDims[user] =
+                DataPartitionScheme::noOpPartitionDim;
+          }
+        }
+      }
       // Recurse into the source operand so that the data chain feeding the
       // allocation (e.g. truncf -> exp2 -> ... -> dot) is also partitioned.
       // Without this, the original full-width chain stays alive because the
@@ -413,6 +940,10 @@ static bool getBackwardSliceToPartition(Value v,
         if (!getBackwardSliceToPartition(allocOp.getSrc(), partitionScheme,
                                          currentDim))
           return false;
+      if (partitionScheme.producerSliced && !allocOp.getSrc() &&
+          !trackMlsProducerChain(allocOp.getResult(), partitionScheme,
+                                 currentDim))
+        return false;
       return true;
     } else if (auto ifOp = dyn_cast<scf::IfOp>(op)) {
       // track yield value
@@ -458,6 +989,8 @@ static bool getBackwardSliceToPartition(Value v,
         }
       }
       partitionScheme.opPartitionDims[forOp] = currentDim;
+      if (bbArg.getArgNumber() == 0)
+        return true;
       // track initial value
       auto initArg = forOp.getInitArgs()[bbArg.getArgNumber() - 1];
       if (!getBackwardSliceToPartition(initArg, partitionScheme, currentDim))
@@ -621,12 +1154,34 @@ static bool getSliceToPartition(Value root,
     if (currentDim == DataPartitionScheme::noOpPartitionDim)
       continue;
     if (op->hasTrait<OpTrait::Elementwise>() ||
-        isa<StoreOp, DescriptorStoreOp, AtomicRMWOp>(op)) {
+        isa<StoreOp, DescriptorStoreOp, AtomicRMWOp,
+            tta::MatrixStoreFromRegOp>(op)) {
       for (OpOperand &operand : op->getOpOperands()) {
         if (!getBackwardSliceToPartition(operand.get(), partitionScheme,
                                          currentDim))
           return false;
       }
+    } else if (auto dotOp = dyn_cast<DotOpInterface>(op)) {
+      // A dot can enter the forward closure through its loop-carried
+      // accumulator. In that case the initial backward walk did not visit the
+      // dot operands, leaving a sliced accumulator paired with full-size
+      // A/B values. Revisit the generic dot operands here before cloning.
+      auto dotPartitionIt = partitionScheme.dotPartitionOperand.find(op);
+      unsigned opndIndx =
+          dotPartitionIt == partitionScheme.dotPartitionOperand.end()
+              ? (currentDim == 0 ? 0 : 1)
+              : dotPartitionIt->second;
+      partitionScheme.dotPartitionOperand[dotOp] = opndIndx;
+      if (!getBackwardSliceToPartition(dotOp->getOperand(opndIndx),
+                                       partitionScheme, currentDim))
+        return false;
+      if (!getBackwardSliceToPartition(
+              dotOp->getOperand(1 - opndIndx), partitionScheme,
+              DataPartitionScheme::noOpPartitionDim))
+        return false;
+      if (!getBackwardSliceToPartition(dotOp->getOperand(2),
+                                       partitionScheme, currentDim))
+        return false;
     } else if (isa<nvidia_gpu::WarpGroupDotOp, nvidia_gpu::TCGen5MMAOp>(op)) {
       unsigned opndIndx = partitionScheme.dotPartitionOperand[op];
       if (!getBackwardSliceToPartition(op->getOperand(opndIndx),
@@ -683,7 +1238,8 @@ static bool computePartitionScheme(triton::FuncOp &funcOp,
       continue;
     }
 
-    // partition along M first, otherwise along N
+    // partition along the precomputed WASP dimension when available;
+    // otherwise preserve the legacy M-then-N selection.
     Value opndA = cast<DotOpInterface>(op).getA();
     Value opndB = cast<DotOpInterface>(op).getB();
     Value accumulator = cast<DotOpInterface>(op)->getResult(0);
@@ -700,18 +1256,30 @@ static bool computePartitionScheme(triton::FuncOp &funcOp,
       LDBG("partition not possible: shapePerCTA " << shapePerCTA.size());
       return false;
     }
-    int sliceSizeM = shapePerCTA[0] / 2;
-    int sliceSizeN = shapePerCTA[1] / 2;
+    auto waspPlan = hcuMls::getWaspSplitPlan(op);
+    unsigned requestedFactor = waspPlan ? waspPlan->factor : 2;
+    if (requestedFactor != 2)
+      return false;
+    int sliceSizeM = shapePerCTA[0] / requestedFactor;
+    int sliceSizeN = shapePerCTA[1] / requestedFactor;
     SmallVector<unsigned, 2> partitionDim, partitionSize;
 
-    if (sliceSizeM >= 16) {
-      partitionDim.push_back(0);
-      partitionSize.push_back(sliceSizeM);
-    }
-
-    if (sliceSizeN >= 16) {
-      partitionDim.push_back(1);
-      partitionSize.push_back(sliceSizeN);
+    if (waspPlan) {
+      unsigned dim = waspPlan->resultDim;
+      int sliceSize = dim == 0 ? sliceSizeM : sliceSizeN;
+      if (waspPlan->partitionedOperand != dim || sliceSize < 16)
+        return false;
+      partitionDim.push_back(dim);
+      partitionSize.push_back(sliceSize);
+    } else {
+      if (sliceSizeM >= 16) {
+        partitionDim.push_back(0);
+        partitionSize.push_back(sliceSizeM);
+      }
+      if (sliceSizeN >= 16) {
+        partitionDim.push_back(1);
+        partitionSize.push_back(sliceSizeN);
+      }
     }
 
     if (partitionDim.empty()) {
@@ -720,9 +1288,9 @@ static bool computePartitionScheme(triton::FuncOp &funcOp,
     }
 
     if (partitionScheme.numPartitions == 0) {
-      partitionScheme.numPartitions = 2;
+      partitionScheme.numPartitions = requestedFactor;
     } else {
-      if (partitionScheme.numPartitions != 2) {
+      if (partitionScheme.numPartitions != requestedFactor) {
         LDBG("partition not possible, in conflict with previous partition\n");
         return false;
       }
@@ -776,15 +1344,19 @@ static void rewriteRematerializedOps(triton::FuncOp &funcOp,
 
   hcu::OpBuilderWithAsyncTaskIds builder(funcOp.getContext());
 
-  // For each rematerialized op, create a new op and replace its user with it.
-  for (auto opDim : partitionScheme.rematerializedOps) {
-    auto oldOp = opDim.first;
+  // Clone users before definitions so operand rewrites also reach new users.
+  SetVector<Operation *> rematOps;
+  for (const auto &entry : partitionScheme.rematerializedOps)
+    rematOps.insert(entry.first);
+  rematOps = topologicalSort(rematOps);
+  for (Operation *oldOp : llvm::reverse(rematOps)) {
+    const auto &dims = partitionScheme.rematerializedOps[oldOp];
     builder.setInsertionPoint(oldOp);
     builder.setAsyncTaskIdsFromOp(oldOp);
 
     // Skip the first dim which will be using the original op.
-    for (unsigned i = 1; i < opDim.second.size(); i++) {
-      unsigned dim = opDim.second[i];
+    for (unsigned i = 1; i < dims.size(); i++) {
+      unsigned dim = dims[i];
       LLVM_DEBUG({
         LDBG("rewriting op along dim " << dim << ":");
         oldOp->dump();
@@ -811,7 +1383,7 @@ static void rewriteRematerializedOps(triton::FuncOp &funcOp,
         auto viewOp = builder.createWithAsyncTaskIds<MemDescSubsliceOp>(
             allocOp.getLoc(), slicedMemdescType, allocOp.getResult(), offsets);
         newOp = viewOp;
-      } else if (isa<arith::ConstantOp>(oldOp)) {
+      } else if (isa<arith::ConstantOp>(oldOp) || isPureTensorOp(oldOp)) {
         newOp = builder.clone(*oldOp);
       } else {
         llvm_unreachable("Unexpected op");
@@ -829,12 +1401,17 @@ static void rewriteRematerializedOps(triton::FuncOp &funcOp,
       // replace the users that have same partition dim with the op.
       auto dimMatches = [&](OpOperand &operand) {
         auto user = operand.getOwner();
-        assert(partitionScheme.opPartitionDims.contains(user) &&
-               "user not partitioned");
-        unsigned userDim = partitionScheme.opPartitionDims[user];
+        auto it = partitionScheme.opPartitionDims.find(user);
+        if (it == partitionScheme.opPartitionDims.end())
+          return false;
+        unsigned userDim = it->second;
         if (isa<TransOp, MemDescTransOp>(user)) {
           // flip userDim for trans
           userDim = partitionScheme.flipPartitionDim(userDim);
+        } else if (auto expand = dyn_cast<ExpandDimsOp>(user)) {
+          if (userDim != DataPartitionScheme::noOpPartitionDim &&
+              expand.getAxis() < userDim)
+            --userDim;
         } else if (auto dotOp = dyn_cast<nvidia_gpu::WarpGroupDotOp>(user)) {
           // infer userDim for dot
           assert(partitionScheme.dotPartitionOperand.contains(user) &&
@@ -842,6 +1419,16 @@ static void rewriteRematerializedOps(triton::FuncOp &funcOp,
           unsigned opndIndx = partitionScheme.dotPartitionOperand[user];
           if (userDim == 0 && opndIndx == 1 || userDim == 1 && opndIndx == 0)
             userDim = DataPartitionScheme::noOpPartitionDim;
+        } else if (isa<DotOpInterface>(user)) {
+          unsigned index = operand.getOperandNumber();
+          if (index < 2 && index != partitionScheme.dotPartitionOperand[user])
+            userDim = DataPartitionScheme::noOpPartitionDim;
+          else if (auto scaled = dyn_cast<triton::DotScaledOp>(user);
+                   scaled && index >= 3) {
+            unsigned side = index == 3 && scaled.getAScale() ? 0 : 1;
+            userDim =
+                side == userDim ? 0 : DataPartitionScheme::noOpPartitionDim;
+          }
         }
 
         if (userDim != dim)
@@ -862,6 +1449,16 @@ static Operation *sliceOp(Value v, int offset, IRMapping &mappings,
                           IRMapping &reverseMappings,
                           DataPartitionScheme &partitionScheme);
 
+static void mapOpIdentity(Operation *op, IRMapping &mappings,
+                          IRMapping &reverseMappings) {
+  mappings.map(op, op);
+  reverseMappings.map(op, op);
+  for (Value value : op->getResults()) {
+    mappings.map(value, value);
+    reverseMappings.map(value, value);
+  }
+}
+
 static Operation *sliceOp(Operation *op, int offset, IRMapping &mappings,
                           IRMapping &reverseMappings,
                           DataPartitionScheme &partitionScheme) {
@@ -874,6 +1471,12 @@ static Operation *sliceOp(Operation *op, int offset, IRMapping &mappings,
 
   unsigned dim = partitionScheme.opPartitionDims[op];
   unsigned numOfPartitions = partitionScheme.numPartitions;
+  if (!partitionScheme.producerSliced &&
+      isa<MemDescIndexOp>(op) &&
+      isMlsSharedValue(op->getResult(0))) {
+    mapOpIdentity(op, mappings, reverseMappings);
+    return op;
+  }
 
   LLVM_DEBUG({
     LDBG("slicing along dim " << dim << ":");
@@ -898,9 +1501,9 @@ static Operation *sliceOp(Operation *op, int offset, IRMapping &mappings,
       auto v = op->getResult(0);
       auto newV = newOp->getResult(0);
       bool needRetype = true;
-      if (dim == DataPartitionScheme::noOpPartitionDim) {
-        // Just duplicate the op for noOpPartitionDim
-        needRetype = false;
+    if (dim == DataPartitionScheme::noOpPartitionDim) {
+      // Just duplicate the op for noOpPartitionDim
+      needRetype = false;
       } else if (isa<nvidia_gpu::WarpGroupDotOp, nvidia_gpu::TCGen5MMAOp>(op)) {
         assert(partitionScheme.dotPartitionOperand.contains(op) &&
                "no operand info");
@@ -941,8 +1544,10 @@ static Operation *sliceOp(Operation *op, int offset, IRMapping &mappings,
                                      type.getShape().end()};
           int sliceSize = shape[dim] / numOfPartitions;
           shape[dim] = sliceSize;
+          Attribute newEncoding =
+              repairMfmaEncodingForShape(type.getEncoding(), shape);
           auto newType = RankedTensorType::get(shape, type.getElementType(),
-                                               type.getEncoding());
+                                               newEncoding);
           newV.setType(newType);
         } else if (auto type = dyn_cast<TensorDescType>(v.getType())) {
           auto blockType = type.getBlockType();
@@ -963,20 +1568,49 @@ static Operation *sliceOp(Operation *op, int offset, IRMapping &mappings,
 
   // slice operands first
   Operation *newOp;
-  if ((dim == DataPartitionScheme::noOpPartitionDim) ||
+  if ((dim == DataPartitionScheme::noOpPartitionDim &&
+       !isa<LocalLoadOp, tta::MatrixLoadToLocalOp, AsyncCommitGroupOp,
+            AsyncWaitOp>(op)) ||
       op->hasTrait<OpTrait::Elementwise>() ||
       isa<ConvertLayoutOp, BroadcastOp, SplatOp, ExpandDimsOp, FpToFpOp,
           AtomicRMWOp>(op)) {
     for (Value operand : op->getOperands())
       sliceOp(operand, offset, mappings, reverseMappings, partitionScheme);
     newOp = cloneAndSetResultType(op);
+    if (auto indexOp = dyn_cast<MemDescIndexOp>(op)) {
+      auto parentType = dyn_cast<MemDescType>(newOp->getOperand(0).getType());
+      if (parentType) {
+        SmallVector<int64_t> resultShape(parentType.getShape().begin() + 1,
+                                         parentType.getShape().end());
+        auto resultType = MemDescType::get(
+            resultShape, parentType.getElementType(), parentType.getEncoding(),
+            parentType.getMemorySpace(), parentType.getMutableMemory());
+        newOp->getResult(0).setType(resultType);
+      }
+    }
+    if (partitionScheme.producerSliced) {
+      if (auto localLoadOp = dyn_cast<LocalLoadOp>(op)) {
+        Value mappedSrc = mappings.lookupOrNull(localLoadOp.getSrc());
+        auto srcType =
+            mappedSrc ? dyn_cast<MemDescType>(mappedSrc.getType())
+                      : MemDescType();
+        auto resultType =
+            dyn_cast<RankedTensorType>(newOp->getResult(0).getType());
+        if (srcType && resultType &&
+            srcType.getShape() != resultType.getShape()) {
+          newOp->getResult(0).setType(RankedTensorType::get(
+              srcType.getShape(), resultType.getElementType(),
+              resultType.getEncoding()));
+        }
+      }
+    }
   } else if (auto allocOp = dyn_cast<triton::gpu::LocalAllocOp>(op)) {
     // Empty pipelined buffers (e.g. matmul A/B: local_alloc : () -> memdesc)
     // are shared by load (full tile) and MMA (M-sliced). Cloning them creates
     // extra LDS (192KB instead of 128KB). Keep the original alloc; LocalLoad
     // creates memdesc_subslice views. Only clone allocs that materialize a
     // tensor src (e.g. FA P staging: local_alloc %tensor).
-    if (!allocOp.getSrc()) {
+    if (!allocOp.getSrc() && !partitionScheme.producerSliced) {
       mappings.map(op, op);
       reverseMappings.map(op, op);
       for (Value v : op->getResults()) {
@@ -984,6 +1618,127 @@ static Operation *sliceOp(Operation *op, int offset, IRMapping &mappings,
         reverseMappings.map(v, v);
       }
       return op;
+    }
+    if (!allocOp.getSrc() && partitionScheme.producerSliced &&
+        !isa<HCUMlsSharedEncodingAttr>(
+            cast<MemDescType>(allocOp.getType()).getEncoding())) {
+      auto partAttr = op->getAttr("ttg.partition");
+      if (dim != DataPartitionScheme::noOpPartitionDim && offset == 0) {
+        auto memTy = allocOp.getType();
+        SmallVector<int64_t> shape(memTy.getShape().begin(),
+                                   memTy.getShape().end());
+        assert(dim < shape.size() && "swizzled alloc partition dim OOB");
+        shape[dim] /= static_cast<int64_t>(numOfPartitions);
+        SmallVector<int64_t> allocShape(memTy.getAllocShape().begin(),
+                                        memTy.getAllocShape().end());
+        if (!allocShape.empty() && dim < allocShape.size())
+          allocShape[dim] /= static_cast<int64_t>(numOfPartitions);
+        auto slicedType = allocShape.empty()
+                              ? MemDescType::get(
+                                    shape, memTy.getElementType(),
+                                    memTy.getEncoding(), memTy.getMemorySpace(),
+                                    memTy.getMutableMemory())
+                              : MemDescType::get(
+                                    shape, memTy.getElementType(),
+                                    memTy.getEncoding(), memTy.getMemorySpace(),
+                                    memTy.getMutableMemory(), allocShape);
+        allocOp.getResult().setType(slicedType);
+        hcu::setAsyncTaskIds(op, sliceTaskIds);
+        if (partAttr)
+          op->setAttr("ttg.partition", partAttr);
+        mappings.map(op, op);
+        reverseMappings.map(op, op);
+        for (Value value : op->getResults()) {
+          mappings.map(value, value);
+          reverseMappings.map(value, value);
+        }
+        return op;
+      }
+      if (dim != DataPartitionScheme::noOpPartitionDim && offset > 0) {
+        builder.setInsertionPoint(op);
+        newOp = builder.clone(*op);
+        hcu::setAsyncTaskIds(newOp, sliceTaskIds);
+        if (partAttr)
+          newOp->setAttr("ttg.partition", partAttr);
+        mappings.map(op, newOp);
+        reverseMappings.map(newOp, op);
+        mappings.map(op->getResult(0), newOp->getResult(0));
+        reverseMappings.map(newOp->getResult(0), op->getResult(0));
+        return newOp;
+      }
+      mappings.map(op, op);
+      reverseMappings.map(op, op);
+      for (Value value : op->getResults()) {
+        mappings.map(value, value);
+        reverseMappings.map(value, value);
+      }
+      return op;
+    }
+    if (!allocOp.getSrc() && partitionScheme.producerSliced &&
+        isa<HCUMlsSharedEncodingAttr>(
+            cast<MemDescType>(allocOp.getType()).getEncoding())) {
+      auto originalTaskIds = hcu::getAsyncTaskIdsFromAttr(op);
+      builder.setAsynTaskIdsFromArray(originalTaskIds);
+      if (dim != DataPartitionScheme::noOpPartitionDim) {
+        auto memTy = allocOp.getType();
+        SmallVector<int64_t> shape{memTy.getShape().begin(),
+                                   memTy.getShape().end()};
+        assert(dim < shape.size() && "MLS alloc partition dim OOB");
+        shape[dim] /= static_cast<int64_t>(numOfPartitions);
+        unsigned writerWarps = 0;
+        for (Operation *user : op->getUsers()) {
+          Operation *mlsUser = user;
+          if (auto indexOp = dyn_cast<MemDescIndexOp>(user)) {
+            for (Operation *indexUser : indexOp.getResult().getUsers()) {
+              if (isMlsProducerOp(indexUser)) {
+                mlsUser = indexUser;
+                break;
+              }
+            }
+          }
+          if (auto encoding = mlsUser->getAttrOfType<tta::MlsEncodingAttr>(
+                  tta::MlsEncodingAttr::getMnemonic())) {
+            unsigned warps = 1;
+            for (unsigned count : encoding.getWarpsPerCTA())
+              warps *= count;
+            writerWarps = std::max(writerWarps, warps);
+          }
+        }
+        if (!writerWarps)
+          writerWarps = std::max<unsigned>(1, lookupNumWarps(op));
+        unsigned warpsPerPartition =
+            std::max<unsigned>(1, writerWarps / numOfPartitions);
+        auto slicedType = retypeMlsMemDesc(memTy, shape, warpsPerPartition);
+        builder.setInsertionPoint(op);
+        newOp = builder.clone(*op);
+        newOp->getResult(0).setType(slicedType);
+        hcu::setAsyncTaskIds(newOp, originalTaskIds);
+        if (auto partitionAttr = op->getAttr("ttg.partition"))
+          newOp->setAttr("ttg.partition", partitionAttr);
+        mappings.map(op, newOp);
+        reverseMappings.map(newOp, op);
+        mappings.map(allocOp.getResult(), newOp->getResult(0));
+        reverseMappings.map(newOp->getResult(0), allocOp.getResult());
+        builder.setAsynTaskIdsFromArray(sliceTaskIds);
+        return newOp;
+      }
+      newOp = cloneAndSetResultType(op);
+      hcu::setAsyncTaskIds(newOp, originalTaskIds);
+      if (auto partitionAttr = op->getAttr("ttg.partition"))
+        newOp->setAttr("ttg.partition", partitionAttr);
+      if (dim != DataPartitionScheme::noOpPartitionDim) {
+        auto memTy = allocOp.getType();
+        SmallVector<int64_t> shape{memTy.getShape().begin(),
+                                   memTy.getShape().end()};
+        shape[dim] /= static_cast<int64_t>(numOfPartitions);
+        unsigned writerWarps = std::max<unsigned>(1, lookupNumWarps(op));
+        auto slicedType = retypeMlsMemDesc(
+            memTy, shape,
+            std::max<unsigned>(1, writerWarps / numOfPartitions));
+        newOp->getResult(0).setType(slicedType);
+      }
+      builder.setAsynTaskIdsFromArray(sliceTaskIds);
+      return newOp;
     }
     for (Value operand : op->getOperands())
       sliceOp(operand, offset, mappings, reverseMappings, partitionScheme);
@@ -1089,7 +1844,13 @@ static Operation *sliceOp(Operation *op, int offset, IRMapping &mappings,
                                valType.getShape().end()};
     int sliceSize = shape[dim] / numOfPartitions;
     shape[dim] = sliceSize;
-    auto newValType = valType.clone(shape);
+    ShapedType newValType = valType.clone(shape);
+    if (auto rankedType = dyn_cast<RankedTensorType>(valType)) {
+      Attribute newEncoding =
+          repairMfmaEncodingForShape(rankedType.getEncoding(), shape);
+      newValType =
+          RankedTensorType::get(shape, rankedType.getElementType(), newEncoding);
+    }
     auto newValAttr = valAttr.resizeSplat(newValType);
     newOp = builder.createWithAsyncTaskIds<arith::ConstantOp>(op->getLoc(),
                                                               newValAttr);
@@ -1125,7 +1886,12 @@ static Operation *sliceOp(Operation *op, int offset, IRMapping &mappings,
       Operation *srcDef = src.getDefiningOp();
       auto srcAlloc = dyn_cast_or_null<LocalAllocOp>(srcDef);
       bool sliceSrcAlloc = srcAlloc && srcAlloc.getSrc();
-      if (sliceSrcAlloc) {
+      bool isMls = isMlsSharedValue(src);
+      bool followSlicedProducer = partitionScheme.producerSliced;
+      bool followMlsProducer =
+          isMls && (partitionScheme.producerSliced ||
+                    dim == DataPartitionScheme::noOpPartitionDim);
+      if (sliceSrcAlloc || followMlsProducer || followSlicedProducer) {
         sliceOp(src, offset, mappings, reverseMappings, partitionScheme);
         if (Value mappedSrc = mappings.lookupOrNull(src))
           mappings.map(localLdOp.getSrc(), mappedSrc);
@@ -1177,6 +1943,68 @@ static Operation *sliceOp(Operation *op, int offset, IRMapping &mappings,
         sliceOp(operand, offset, mappings, reverseMappings, partitionScheme);
     }
     newOp = cloneAndSetResultType(op);
+    if (partitionScheme.producerSliced) {
+      if (auto localLoadOp = dyn_cast<LocalLoadOp>(op)) {
+        Value mappedSrc = mappings.lookupOrNull(localLoadOp.getSrc());
+        auto srcType = mappedSrc ? dyn_cast<MemDescType>(mappedSrc.getType())
+                                 : MemDescType();
+        auto resultType =
+            dyn_cast<RankedTensorType>(newOp->getResult(0).getType());
+        if (srcType && resultType &&
+            srcType.getShape() != resultType.getShape()) {
+          newOp->getResult(0).setType(RankedTensorType::get(
+              srcType.getShape(), resultType.getElementType(),
+              resultType.getEncoding()));
+        }
+      }
+    }
+  } else if (isa<tta::MatrixStoreFromRegOp>(op)) {
+    // MLS matrix_store uses block-level scalar indices (pid * BLOCK_*), not
+    // MakeRange. After M/N-splitting the value tile, bump indices[dim] for
+    // consumer offset>0 so the two halves land at distinct GMEM bases
+    // (same idea as DescriptorStore / MatrixLoad TwoPTwoC). Also shrink
+    // tensorShape to the sliced tile.
+    for (Value operand : op->getOperands())
+      sliceOp(operand, offset, mappings, reverseMappings, partitionScheme);
+
+    auto matrixStore = cast<tta::MatrixStoreFromRegOp>(op);
+    SmallVector<int32_t> tensorShape(matrixStore.getTensorShape().begin(),
+                                     matrixStore.getTensorShape().end());
+    ValueRange indices = matrixStore.getIndices();
+
+    int sliceSize = 0;
+    if (dim != DataPartitionScheme::noOpPartitionDim) {
+      assert(dim < tensorShape.size() &&
+             "matrix_store partition dim exceeds tensorShape rank");
+      assert(tensorShape[dim] % static_cast<int>(numOfPartitions) == 0 &&
+             "matrix_store tensorShape not divisible by WASP partitions");
+      sliceSize = tensorShape[dim] / static_cast<int>(numOfPartitions);
+      tensorShape[dim] = sliceSize;
+
+      if (offset != 0) {
+        assert(static_cast<unsigned>(dim) < indices.size() &&
+               "matrix_store missing index for partition dim");
+        Value idx = indices[dim];
+        Value mapped = mappings.lookupOrNull(idx);
+        if (!mapped)
+          mapped = idx;
+        builder.setInsertionPoint(op);
+        Value offVal = builder.createWithAsyncTaskIds<arith::ConstantIntOp>(
+            op->getLoc(), offset * sliceSize, 32);
+        Value newIdx = builder.createWithAsyncTaskIds<arith::AddIOp>(
+            op->getLoc(), mapped, offVal);
+        // Remap only for this store clone — do not replace other uses of the
+        // block offset (e.g. producers) in this partition's mapping.
+        mappings.map(idx, newIdx);
+        reverseMappings.map(newIdx, idx);
+      }
+    }
+
+    newOp = cloneAndSetResultType(op);
+    if (dim != DataPartitionScheme::noOpPartitionDim) {
+      newOp->setAttr("tensorShape",
+                     builder.getDenseI32ArrayAttr(tensorShape));
+    }
   } else if (isa<DescriptorLoadOp, DescriptorStoreOp>(op)) {
     SmallVector<int64_t> shape;
     Value coordVal;
@@ -1212,21 +2040,232 @@ static Operation *sliceOp(Operation *op, int offset, IRMapping &mappings,
     }
   } else if (auto tensorDescOp = dyn_cast<MakeTensorDescOp>(op)) {
     newOp = cloneAndSetResultType(op);
+  } else if (auto mlsOp = dyn_cast<tta::MatrixLoadToLocalOp>(op)) {
+    bool shareFullTileMls = !partitionScheme.producerSliced;
+    if (shareFullTileMls) {
+      if (Operation *existing = partitionScheme.sharedMlsClones.lookup(op)) {
+        mappings.map(op, existing);
+        reverseMappings.map(existing, op);
+        for (auto [oldValue, newValue] :
+             llvm::zip(op->getResults(), existing->getResults())) {
+          mappings.map(oldValue, newValue);
+          reverseMappings.map(newValue, oldValue);
+        }
+        return existing;
+      }
+    }
+
+    auto originalTaskIds = hcu::getAsyncTaskIdsFromAttr(op);
+    builder.setAsynTaskIdsFromArray(originalTaskIds);
+    sliceOp(mlsOp.getDest(), offset, mappings, reverseMappings, partitionScheme);
+    sliceOp(mlsOp.getBase(), offset, mappings, reverseMappings, partitionScheme);
+    for (Value index : mlsOp.getIndices())
+      sliceOp(index, offset, mappings, reverseMappings, partitionScheme);
+    for (Value shape : mlsOp.getShape())
+      sliceOp(shape, offset, mappings, reverseMappings, partitionScheme);
+    for (Value stride : mlsOp.getStrides())
+      sliceOp(stride, offset, mappings, reverseMappings, partitionScheme);
+
+    SmallVector<int32_t> tensorShape(mlsOp.getTensorShape().begin(),
+                                     mlsOp.getTensorShape().end());
+    bool sliceMlsWrite =
+        dim != DataPartitionScheme::noOpPartitionDim &&
+        partitionScheme.producerSliced;
+    int sliceSize = 0;
+    if (sliceMlsWrite) {
+      assert(dim < tensorShape.size() &&
+             "MLS partition dim exceeds tensorShape rank");
+      sliceSize = tensorShape[dim] / static_cast<int>(numOfPartitions);
+      tensorShape[dim] = sliceSize;
+    }
+
+    builder.setInsertionPoint(op);
+    SmallVector<Value> indices;
+    for (auto [index, value] : llvm::enumerate(mlsOp.getIndices())) {
+      Value mapped = mappings.lookupOrNull(value);
+      if (!mapped)
+        mapped = value;
+      if (sliceMlsWrite && index == dim && offset != 0) {
+        Value offsetValue = builder.createWithAsyncTaskIds<arith::ConstantIntOp>(
+            op->getLoc(), offset * sliceSize, 32);
+        mapped = builder.createWithAsyncTaskIds<arith::AddIOp>(
+            op->getLoc(), mapped, offsetValue);
+      }
+      indices.push_back(mapped);
+    }
+    SmallVector<Value> shapeValues;
+    for (Value value : mlsOp.getShape()) {
+      Value mapped = mappings.lookupOrNull(value);
+      shapeValues.push_back(mapped ? mapped : value);
+    }
+    SmallVector<Value> strideValues;
+    for (Value value : mlsOp.getStrides()) {
+      Value mapped = mappings.lookupOrNull(value);
+      strideValues.push_back(mapped ? mapped : value);
+    }
+    Value base = mappings.lookupOrNull(mlsOp.getBase());
+    if (!base)
+      base = mlsOp.getBase();
+    Value dest = mappings.lookupOrNull(mlsOp.getDest());
+    assert(dest && "MLS dest must be mapped before matrix_load_to_local");
+    auto clonedMls = builder.createWithAsyncTaskIds<tta::MatrixLoadToLocalOp>(
+        op->getLoc(), base, shapeValues, strideValues, tensorShape, indices,
+        mlsOp.getBoundaryCheck(), mlsOp.getCache(), mlsOp.getEvict(),
+        mlsOp.getIsVolatile(), dest);
+    if (partitionScheme.producerSliced)
+      hcu::setAsyncTaskIds(clonedMls, sliceTaskIds);
+    else
+      hcu::setAsyncTaskIds(clonedMls, originalTaskIds);
+    if (auto partitionAttr = op->getAttr("ttg.partition"))
+      clonedMls->setAttr("ttg.partition", partitionAttr);
+
+    if (auto oldEncoding =
+            op->getAttrOfType<tta::MlsEncodingAttr>(
+                tta::MlsEncodingAttr::getMnemonic())) {
+      SmallVector<unsigned> mlsTile(oldEncoding.getMlsTile().begin(),
+                                    oldEncoding.getMlsTile().end());
+      SmallVector<unsigned> order(oldEncoding.getOrder().begin(),
+                                  oldEncoding.getOrder().end());
+      unsigned oldWarps = 1;
+      for (unsigned warps : oldEncoding.getWarpsPerCTA())
+        oldWarps *= warps;
+      SmallVector<unsigned> newWarpsPerCTA;
+      if (!sliceMlsWrite) {
+        newWarpsPerCTA.assign(oldEncoding.getWarpsPerCTA().begin(),
+                              oldEncoding.getWarpsPerCTA().end());
+      } else {
+        unsigned warpsPerPart =
+            std::max<unsigned>(1, oldWarps / numOfPartitions);
+        SmallVector<int64_t> slicedShape(tensorShape.begin(),
+                                         tensorShape.end());
+        if (!mlsTileFitsShape(mlsTile, slicedShape, warpsPerPart)) {
+          mlsTile = reselectMlsTileForShape(
+              oldEncoding.getOpIdx(),
+              opIdxKMajor(oldEncoding.getOpIdx(), order),
+              oldEncoding.getElemBitWidth(),
+              static_cast<MlsElemBitTyKind>(oldEncoding.getElemBitTyKind()),
+              oldEncoding.getVersion(), slicedShape, warpsPerPart, mlsTile);
+        }
+        newWarpsPerCTA = warpsPerCTAMatrixLoad(
+            slicedShape, mlsTile, order, warpsPerPart);
+      }
+      auto newEncoding = tta::MlsEncodingAttr::get(
+          op->getContext(), oldEncoding.getOpIdx(), mlsTile,
+          oldEncoding.getElemBitWidth(), oldEncoding.getElemBitTyKind(),
+          oldEncoding.getAlt2Kind(), oldEncoding.getVersion(), order,
+          newWarpsPerCTA);
+      clonedMls->setAttr(tta::MlsEncodingAttr::getMnemonic(), newEncoding);
+    }
+
+    mappings.map(op, clonedMls.getOperation());
+    reverseMappings.map(clonedMls.getOperation(), op);
+    mappings.map(op->getResult(0), clonedMls.getResult());
+    reverseMappings.map(clonedMls.getResult(), op->getResult(0));
+    newOp = clonedMls.getOperation();
+    if (shareFullTileMls)
+      partitionScheme.sharedMlsClones[op] = newOp;
+    builder.setAsynTaskIdsFromArray(sliceTaskIds);
+  } else if (isa<AsyncCommitGroupOp, AsyncWaitOp>(op)) {
+    bool shareFullTileMls = !partitionScheme.producerSliced;
+    if (shareFullTileMls) {
+      if (Operation *existing = partitionScheme.sharedMlsClones.lookup(op)) {
+        mappings.map(op, existing);
+        reverseMappings.map(existing, op);
+        for (auto [oldValue, newValue] :
+             llvm::zip(op->getResults(), existing->getResults())) {
+          mappings.map(oldValue, newValue);
+          reverseMappings.map(newValue, oldValue);
+        }
+        return existing;
+      }
+    }
+    auto originalTaskIds = hcu::getAsyncTaskIdsFromAttr(op);
+    builder.setAsynTaskIdsFromArray(originalTaskIds);
+    for (Value operand : op->getOperands())
+      sliceOp(operand, offset, mappings, reverseMappings, partitionScheme);
+    newOp = cloneAndSetResultType(op);
+    if (partitionScheme.producerSliced)
+      hcu::setAsyncTaskIds(newOp, sliceTaskIds);
+    else
+      hcu::setAsyncTaskIds(newOp, originalTaskIds);
+    if (auto partitionAttr = op->getAttr("ttg.partition"))
+      newOp->setAttr("ttg.partition", partitionAttr);
+    if (shareFullTileMls)
+      partitionScheme.sharedMlsClones[op] = newOp;
+    builder.setAsynTaskIdsFromArray(sliceTaskIds);
   } else if (auto memDescIndexOp = dyn_cast<MemDescIndexOp>(op)) {
-    // Keep the full stage tile (e.g. 128x128). Do not slice/clone the
-    // underlying empty LocalAlloc — MMA takes an M-subslice later via
-    // LocalLoad's memdesc_subslice, while load still stores the full tile.
+    Value parent = memDescIndexOp.getSrc();
+    if (isMlsSharedValue(op->getResult(0))) {
+      assert(partitionScheme.producerSliced &&
+             "OneP2C MLS MemDescIndex should be identity-mapped");
+      Operation *parentOp = parent.getDefiningOp();
+      if (parentOp && partitionScheme.ops.contains(parentOp)) {
+        sliceOp(parent, offset, mappings, reverseMappings, partitionScheme);
+      } else if (auto parentAlloc = dyn_cast_or_null<LocalAllocOp>(parentOp)) {
+        if (isa<HCUMlsSharedEncodingAttr>(
+                cast<MemDescType>(parentAlloc.getType()).getEncoding()) &&
+            !mappings.contains(parentAlloc)) {
+          unsigned parentDim = dim + 1;
+          auto memTy = cast<MemDescType>(parentAlloc.getType());
+          SmallVector<int64_t> shape(memTy.getShape().begin(),
+                                     memTy.getShape().end());
+          assert(parentDim < shape.size() &&
+                 "MLS parent partition dim out of range");
+          shape[parentDim] /= numOfPartitions;
+          auto slicedTy = MemDescType::get(
+              shape, memTy.getElementType(), memTy.getEncoding(),
+              memTy.getMemorySpace(), memTy.getMutableMemory());
+          builder.setInsertionPoint(parentAlloc);
+          auto originalTaskIds = hcu::getAsyncTaskIdsFromAttr(parentAlloc);
+          builder.setAsynTaskIdsFromArray(originalTaskIds);
+          auto newAlloc = builder.createWithAsyncTaskIds<LocalAllocOp>(
+              parentAlloc.getLoc(), slicedTy);
+          hcu::setAsyncTaskIds(newAlloc, originalTaskIds);
+          if (auto partitionAttr = parentAlloc->getAttr("ttg.partition"))
+            newAlloc->setAttr("ttg.partition", partitionAttr);
+          mappings.map(parentAlloc.getOperation(), newAlloc.getOperation());
+          reverseMappings.map(newAlloc.getOperation(),
+                              parentAlloc.getOperation());
+          mappings.map(parentAlloc.getResult(), newAlloc.getResult());
+          reverseMappings.map(newAlloc.getResult(), parentAlloc.getResult());
+          builder.setAsynTaskIdsFromArray(sliceTaskIds);
+        }
+      }
+    } else if (partitionScheme.producerSliced &&
+               dim != DataPartitionScheme::noOpPartitionDim) {
+      sliceOp(parent, offset, mappings, reverseMappings, partitionScheme);
+    }
     builder.setInsertionPoint(op);
     newOp = builder.clone(*op, mappings);
-    hcu::setAsyncTaskIds(newOp, sliceTaskIds);
+    if (isMlsSharedValue(op->getResult(0))) {
+      auto originalTaskIds = hcu::getAsyncTaskIdsFromAttr(op);
+      hcu::setAsyncTaskIds(newOp, originalTaskIds);
+      if (auto partitionAttr = op->getAttr("ttg.partition"))
+        newOp->setAttr("ttg.partition", partitionAttr);
+    } else if (partitionScheme.producerSliced) {
+      hcu::setAsyncTaskIds(newOp, sliceTaskIds);
+      if (auto partitionAttr = op->getAttr("ttg.partition"))
+        newOp->setAttr("ttg.partition", partitionAttr);
+    } else {
+      hcu::setAsyncTaskIds(newOp, sliceTaskIds);
+    }
     mappings.map(op, newOp);
     reverseMappings.map(newOp, op);
-    for (auto [oldV, newV] :
+    for (auto [oldValue, newValue] :
          llvm::zip(op->getResults(), newOp->getResults())) {
-      mappings.map(oldV, newV);
-      reverseMappings.map(newV, oldV);
+      if (isMlsSharedValue(oldValue) || partitionScheme.producerSliced) {
+        Value mappedParent = mappings.lookupOrNull(parent);
+        auto parentType = cast<MemDescType>(
+            (mappedParent ? mappedParent : parent).getType());
+        SmallVector<int64_t> resultShape(parentType.getShape().begin() + 1,
+                                         parentType.getShape().end());
+        newValue.setType(MemDescType::get(
+            resultShape, parentType.getElementType(), parentType.getEncoding(),
+            parentType.getMemorySpace(), parentType.getMutableMemory()));
+      }
+      mappings.map(oldValue, newValue);
+      reverseMappings.map(newValue, oldValue);
     }
-    // Intentionally do not retype: result stays full MxK / KxN.
   } else if (auto tensorDescOp = dyn_cast<ttng::ReinterpretTensorDescOp>(op)) {
     newOp = cloneAndSetResultType(op);
   } else if (isa<TransOp, MemDescTransOp>(op)) {
@@ -1243,8 +2282,10 @@ static Operation *sliceOp(Operation *op, int offset, IRMapping &mappings,
           shape, descType.getElementType(), descType.getEncoding(),
           descType.getMemorySpace(), descType.getMutableMemory());
     } else if (auto tensorType = dyn_cast<RankedTensorType>(v.getType())) {
+      Attribute newEncoding =
+          repairMfmaEncodingForShape(tensorType.getEncoding(), shape);
       newType = RankedTensorType::get(shape, tensorType.getElementType(),
-                                      tensorType.getEncoding());
+                                      newEncoding);
     } else {
       llvm_unreachable("unsupported type");
     }
@@ -1262,7 +2303,9 @@ static Operation *sliceOp(Operation *op, int offset, IRMapping &mappings,
     LDBG("slicing operand " << opndIndx << "\n");
     sliceOp(op->getOperand(opndIndx), offset, mappings, reverseMappings,
             partitionScheme);
-    if (dim == 0 && opndIndx == 1 || dim == 1 && opndIndx == 0) {
+    if (partitionScheme.producerSliced ||
+        (dim == 0 && opndIndx == 1) ||
+        (dim == 1 && opndIndx == 0)) {
       // slice the other operand
       unsigned otherOpndIndx = 1 - opndIndx;
       LDBG("slicing operand " << otherOpndIndx << "\n");
@@ -1273,6 +2316,36 @@ static Operation *sliceOp(Operation *op, int offset, IRMapping &mappings,
     Value accumulator = cast<DotOpInterface>(op)->getOperand(2);
     sliceOp(accumulator, offset, mappings, reverseMappings, partitionScheme);
     newOp = cloneAndSetResultType(op);
+    if (newOp->getNumOperands() >= 3 && !newOp->getResults().empty()) {
+      Type accumulatorType = newOp->getOperand(2).getType();
+      if (newOp->getResult(0).getType() != accumulatorType)
+        newOp->getResult(0).setType(accumulatorType);
+      auto accumulatorTensorType =
+          dyn_cast<RankedTensorType>(accumulatorType);
+      if (accumulatorTensorType &&
+          isa<AMDMfmaEncodingAttr>(accumulatorTensorType.getEncoding())) {
+        Attribute repairedMfma = accumulatorTensorType.getEncoding();
+        for (unsigned operandIndex : {0u, 1u}) {
+          Value operand = newOp->getOperand(operandIndex);
+          auto operandTensorType =
+              dyn_cast<RankedTensorType>(operand.getType());
+          if (!operandTensorType)
+            continue;
+          auto dotEncoding =
+              dyn_cast<DotOperandEncodingAttr>(operandTensorType.getEncoding());
+          if (!dotEncoding)
+            continue;
+          auto newDotEncoding = DotOperandEncodingAttr::get(
+              dotEncoding.getContext(), dotEncoding.getOpIdx(), repairedMfma,
+              dotEncoding.getKWidth(), dotEncoding.getMlsScaledExt());
+          if (newDotEncoding == Attribute(dotEncoding))
+            continue;
+          operand.setType(RankedTensorType::get(
+              operandTensorType.getShape(), operandTensorType.getElementType(),
+              newDotEncoding));
+        }
+      }
+    }
   } else if (auto forOp = dyn_cast<scf::ForOp>(op)) {
     // Add new loop arguments
     SmallVector<Value> newLoopArgs;
@@ -1436,6 +2509,60 @@ static Operation *sliceOp(Value v, int offset, IRMapping &mappings,
   }
 }
 
+static void eraseOpAndNested(Operation *op) {
+  SmallVector<Operation *> nestedOps;
+  op->walk([&](Operation *nested) {
+    if (nested != op)
+      nestedOps.push_back(nested);
+  });
+  DenseSet<Operation *> remaining(nestedOps.begin(), nestedOps.end());
+  while (!remaining.empty()) {
+    Operation *candidate = nullptr;
+    for (Operation *nested : llvm::reverse(nestedOps)) {
+      if (!remaining.contains(nested))
+        continue;
+      bool hasNestedOps = false;
+      for (Region &region : nested->getRegions()) {
+        for (Block &block : region) {
+          for (Operation &child : block) {
+            if (remaining.contains(&child)) {
+              hasNestedOps = true;
+              break;
+            }
+          }
+          if (hasNestedOps)
+            break;
+        }
+        if (hasNestedOps)
+          break;
+      }
+      if (hasNestedOps)
+        continue;
+
+      bool hasInternalUsers = false;
+      for (Value result : nested->getResults()) {
+        for (Operation *user : result.getUsers()) {
+          if (remaining.contains(user)) {
+            hasInternalUsers = true;
+            break;
+          }
+        }
+        if (hasInternalUsers)
+          break;
+      }
+      if (!hasInternalUsers) {
+        candidate = nested;
+        break;
+      }
+    }
+    if (!candidate)
+      break;
+    remaining.erase(candidate);
+    candidate->erase();
+  }
+  op->erase();
+}
+
 static bool doDeepCleanup(triton::FuncOp &funcOp,
                           DataPartitionScheme &partitionScheme) {
   SmallVector<Operation *> opsToDelete;
@@ -1483,7 +2610,7 @@ static bool doDeepCleanup(triton::FuncOp &funcOp,
     // Delete root ops.
     for (auto op : opsToDelete) {
       partitionScheme.ops.remove(op);
-      op->erase();
+      eraseOpAndNested(op);
     }
 
     LLVM_DEBUG({
@@ -1494,11 +2621,14 @@ static bool doDeepCleanup(triton::FuncOp &funcOp,
     // delete block arguments
     RewritePatternSet cleanUpPatterns(funcOp.getContext());
     populateForOpDeadArgumentElimination(cleanUpPatterns);
-    scf::ForOp::getCanonicalizationPatterns(cleanUpPatterns,
-                                            funcOp.getContext());
     scf::IfOp::getCanonicalizationPatterns(cleanUpPatterns,
                                            funcOp.getContext());
-    if (applyPatternsGreedily(funcOp, std::move(cleanUpPatterns)).failed()) {
+    GreedyRewriteConfig cleanupConfig;
+    cleanupConfig.setUseTopDownTraversal(true);
+    cleanupConfig.setRegionSimplificationLevel(
+        GreedySimplifyRegionLevel::Normal);
+    if (applyPatternsGreedily(funcOp, std::move(cleanUpPatterns),
+                              cleanupConfig).failed()) {
       return false;
     }
   } while (!opsToDelete.empty());
@@ -1508,9 +2638,14 @@ static bool doDeepCleanup(triton::FuncOp &funcOp,
 static bool doDataPartition(triton::FuncOp &funcOp,
                             unsigned numConsumerGroups) {
   DataPartitionScheme partitionScheme;
+  auto topology = hcuMls::getWaspTopologyFromModule(funcOp);
+  partitionScheme.producerSliced =
+      topology && topology->producerSliced();
   if (!computePartitionScheme(funcOp, partitionScheme)) {
     if (numConsumerGroups > 1) {
       LDBG("computePartitionScheme failed when requested");
+      funcOp.emitError(
+          "WASP data partitioning failed to compute a valid consumer split");
       return false;
     }
     return true;
@@ -1523,7 +2658,7 @@ static bool doDataPartition(triton::FuncOp &funcOp,
       break;
     }
   }
-  if (hasLocalStoreOp) {
+  if (hasLocalStoreOp && !partitionScheme.producerSliced) {
     LDBG("local store op found, skipping data partition");
     return true;
   }
@@ -1561,7 +2696,7 @@ static bool doDataPartition(triton::FuncOp &funcOp,
     }
     for (auto op : opsToDelete) {
       partitionScheme.ops.remove(op);
-      op->erase();
+      eraseOpAndNested(op);
     }
   }
 
@@ -1573,8 +2708,11 @@ static bool doDataPartition(triton::FuncOp &funcOp,
   // Make sure original ops are not used
   if (!doDeepCleanup(funcOp, partitionScheme)) {
     LDBG("final cleanup failed");
+    funcOp.emitError("WASP data partitioning failed during final cleanup");
     return false;
   }
+
+  syncMfmaFamilyEncodings(funcOp);
 
   // Make sure original ops are not used
   LLVM_DEBUG({
@@ -1605,11 +2743,15 @@ struct TritonGPUDataPartition
 
   void runOnOperation() override {
     ModuleOp mod = getOperation();
-    // For the HCU pipeline we currently have 1 load partition (4 warps) and
-    // 1 MMA partition (8 warps). We split the MMA work into two consumer
-    // groups so that each group only handles 4 warps, which matches the
-    // hardware restriction when using set_vgpr.
-    constexpr unsigned numConsumerGroups = 2;
+    auto topology = hcuMls::getWaspTopologyFromModule(mod);
+    if (mod->hasAttr(hcuMls::kWaspPartitionWarpsAttrName) && !topology) {
+      mod.emitError("invalid hcu.wasp_partition_warps attribute");
+      return signalPassFailure();
+    }
+    if (topology && !topology->hasSplitConsumers())
+      return;
+    unsigned numConsumerGroups =
+        topology ? topology->numConsumerGroups() : 2;
 
     WalkResult result = mod.walk([&](triton::FuncOp funcOp) {
       if (!doDataPartition(funcOp, numConsumerGroups))

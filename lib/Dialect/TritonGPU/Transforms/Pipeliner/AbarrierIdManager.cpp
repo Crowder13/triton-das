@@ -110,6 +110,6 @@ void mlir::triton::createAbarrier(scf::ForOp forOp, int barId, int arriveCount) 
 
   ROCDL::HCUAbarrierInitOp::create(rewriter, forOp.getLoc(), barId, arriveCount);
 
-  rewriter.setInsertionPointAfter(forOp);
+  rewriter.setInsertionPoint(forOp->getBlock()->getTerminator());
   ROCDL::HCUAbarrierInvOp::create(rewriter, forOp.getLoc(), barId);
 }

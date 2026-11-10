@@ -10,9 +10,12 @@
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/TypeSwitch.h"
+#include <deque>
 #include "TritonAMDGPUToLLVM/TargetUtils.h"
 #include "TritonAMDGPUTransforms/MfmaGroup.h"
 #include "TritonHCU/MlsGroup.h"
+#include "TritonHCU/WaspSplitPlan.h"
 #include "triton/Analysis/Utility.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "Dialect/TritonAMDGPU/IR/Dialect.h"
@@ -51,6 +54,141 @@ SmallVector<unsigned> getMatrixLoadTensorOrder(triton::MatrixLoadOp matrixOp, in
   }
 }
 
+SmallVector<unsigned>
+getMatrixStoreTensorOrder(triton::MatrixStoreOp storeOp) {
+  auto strides = storeOp.getStrides();
+  assert(strides.size() == 2);
+  if (auto constantOp = strides[1].getDefiningOp<arith::ConstantOp>())
+    if (auto attr = dyn_cast<IntegerAttr>(constantOp.getValue()))
+      if (attr.getValue().isOne())
+        return {1, 0};
+  return {0, 1};
+}
+
+ttg::AMDMfmaEncodingAttr findSourceMfmaEncoding(Value value) {
+  Value current = value;
+  for (int depth = 0; depth < 16 && current; ++depth) {
+    auto type = dyn_cast<RankedTensorType>(current.getType());
+    if (!type)
+      break;
+    if (auto mfma = dyn_cast<ttg::AMDMfmaEncodingAttr>(type.getEncoding()))
+      return mfma;
+    Operation *definingOp = current.getDefiningOp();
+    if (!definingOp)
+      break;
+    if (auto convert = dyn_cast<ttg::ConvertLayoutOp>(definingOp)) {
+      current = convert.getSrc();
+      continue;
+    }
+    if (isa<arith::TruncFOp, arith::ExtFOp, tt::FpToFpOp>(definingOp) &&
+        definingOp->getNumOperands() == 1) {
+      current = definingOp->getOperand(0);
+      continue;
+    }
+    if (definingOp->hasTrait<OpTrait::Elementwise>() &&
+        definingOp->getNumOperands() == 1) {
+      current = definingOp->getOperand(0);
+      continue;
+    }
+    break;
+  }
+  return {};
+}
+
+bool requiresBInterleave2(triton::MatrixStoreOp storeOp) {
+  auto valueType = dyn_cast<RankedTensorType>(storeOp.getValue().getType());
+  if (!valueType || !(valueType.getElementType().isF16() ||
+                      valueType.getElementType().isBF16()))
+    return false;
+  auto mfma = findSourceMfmaEncoding(storeOp.getValue());
+  return mfma && mfma.getElementBitWidth() == 32 &&
+         mfma.getMmacLayout() == ttg::MmacLayout::TRANSPOSE;
+}
+
+bool hasInterleavableBOperand(triton::MatrixStoreOp storeOp) {
+  auto func = storeOp->getParentOfType<tt::FuncOp>();
+  if (!func)
+    return false;
+  bool found = false;
+  func.walk([&](triton::MatrixLoadOp loadOp) {
+    if (found)
+      return;
+    if (auto attr = loadOp->getAttrOfType<triton::amdgpu::MlsEncodingAttr>(
+            triton::amdgpu::MlsEncodingAttr::getMnemonic())) {
+      if (attr.getOpIdx() == 1 &&
+          (attr.getOrder()[0] == 1 ||
+           (attr.getVersion() >= 2 && attr.getElemBitWidth() == 16 &&
+            (loadOp.getType().getElementType().isF16() ||
+             loadOp.getType().getElementType().isBF16()) &&
+            attr.getMlsTile()[0] == 64 && attr.getMlsTile()[1] == 64)))
+        found = true;
+      return;
+    }
+    auto dotAndIdx = getDotOpIdxFromMatrixLoad(loadOp);
+    if (succeeded(dotAndIdx) && dotAndIdx->second == 1) {
+      auto order = getMatrixLoadTensorOrder(loadOp, 1);
+      auto type = loadOp.getType();
+      if (order[0] == 1 ||
+          ((type.getElementType().isF16() ||
+            type.getElementType().isBF16()) &&
+           type.getShape()[0] % 64 == 0 && type.getShape()[1] % 64 == 0))
+        found = true;
+    }
+  });
+  return found;
+}
+
+bool feedsInterleaved16BitMatrixStore(tt::DotOpInterface dot) {
+  auto resultType = dyn_cast<RankedTensorType>(dot->getResult(0).getType());
+  if (!resultType || !resultType.getElementType().isF32())
+    return false;
+  auto mfma = dyn_cast<ttg::AMDMfmaEncodingAttr>(resultType.getEncoding());
+  if (!mfma || mfma.getMmacLayout() != ttg::MmacLayout::TRANSPOSE)
+    return false;
+
+  SetVector<Operation *> slice;
+  getForwardSlice(dot->getResult(0), &slice);
+  std::deque<Operation *> worklist(slice.begin(), slice.end());
+  while (!worklist.empty()) {
+    Operation *operation = worklist.front();
+    worklist.pop_front();
+    if (auto store = dyn_cast<triton::MatrixStoreOp>(operation)) {
+      if (requiresBInterleave2(store))
+        return true;
+      continue;
+    }
+    auto yield = dyn_cast<scf::YieldOp>(operation);
+    if (!yield)
+      continue;
+    for (auto [index, operand] : llvm::enumerate(yield.getOperands())) {
+      Operation *definingOp = operand.getDefiningOp();
+      if (definingOp != dot.getOperation() &&
+          (!definingOp || !slice.contains(definingOp)))
+        continue;
+      Value loopResult = yield->getParentOp()->getResult(index);
+      SetVector<Operation *> outerSlice;
+      getForwardSlice(loopResult, &outerSlice);
+      for (Operation *outerOp : outerSlice)
+        if (slice.insert(outerOp))
+          worklist.push_back(outerOp);
+    }
+  }
+
+  auto func = dot->getParentOfType<tt::FuncOp>();
+  if (!func)
+    return false;
+  bool hasInterleavedStore = false;
+  func.walk([&](triton::MatrixStoreOp store) {
+    auto attr = store->getAttrOfType<triton::amdgpu::MlsStoreEncodingAttr>(
+        triton::amdgpu::MlsStoreEncodingAttr::getMnemonic());
+    if ((attr && attr.getInterleaveKind() ==
+                     static_cast<unsigned>(MlsInterleaveKind::Interleave2)) ||
+        requiresBInterleave2(store))
+      hasInterleavedStore = true;
+  });
+  return hasInterleavedStore;
+}
+
 // Chooses a proper MLS instruction
 FailureOr<MlsInsn> chooseMlsInstruction(tt::DotOpInterface dot, int opIdx,
                                         triton::MatrixLoadOp matrixOp, bool kMajor,
@@ -72,6 +210,15 @@ FailureOr<MlsInsn> chooseMlsInstruction(tt::DotOpInterface dot, int opIdx,
   int64_t logicalK = blockK;
   int64_t logicalNonK = blockNonK;
 
+  if (auto waspPlan = HCU::getWaspSplitPlan(dot)) {
+    auto topo = HCU::getWaspTopologyFromModule(dot);
+    if (topo && topo->producerSliced() &&
+        waspPlan->partitionedOperand == static_cast<unsigned>(opIdx)) {
+      auto effectiveShape = HCU::getWaspEffectiveResultShape(dot, *waspPlan);
+      logicalNonK = effectiveShape[(rank - 2) + opIdx];
+    }
+  }
+
   MlsElemBitTyKind mlsElemBitTyKind = MlsElemBitTyKind::None;
   if (auto dotScaled = dyn_cast<tt::DotScaledOp>(dot.getOperation())) {
     auto dotScaledOp = cast<tt::DotScaledOp>(dot);
@@ -92,6 +239,8 @@ FailureOr<MlsInsn> chooseMlsInstruction(tt::DotOpInterface dot, int opIdx,
   }
 
   auto altKind = MlsInterleaveKind::InterleaveNone;
+  if (opIdx == 1 && feedsInterleaved16BitMatrixStore(dot))
+    altKind = MlsInterleaveKind::Interleave2;
 
   // Try candidate MLS elems tiles first (same strategy as
   // chooseMfmaInstructionWithMLS): pick the largest valid candidate.
@@ -375,6 +524,86 @@ public:
   }
 };
 
+struct MlsStoreEncodingInsertion
+    : public OpRewritePattern<triton::MatrixStoreOp> {
+  int mlsVersion;
+
+  MlsStoreEncodingInsertion(MLIRContext *context, int mlsVersion)
+      : OpRewritePattern(context, 1), mlsVersion(mlsVersion) {}
+
+  LogicalResult matchAndRewrite(triton::MatrixStoreOp storeOp,
+                                PatternRewriter &rewriter) const override {
+    if (storeOp->hasAttr(
+            triton::amdgpu::MlsStoreEncodingAttr::getMnemonic()))
+      return failure();
+
+    auto value = storeOp.getValue();
+    auto valueType = cast<RankedTensorType>(value.getType());
+    if (valueType.getRank() != 2 ||
+        !(valueType.getElementType().isF16() ||
+          valueType.getElementType().isBF16()) ||
+        !requiresBInterleave2(storeOp) ||
+        !hasInterleavableBOperand(storeOp))
+      return failure();
+
+    SmallVector<unsigned> order = getMatrixStoreTensorOrder(storeOp);
+    bool transpose = order[0] == 1;
+    if (!transpose)
+      return failure();
+
+    auto srcMfma = findSourceMfmaEncoding(value);
+    if (!srcMfma)
+      return failure();
+    auto warpDims = srcMfma.getWarpsPerCTA();
+    if (warpDims.size() < 2 || valueType.getShape()[0] % warpDims[0] != 0 ||
+        valueType.getShape()[1] % warpDims[1] != 0)
+      return failure();
+
+    constexpr unsigned bitwidth = 16;
+    constexpr auto altKind = MlsInterleaveKind::Interleave2;
+    int64_t warpM = valueType.getShape()[0] / warpDims[0];
+    int64_t warpN = valueType.getShape()[1] / warpDims[1];
+    auto candidates = MlsInsn::getMatrixStoreTileCandidates(
+        bitwidth, mlsVersion, altKind, transpose);
+    std::optional<std::array<unsigned, 2>> selectedTile;
+    for (auto tile : llvm::reverse(candidates)) {
+      if (warpM % tile[0] == 0 && warpN % tile[1] == 0) {
+        selectedTile = tile;
+        break;
+      }
+    }
+    if (!selectedTile)
+      return failure();
+
+    auto mlsInsn = MlsInsn::selectOrGetMatrixStoreInsn(
+        (*selectedTile)[0], (*selectedTile)[1], bitwidth, mlsVersion,
+        altKind, transpose);
+    if (failed(mlsInsn))
+      return failure();
+
+    Value convertedValue =
+        valueType.getEncoding() == Attribute(srcMfma)
+            ? value
+            : convertAndCastTensor(rewriter, value, srcMfma);
+    SmallVector<unsigned> warpsPerCTA(srcMfma.getWarpsPerCTA().begin(),
+                                      srcMfma.getWarpsPerCTA().end());
+    auto mlsEncoding = triton::amdgpu::MlsStoreEncodingAttr::get(
+        storeOp.getContext(),
+        SmallVector<unsigned>{(*selectedTile)[0], (*selectedTile)[1]},
+        bitwidth, static_cast<unsigned>(altKind), mlsInsn->getMlsVersion(),
+        order, warpsPerCTA);
+    rewriter.modifyOpInPlace(storeOp, [&]() {
+      storeOp.getValueMutable().assign(convertedValue);
+      storeOp->setAttr(triton::amdgpu::MlsStoreEncodingAttr::getMnemonic(),
+                       mlsEncoding);
+      if (auto func = storeOp->getParentOfType<triton::FuncOp>())
+        func->setAttr("triton.hcu.has_matrix_store",
+                      UnitAttr::get(storeOp.getContext()));
+    });
+    return success();
+  }
+};
+
 } // namespace
 
 //===----------------------------------------------------------------------===//
@@ -401,7 +630,8 @@ public:
     auto features = mlir::triton::HCU::deduceHCUISAFeature(*arch);
     auto mlsVersion = getMlsVersionFromFeatures(features);
     mlir::RewritePatternSet patterns(context);
-    patterns.add<MlsEncodingInsertion>(context, mlsVersion);
+    patterns.add<MlsEncodingInsertion, MlsStoreEncodingInsertion>(
+        context, mlsVersion);
     if (mlir::applyPatternsGreedily(mod, std::move(patterns)).failed())
       signalPassFailure();
   }

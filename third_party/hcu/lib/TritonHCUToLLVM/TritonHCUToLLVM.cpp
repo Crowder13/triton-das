@@ -1,5 +1,6 @@
 #include "TritonHCU/Passes.h"
 #include "TritonHCU/WaitCntHCUUtility.h"
+#include "TritonHCU/WaspSplitPlan.h"
 #include "TritonAMDGPUToLLVM/Passes.h"
 #include "TritonAMDGPUToLLVM/MembarUtility.h"
 
@@ -7,6 +8,7 @@
 #include "PatternTritonGPUOpToLLVM.h"
 #include "TargetInfo.h"
 #include "TritonAMDGPUToLLVM/UniformityAnalysis.h"
+#include "llvm/ADT/DenseSet.h"
 #include "mlir/Analysis/DataFlow/ConstantPropagationAnalysis.h"
 #include "mlir/Analysis/DataFlow/DeadCodeAnalysis.h"
 #include "mlir/Analysis/DataFlowFramework.h"
@@ -65,6 +67,42 @@ void populateMLSOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
 } // namespace mlir::triton::AMD
 
 namespace {
+
+static triton::gpu::LocalLoadOp peelLocalLoad(Value value) {
+  while (Operation *def = value.getDefiningOp()) {
+    if (auto load = dyn_cast<triton::gpu::LocalLoadOp>(def))
+      return load;
+    if (auto convert = dyn_cast<triton::gpu::ConvertLayoutOp>(def)) {
+      value = convert.getSrc();
+      continue;
+    }
+    break;
+  }
+  return {};
+}
+
+static void insertSchedBarrierBetweenABLoads(ModuleOp module) {
+  if (!triton::HCU::getSchedBarrierBetweenABLoadsAttr(module))
+    return;
+
+  DenseSet<Operation *> insertedBefore;
+  module.walk([&](Operation *operation) {
+    auto dot = dyn_cast<triton::DotOpInterface>(operation);
+    if (!dot)
+      return;
+    auto aLoad = peelLocalLoad(dot.getA());
+    auto bLoad = peelLocalLoad(dot.getB());
+    if (!aLoad || !bLoad || aLoad->getBlock() != bLoad->getBlock() ||
+        !aLoad->isBeforeInBlock(bLoad))
+      return;
+    if (!insertedBefore.insert(bLoad).second)
+      return;
+    if (isa_and_nonnull<ROCDL::SchedBarrier>(bLoad->getPrevNode()))
+      return;
+    OpBuilder builder(bLoad);
+    ROCDL::SchedBarrier::create(builder, bLoad.getLoc(), /*mask=*/0);
+  });
+}
 
 class TritonLLVMFunctionConversionTarget : public ConversionTarget {
 public:
@@ -153,6 +191,7 @@ struct ConvertTritonHCUToLLVM
     ModuleOp mod = getOperation();
 
     AMD::TargetInfo targetInfo(this->arch.getValue());
+    insertSchedBarrierBetweenABLoads(getOperation());
     if (targetInfo.getISAFamily() == triton::amdgpu::ISAFamily::Unknown) {
       mod.emitError("unsupported target: '") << this->arch.getValue() << "'";
       return signalPassFailure();

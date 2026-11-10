@@ -17,6 +17,10 @@ endif()
 
 add_subdirectory(lib)
 
+if(TARGET TritonGPUTransforms AND TARGET TritonHCUWaspSupport)
+  target_link_libraries(TritonGPUTransforms PUBLIC TritonHCUWaspSupport)
+endif()
+
 if(TRITON_BUILD_PYTHON_MODULE)
   find_package(LLD REQUIRED CONFIG PATHS "${LLD_DIR}" NO_DEFAULT_PATH)
   include_directories(${LLD_INCLUDE_DIRS})

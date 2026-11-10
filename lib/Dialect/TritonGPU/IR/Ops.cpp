@@ -367,7 +367,7 @@ struct CanonicalizeConvertFromConvert
     if (auto sharedLoad = dyn_cast<LocalLoadOp>(arg)) {
       // HCU: local_load with mls encoding can only specify dst to dot operand
       // encoding.
-      if (isa<AMDMlsSharedEncodingAttr>(
+      if (isa<HCUMlsSharedEncodingAttr>(
               sharedLoad.getSrc().getType().getEncoding()) &&
           !isa<DotOperandEncodingAttr>(op.getType().getEncoding()))
         return failure();
@@ -1287,6 +1287,16 @@ LogicalResult MemDescSubsliceOp::verify() {
   if (splitDims.empty())
     return success();
 
+  // MLS LDS is addressed by ds_read_matrix tile coordinates, not an affine
+  // linear layout. Skip the generic linear-layout split checks; HCU lowering
+  // applies logical offsets against the MLS allocation shape.
+  if (isa<HCUMlsSharedEncodingAttr>(srcEnc)) {
+    if (srcEnc != dstEnc) {
+      return emitError("MLS memdesc_subslice must preserve mls_shared encoding");
+    }
+    return success();
+  }
+
   auto ctx = getContext();
   if (auto paddedEncoding = triton::gpu::getPaddedEncoding(srcEnc)) {
     if (paddedEncoding.getRank() < srcTy.getRank()) {
@@ -1416,11 +1426,14 @@ LogicalResult WarpSpecializeOp::verify() {
         "cannot be nested inside another `ttg.warp_specialize` op");
   }
 
-  std::optional<int> numWarps = maybeLookupNumWarps(*this);
-  if (numWarps && *numWarps % 4 != 0) {
-    return mlir::emitError(getLoc()) << "warp-specialized kernels requires "
-                                        "num_warps to be a multiple of 4";
-  }
+  // HCU supports non-four-wave WASP partitions without a separate default
+  // group. Leave backend-specific wave constraints (including WDRA's four-wave
+  // requirement) to the backend instead of imposing the upstream check here.
+  // std::optional<int> numWarps = maybeLookupNumWarps(*this);
+  // if (numWarps && *numWarps % 4 != 0) {
+  //   return mlir::emitError(getLoc()) << "warp-specialized kernels requires "
+  //                                     "num_warps to be a multiple of 4";
+  // }
 
   return success();
 }
@@ -1630,6 +1643,8 @@ LogicalResult WarpYieldOp::verify() {
 // Get the size of a scalar type when stored in shared memory.
 // TODO: Generalize this as needed.
 size_t getSharedMemorySize(Type type) {
+  if (isa<AsyncTokenType>(type))
+    return 0;
   if (isa<IntegerType, FloatType>(type))
     return llvm::divideCeil(type.getIntOrFloatBitWidth(), 8);
   if (isa<PointerType, TensorDescInterface>(type))

@@ -20,6 +20,7 @@
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Tools/Sys/GetEnv.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
+#include "llvm/ADT/MapVector.h"
 
 using namespace mlir;
 using namespace mlir::triton::gpu;
@@ -28,7 +29,8 @@ using namespace mlir::triton::HCU;
 using ::mlir::LLVM::delinearize;
 using ::mlir::LLVM::getSharedMemoryObjectFromStruct;
 using ::mlir::triton::amdgpu::MlsEncodingAttr;
-using ::mlir::triton::gpu::AMDMlsSharedEncodingAttr;
+using ::mlir::triton::amdgpu::MlsStoreEncodingAttr;
+using ::mlir::triton::gpu::HCUMlsSharedEncodingAttr;
 
 namespace {
 
@@ -70,12 +72,19 @@ Value getLinearWarpId(Location loc, RewriterBase &rewriter,
   assert(warpSize == 64);
 
   auto insertPt = rewriter.saveInsertionPoint();
-  Operation *parentOp = insertPt.getBlock()->getParentOp();
-  while (!isa<LLVM::LLVMFuncOp>(parentOp))
-    parentOp = parentOp->getParentOp();
+  LLVM::LLVMFuncOp funcOp = nullptr;
+  for (Operation *op = insertPt.getBlock()->getParentOp(); op;
+       op = op->getParentOp()) {
+    if (op->hasTrait<OpTrait::IsIsolatedFromAbove>()) {
+      funcOp = nullptr;
+      break;
+    }
+    if ((funcOp = dyn_cast<LLVM::LLVMFuncOp>(op)))
+      break;
+  }
+  if (funcOp)
+    rewriter.setInsertionPointToStart(&funcOp.getBody().front());
 
-  auto funcOp = cast<LLVM::LLVMFuncOp>(parentOp);
-  rewriter.setInsertionPointToStart(&funcOp.getBody().front());
   auto entryBuilder = TritonLLVMOpBuilder(loc, rewriter);
   Value threadId = getThreadId(rewriter, loc);
   Value warpId = entryBuilder.udiv(threadId, entryBuilder.i32_val(warpSize));
@@ -94,6 +103,7 @@ namespace {
 
 struct MLSMatrixLoadToLocalOpConversion
     : public ConvertOpToLLVMPattern<triton::amdgpu::MatrixLoadToLocalOp> {
+  friend struct MLSMatrixStoreFromRegOpConversion;
   using ConvertOpToLLVMPattern<
       triton::amdgpu::MatrixLoadToLocalOp>::ConvertOpToLLVMPattern;
 
@@ -116,7 +126,7 @@ struct MLSMatrixLoadToLocalOpConversion
 
     auto dstTy = cast<MemDescType>(op.getDest().getType());
     auto sharedLayout =
-        dyn_cast<AMDMlsSharedEncodingAttr>(dstTy.getEncoding());
+        dyn_cast<HCUMlsSharedEncodingAttr>(dstTy.getEncoding());
     auto blockLayout = op->getAttrOfType<MlsEncodingAttr>(
         MlsEncodingAttr::getMnemonic());
     auto llvmElemTy = typeConverter->convertType(dstTy.getElementType());
@@ -342,7 +352,7 @@ private:
                                 const MlsInsn &mlsInsn,
                                 const MlsEncodingAttr &blockLayout,
                                 const MatrixLoadInsnAttr &mlInsnAttr,
-                                const AMDMlsSharedEncodingAttr &sharedLayout,
+                                const HCUMlsSharedEncodingAttr &sharedLayout,
                                 ArrayRef<int64_t> tensorShape,
                                 ValueRange llStrides,
                                 bool mlsIsRowMajor,
@@ -424,7 +434,7 @@ private:
                                 const MlsInsn &mlsInsn,
                                 const MlsEncodingAttr &blockLayout,
                                 const MatrixLoadInsnAttr &mlInsnAttr,
-                                const AMDMlsSharedEncodingAttr &sharedLayout,
+                                const HCUMlsSharedEncodingAttr &sharedLayout,
                                 ArrayRef<int64_t> tensorShape,
                                 ValueRange llStrides,
                                 bool mlsIsRowMajor,
@@ -713,7 +723,490 @@ private:
   }
 };
 
+struct MLSMatrixStoreFromRegOpConversion
+    : public ConvertOpToLLVMPattern<triton::amdgpu::MatrixStoreFromRegOp> {
+  MLSMatrixStoreFromRegOpConversion(LLVMTypeConverter &converter,
+                                    const AMD::TargetInfo &targetInfo,
+                                    ModuleAxisInfoAnalysis &axisAnalysisPass,
+                                    PatternBenefit benefit)
+      : ConvertOpToLLVMPattern<triton::amdgpu::MatrixStoreFromRegOp>(
+            converter, benefit),
+        targetInfo(targetInfo),
+        loadHelper(converter, targetInfo, axisAnalysisPass, benefit) {}
+
+  LogicalResult
+  matchAndRewrite(triton::amdgpu::MatrixStoreFromRegOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto valueTy = cast<RankedTensorType>(op.getValue().getType());
+    auto storeEncoding = op->getAttrOfType<MlsStoreEncodingAttr>(
+        MlsStoreEncodingAttr::getMnemonic());
+    if (!storeEncoding)
+      return failure();
+    return lowerMatrixStoreFromReg(
+        op.getLoc(), rewriter, valueTy, adaptor.getValue(), adaptor.getBase(),
+        adaptor.getShape(), adaptor.getStrides(), adaptor.getIndices(),
+        adaptor.getBoundaryCheck(), storeEncoding, op);
+  }
+
+  LogicalResult lowerMatrixStoreFromReg(
+      Location loc, ConversionPatternRewriter &rewriter,
+      RankedTensorType valueTy, Value llValue, Value llBasePtr,
+      ValueRange llShape, ValueRange llStrides, ValueRange llOffsets,
+      ArrayRef<int32_t> boundaryCheck, MlsStoreEncodingAttr storeEncoding,
+      Operation *opToErase) const {
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    auto ctx = rewriter.getContext();
+    auto *typeConverter = getTypeConverter();
+
+    auto mfmaEnc = dyn_cast<AMDMfmaEncodingAttr>(valueTy.getEncoding());
+    if (!(valueTy.getElementType().isF16() ||
+          valueTy.getElementType().isBF16()) ||
+        !mfmaEnc ||
+        mfmaEnc.getElementBitWidth() != 32 ||
+        mfmaEnc.getMmacLayout() != MmacLayout::TRANSPOSE ||
+        storeEncoding.getInterleaveKind() !=
+            static_cast<unsigned>(MlsInterleaveKind::Interleave2)) {
+      return rewriter.notifyMatchFailure(
+          opToErase,
+          "matrix_store_from_reg requires fp16/bf16 MMAC C layout 3 with "
+          "interleave 2");
+    }
+
+    auto storeTile = storeEncoding.getStoreTile();
+    bool transpose = storeEncoding.getOrder()[0] == 1;
+    auto mlsInsn = MlsInsn::selectOrGetMatrixStoreInsn(
+        storeTile[0], storeTile[1], storeEncoding.getElemBitWidth(),
+        storeEncoding.getVersion(),
+        static_cast<MlsInterleaveKind>(storeEncoding.getInterleaveKind()),
+        transpose);
+    if (failed(mlsInsn))
+      return failure();
+    auto msInsnAttr = mlsInsn->getMatrixStoreInsnAttr();
+    if (msInsnAttr.insn.empty())
+      return rewriter.notifyMatchFailure(
+          opToErase, "no matrix-store instruction for the selected MLS layout");
+
+    MatrixLoadInsnAttr traversalAttr{};
+    traversalAttr.instrShape = msInsnAttr.instrShape;
+    traversalAttr.instrsPerWarp = msInsnAttr.instrsPerWarp;
+    traversalAttr.instrOrder = msInsnAttr.instrOrder;
+    constexpr unsigned interleaveFactor = 2;
+
+    auto blockLayout = MlsEncodingAttr::get(
+        ctx, /*opIdx=*/0, mlsInsn->getMlsTile(),
+        storeEncoding.getElemBitWidth(),
+        static_cast<unsigned>(MlsElemBitTyKind::None),
+        storeEncoding.getInterleaveKind(), storeEncoding.getVersion(),
+        storeEncoding.getOrder(), storeEncoding.getWarpsPerCTA());
+    auto ctaLayout = getCGALayout(valueTy.getEncoding());
+    auto sharedLayout = HCUMlsSharedEncodingAttr::get(
+        ctx, blockLayout.getOpIdx(), blockLayout.getMlsTile(),
+        blockLayout.getElemBitWidth(),
+        static_cast<MlsElemBitTyKind>(blockLayout.getElemBitTyKind()),
+        blockLayout.getAlt2Kind(), blockLayout.getVersion(),
+        blockLayout.getOrder(), ctaLayout);
+
+    auto inVals = unpackLLElements(loc, llValue, rewriter);
+    auto elemByteWidth = blockLayout.getElemBitWidth() / 8;
+    auto llBlockPos = llOffsets;
+    auto ldBlkOff = loadHelper.dot64(loc, rewriter, llOffsets, llStrides);
+
+    MlsEncodingAttr storeLayout = blockLayout;
+    SmallVector<int64_t> storeShape(valueTy.getShape().begin(),
+                                    valueTy.getShape().end());
+    auto mfmaWarps = mfmaEnc.getWarpsPerCTA();
+    assert(mfmaWarps.size() >= 2);
+    assert(storeShape[0] % mfmaWarps[0] == 0 &&
+           storeShape[1] % mfmaWarps[1] == 0);
+    storeShape[0] /= mfmaWarps[0];
+    storeShape[1] /= mfmaWarps[1];
+    SmallVector<unsigned> oneWarp = {1, 1};
+    storeLayout = MlsEncodingAttr::get(
+        ctx, blockLayout.getOpIdx(), blockLayout.getMlsTile(),
+        blockLayout.getElemBitWidth(), blockLayout.getElemBitTyKind(),
+        blockLayout.getAlt2Kind(), blockLayout.getVersion(),
+        blockLayout.getOrder(), oneWarp);
+
+    SmallVector<unsigned> warpOrder =
+        triton::gpu::getMatrixOrder(/*rank=*/2, /*rowMajor=*/true);
+    Value linearWarpId = getLinearWarpId(loc, rewriter, targetInfo);
+    SmallVector<Value> multiDimWarpId =
+        delinearize(rewriter, loc, linearWarpId, mfmaWarps, warpOrder);
+    Value warpRow =
+        b.mul(multiDimWarpId[0], b.i32_val(static_cast<int32_t>(storeShape[0])));
+    unsigned storeNGroupWidth =
+        interleaveFactor * msInsnAttr.instrShape[1];
+    unsigned numStoreNWarps = mfmaWarps[1];
+    Value warpCol = b.mul(
+        multiDimWarpId[1], b.i32_val(static_cast<int32_t>(storeNGroupWidth)));
+    Value warpBaseOff =
+        loadHelper.dot64(loc, rewriter, {warpRow, warpCol}, llStrides);
+    ldBlkOff = b.add(ldBlkOff, warpBaseOff);
+    llBlockPos = {b.add(llBlockPos[0], warpRow),
+                  b.add(llBlockPos[1], warpCol)};
+
+    bool needBoundaryCheck = !boundaryCheck.empty();
+    SmallVector<bool> boundaryCheckInfo = {
+        needBoundaryCheck && boundaryCheck[0] == 0,
+        needBoundaryCheck && boundaryCheck[boundaryCheck.size() - 1] == 1};
+    unsigned iWarpSize = targetInfo.getWarpSize();
+    assert(iWarpSize == 64);
+    unsigned numOfElemsPerInsn =
+        msInsnAttr.instrShape[0] * msInsnAttr.instrShape[1] / iWarpSize;
+
+    unsigned valIdx = 0;
+    unsigned wideStoreIdx = 0;
+    auto packNext = [&]() -> FailureOr<Value> {
+      if (valIdx + numOfElemsPerInsn > inVals.size())
+        return failure();
+      SmallVector<Value> chunk;
+      chunk.reserve(numOfElemsPerInsn);
+      if (msInsnAttr.instrShape == std::array<unsigned, 2>{32, 32}) {
+        unsigned half = numOfElemsPerInsn / 2;
+        unsigned numStoresM = storeShape[0] / msInsnAttr.instrShape[0];
+        unsigned numStoresN = storeShape[1] / msInsnAttr.instrShape[1];
+        unsigned numWideStores = numStoresM * numStoresN;
+        if (half * 2 != numOfElemsPerInsn ||
+            wideStoreIdx >= numWideStores ||
+            inVals.size() != numWideStores * numOfElemsPerInsn)
+          return failure();
+        unsigned storeM = wideStoreIdx / numStoresN;
+        unsigned storeN = wideStoreIdx % numStoresN;
+        unsigned subgroupStride = numStoresN * half;
+        unsigned storeMStride = 2 * subgroupStride;
+        unsigned base = storeM * storeMStride + storeN * half;
+        for (unsigned mSubgroup = 0; mSubgroup < 2; ++mSubgroup)
+          for (unsigned i = 0; i < half; ++i)
+            chunk.push_back(
+                inVals[base + mSubgroup * subgroupStride + i]);
+        ++wideStoreIdx;
+        valIdx += numOfElemsPerInsn;
+      } else {
+        for (unsigned i = 0; i < numOfElemsPerInsn; ++i)
+          chunk.push_back(inVals[valIdx++]);
+      }
+      unsigned elemsPerVreg128 = 128 / storeEncoding.getElemBitWidth();
+      if (chunk.size() % interleaveFactor != 0 ||
+          chunk.size() % elemsPerVreg128 != 0)
+        return failure();
+      SmallVector<Value> interleaved;
+      interleaved.reserve(chunk.size());
+      for (unsigned group = 0; group < chunk.size();
+           group += elemsPerVreg128) {
+        unsigned elemsPerInterleave = elemsPerVreg128 / interleaveFactor;
+        for (unsigned elem = 0; elem < elemsPerInterleave; ++elem)
+          for (unsigned part = 0; part < interleaveFactor; ++part)
+            interleaved.push_back(
+                chunk[group + part * elemsPerInterleave + elem]);
+      }
+      return packMatrixStoreVGPRArgs(loc, rewriter, valueTy, msInsnAttr,
+                                     interleaved);
+    };
+
+    struct PendingMatrixStore {
+      Value packed;
+      Value rsrcDesc;
+      bool t;
+      int32_t offset;
+      bool r;
+    };
+    SmallVector<PendingMatrixStore> pendingStores;
+    auto queueOne = [&](Value rsrcDesc, bool t, int32_t offset,
+                        bool r) -> LogicalResult {
+      auto packed = packNext();
+      if (failed(packed))
+        return failure();
+      pendingStores.push_back({*packed, rsrcDesc, t, offset, r});
+      return success();
+    };
+
+    bool useMatrixLoadStoreOffsetsWithMlOffs =
+        !(boundaryCheckInfo[0] && boundaryCheckInfo[1]);
+    sharedLayout = HCUMlsSharedEncodingAttr::get(
+        ctx, storeLayout.getOpIdx(), storeLayout.getMlsTile(),
+        storeLayout.getElemBitWidth(),
+        static_cast<MlsElemBitTyKind>(storeLayout.getElemBitTyKind()),
+        storeLayout.getAlt2Kind(), storeLayout.getVersion(),
+        storeLayout.getOrder(), ctaLayout);
+
+    if (!useMatrixLoadStoreOffsetsWithMlOffs) {
+      SmallVector<std::pair<Value, Value>> ldInBlkOffCoordMappings;
+      auto ldstInBlkMappings = loadHelper.computeMatrixLoadStoreOffsets(
+          loc, rewriter, *mlsInsn, storeLayout, traversalAttr, sharedLayout,
+          storeShape, llStrides, mlsInsn->isRowMajor(), boundaryCheckInfo,
+          ldInBlkOffCoordMappings);
+
+      unsigned iterIdx = 0;
+      for (auto &ldstInBlkGroup : ldstInBlkMappings) {
+        Value ldOffset = b.add(ldstInBlkGroup.first, ldBlkOff);
+        Value logicalCol = ldInBlkOffCoordMappings[iterIdx].second;
+        Value group = b.udiv(logicalCol, b.i32_val(storeNGroupWidth));
+        Value inner = b.urem(logicalCol, b.i32_val(storeNGroupWidth));
+        Value physicalCol = b.add(
+            b.mul(group, b.i32_val(storeNGroupWidth * numStoreNWarps)),
+            inner);
+        Value colDelta = b.sub(physicalCol, logicalCol);
+        ldOffset = b.add(
+            ldOffset, b.mul(b.sext(i64_ty, colDelta), llStrides[1]));
+        Value ldPtr = b.gep(ptr_ty(ctx, 1),
+                            elemByteWidth == 1 ? i8_ty : i16_ty, llBasePtr,
+                            ldOffset);
+        Value llStride =
+            b.trunc(i32_ty, llStrides[sharedLayout.getOrder()[1]]);
+        Value paddingLenX = b.i32_val(0);
+        Value paddingLenY = b.i32_val(0);
+        if (boundaryCheckInfo[0]) {
+          Value coord = ldInBlkOffCoordMappings[iterIdx].first;
+          Value posEnd = b.add(
+              b.add(llBlockPos[0], coord),
+              b.i32_val(msInsnAttr.instrShape[0]));
+          paddingLenX = b.select(
+              b.icmp_sgt(posEnd, llShape[0]), b.sub(posEnd, llShape[0]),
+              b.i32_val(0));
+        }
+        if (boundaryCheckInfo[1]) {
+          Value posEnd = b.add(
+              b.add(llBlockPos[1], physicalCol),
+              b.i32_val(msInsnAttr.instrShape[1]));
+          paddingLenY = b.select(
+              b.icmp_sgt(posEnd, llShape[1]), b.sub(posEnd, llShape[1]),
+              b.i32_val(0));
+        }
+        Value mPadding =
+            mlsInsn->getMajorDimIndex() == 0 ? paddingLenX : paddingLenY;
+        Value nmPadding =
+            mlsInsn->getMajorDimIndex() == 0 ? paddingLenY : paddingLenX;
+        Value rsrcDesc = loadHelper.createRsrcDesc(
+            loc, rewriter, mlsInsn->getMlsVersion(), ldPtr, llStride,
+            storeLayout.getAlt2Kind(), mPadding, nmPadding);
+        if (failed(queueOne(rsrcDesc, mlsInsn->isRowMajor(), 0, false)))
+          return failure();
+        ++iterIdx;
+      }
+    } else {
+      bool mlOffsInY;
+      DenseMap<Value, Value> ldInBlkOffCoordMappings;
+      auto ldstInBlkMappings = computeMatrixStoreOffsetsWithMlOffs(
+          loc, rewriter, *mlsInsn, storeLayout, msInsnAttr, storeShape,
+          llStrides, mlsInsn->isRowMajor(), boundaryCheckInfo,
+          storeNGroupWidth, numStoreNWarps, mlOffsInY,
+          ldInBlkOffCoordMappings);
+      bool groupPaddingInY = !mlOffsInY;
+
+      for (auto &ldstInBlkGroup : ldstInBlkMappings) {
+        Value ldOffset = b.add(ldstInBlkGroup.first, ldBlkOff);
+        Value ldPtr = b.gep(ptr_ty(ctx, 1),
+                            elemByteWidth == 1 ? i8_ty : i16_ty, llBasePtr,
+                            ldOffset);
+        Value llStride =
+            b.trunc(i32_ty, llStrides[sharedLayout.getOrder()[1]]);
+        Value rsrcDesc;
+        for (unsigned ldInBlkOffC : ldstInBlkGroup.second) {
+          if (!rsrcDesc) {
+            Value paddingLen = b.i32_val(0);
+            if (needBoundaryCheck) {
+              int dimIdx = groupPaddingInY ? 1 : 0;
+              Value coord = ldInBlkOffCoordMappings[ldstInBlkGroup.first];
+              Value posEnd = b.add(
+                  b.add(llBlockPos[dimIdx], coord),
+                  b.i32_val(msInsnAttr.instrShape[dimIdx]));
+              paddingLen = b.select(
+                  b.icmp_sgt(posEnd, llShape[dimIdx]),
+                  b.sub(posEnd, llShape[dimIdx]), b.i32_val(0));
+            }
+            Value mPadding =
+                ((groupPaddingInY && mlsInsn->isRowMajor()) ||
+                 (!groupPaddingInY && !mlsInsn->isRowMajor()))
+                    ? paddingLen
+                    : b.i32_val(0);
+            Value nmPadding =
+                mPadding == paddingLen ? b.i32_val(0) : paddingLen;
+            rsrcDesc = loadHelper.createRsrcDesc(
+                loc, rewriter, mlsInsn->getMlsVersion(), ldPtr, llStride,
+                storeLayout.getAlt2Kind(), mPadding, nmPadding);
+          }
+          if (ldInBlkOffC >= 1024 ||
+              failed(queueOne(rsrcDesc, mlsInsn->isRowMajor(), ldInBlkOffC,
+                              mlOffsInY)))
+            return failure();
+        }
+      }
+    }
+
+    if (valIdx != inVals.size())
+      return rewriter.notifyMatchFailure(
+          opToErase, "matrix_store_from_reg value/instruction count mismatch");
+
+    for (const auto &store : pendingStores)
+      generateMatrixStoreVGPROp(
+          loc, rewriter, msInsnAttr.insn, store.packed, store.rsrcDesc,
+          store.t, store.offset, store.r,
+          numOfElemsPerInsn * storeEncoding.getElemBitWidth() / 32, false,
+          false);
+
+    rewriter.eraseOp(opToErase);
+    return success();
+  }
+
 //--------------------------------------------------------------------------------------------------
+
+private:
+  llvm::MapVector<Value, SmallVector<unsigned>>
+  computeMatrixStoreOffsetsWithMlOffs(
+      Location loc, RewriterBase &rewriter, const MlsInsn &mlsInsn,
+      const MlsEncodingAttr &blockLayout,
+      const MatrixStoreInsnAttr &msInsnAttr, ArrayRef<int64_t> tensorShape,
+      ValueRange llStrides, bool mlsIsRowMajor,
+      SmallVector<bool> boundaryCheckInfo, unsigned storeNGroupWidth,
+      unsigned numStoreNWarps, bool &mlOffsInY,
+      DenseMap<Value, Value> &ldInBlkOffCoordMappings) const {
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    auto mlsTileG = mlsInsn.getMlsTile(MlsTileKind::Global);
+    auto mlsTileE = mlsInsn.getMlsTile(MlsTileKind::Elems);
+    auto warpsPerCta = blockLayout.getWarpsPerCTA();
+    auto shapePerCta = getShapePerCTA(mlsTileG, warpsPerCta);
+    SmallVector<Value> multiDimWarpIds;
+    MatrixLoadInsnAttr mappingAttr{};
+    mappingAttr.instrShape = msInsnAttr.instrShape;
+    mappingAttr.instrsPerWarp = msInsnAttr.instrsPerWarp;
+    mappingAttr.instrOrder = msInsnAttr.instrOrder;
+    loadHelper.computeMatrixLoadStoreOffsetsMappingInCTA(
+        loc, rewriter, mlsInsn, blockLayout, mappingAttr, tensorShape,
+        multiDimWarpIds);
+
+    auto rank = tensorShape.size();
+    Value offWarpX =
+        b.mul(multiDimWarpIds[rank - 2], b.i32_val(mlsTileG[rank - 2]));
+    Value offWarpY =
+        b.mul(multiDimWarpIds[rank - 1], b.i32_val(mlsTileG[rank - 1]));
+    SmallVector<unsigned> numReps =
+        getNumReps(mlsInsn, warpsPerCta, tensorShape);
+    unsigned numRepsX = numReps[0] * msInsnAttr.instrsPerWarp[0];
+    unsigned numRepsY = numReps[1] * msInsnAttr.instrsPerWarp[1];
+    bool membersPerGroupInY =
+        (numRepsX == numRepsY) ? mlsIsRowMajor : numRepsX < numRepsY;
+    bool needBoundaryPadding =
+        boundaryCheckInfo[0] || boundaryCheckInfo[1];
+    if (needBoundaryPadding) {
+      assert(!(boundaryCheckInfo[0] && boundaryCheckInfo[1]) &&
+             "both padding conditions should not be set");
+      if (boundaryCheckInfo[1] && membersPerGroupInY)
+        membersPerGroupInY = false;
+    }
+    mlOffsInY = membersPerGroupInY;
+    bool groupPaddingInY = !mlOffsInY;
+    bool isBit4 = isMlsBit4ElemTyKind(
+        static_cast<MlsElemBitTyKind>(mlsInsn.getElemBitTyKind()));
+    unsigned dim0DivFactor = !isBit4 ? 1 : mlsTileE[0] / mlsTileG[0];
+    unsigned dim1DivFactor = !isBit4 ? 1 : mlsTileE[1] / mlsTileG[1];
+
+    SmallVector<SmallVector<std::tuple<Value, unsigned, Value>>> storeOffsets;
+    auto mapStoreNOffset = [&](unsigned logicalCol) {
+      unsigned group = logicalCol / storeNGroupWidth;
+      unsigned inner = logicalCol % storeNGroupWidth;
+      return group * numStoreNWarps * storeNGroupWidth + inner;
+    };
+    unsigned numGroups = membersPerGroupInY ? numRepsX : numRepsY;
+    unsigned membersPerGroup = membersPerGroupInY ? numRepsY : numRepsX;
+    storeOffsets.resize(numGroups);
+    for (auto &innerVec : storeOffsets)
+      innerVec.resize(membersPerGroup);
+
+    for (unsigned ctaX = 0; ctaX < numReps[0]; ++ctaX) {
+      for (unsigned ctaY = 0; ctaY < numReps[1]; ++ctaY) {
+        for (unsigned instIdxX = 0;
+             instIdxX < msInsnAttr.instrsPerWarp[0]; ++instIdxX) {
+          for (unsigned instIdxY = 0;
+               instIdxY < msInsnAttr.instrsPerWarp[1]; ++instIdxY) {
+            unsigned groupIdx =
+                membersPerGroupInY
+                    ? ctaX * msInsnAttr.instrsPerWarp[0] + instIdxX
+                    : ctaY * msInsnAttr.instrsPerWarp[1] + instIdxY;
+            unsigned memberIdx =
+                membersPerGroupInY
+                    ? ctaY * msInsnAttr.instrsPerWarp[1] + instIdxY
+                    : ctaX * msInsnAttr.instrsPerWarp[0] + instIdxX;
+            unsigned ctaRow = ctaX * shapePerCta[0];
+            unsigned ctaCol = ctaY * shapePerCta[1];
+            unsigned logicalCol =
+                ctaCol + instIdxY * msInsnAttr.instrShape[1] / dim1DivFactor;
+            unsigned physicalCol = mapStoreNOffset(logicalCol);
+            Value ldRow =
+                membersPerGroupInY
+                    ? b.add(offWarpX, b.i32_val(
+                                      ctaRow + instIdxX *
+                                                  msInsnAttr.instrShape[0] /
+                                              dim0DivFactor))
+                    : offWarpX;
+            Value ldCol =
+                membersPerGroupInY
+                    ? offWarpY
+                    : b.add(offWarpY, b.i32_val(physicalCol));
+            Value ldOffV = loadHelper.dot64(loc, rewriter, {ldRow, ldCol},
+                                            llStrides);
+            unsigned ldOffC =
+                membersPerGroupInY
+                    ? physicalCol
+                    : ctaRow + instIdxX * msInsnAttr.instrShape[0] /
+                                  dim0DivFactor;
+            Value ldInBlockOffVal = groupPaddingInY ? ldCol : ldRow;
+            storeOffsets[groupIdx][memberIdx] =
+                std::make_tuple(ldOffV, ldOffC, ldInBlockOffVal);
+          }
+        }
+      }
+    }
+
+    llvm::MapVector<Value, SmallVector<unsigned>> storeOffsetsMap;
+    for (auto &group : storeOffsets) {
+      Value ldOffV = std::get<0>(group[0]);
+      auto &curMap = storeOffsetsMap[ldOffV];
+      curMap.reserve(group.size());
+      for (auto &member : group)
+        curMap.push_back(std::get<1>(member));
+      ldInBlkOffCoordMappings[ldOffV] = std::get<2>(group[0]);
+    }
+    return storeOffsetsMap;
+  }
+
+  void generateMatrixStoreVGPROp(
+      Location loc, RewriterBase &rewriter, StringRef matrixStoreInsnName,
+      Value vdata, Value rsrcDesc, bool t, int32_t offset, bool r,
+      unsigned vdataDwords, bool glc = false, bool slc = false) const {
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    Type vdataTy = vec_ty(i32_ty, vdataDwords);
+    Value vdataI32 = vdata;
+    if (vdata.getType() != vdataTy)
+      vdataI32 = b.bitcast(vdata, vdataTy);
+    OperationState loweredOp(loc, matrixStoreInsnName);
+    loweredOp.addOperands(vdataI32);
+    loweredOp.addOperands(rsrcDesc);
+    loweredOp.addAttribute("offset", rewriter.getI32IntegerAttr(offset));
+    loweredOp.addAttribute("t", rewriter.getBoolAttr(t));
+    loweredOp.addAttribute("r", rewriter.getBoolAttr(r));
+    loweredOp.addAttribute("glc", rewriter.getBoolAttr(glc));
+    loweredOp.addAttribute("slc", rewriter.getBoolAttr(slc));
+    rewriter.create(loweredOp);
+  }
+
+  Value packMatrixStoreVGPRArgs(
+      Location loc, RewriterBase &rewriter, RankedTensorType tensorTy,
+      const MatrixStoreInsnAttr &msInsnAttr, ArrayRef<Value> elems) const {
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    auto *typeConverter = getTypeConverter();
+    auto msInsnElemTy = typeConverter->convertType(tensorTy.getElementType());
+    unsigned msInsnNumOfElems =
+        msInsnAttr.instrShape[0] * msInsnAttr.instrShape[1] / 64;
+    Type vecTy = vec_ty(msInsnElemTy, msInsnNumOfElems);
+    Value packed = b.undef(vecTy);
+    for (unsigned elemId = 0; elemId < msInsnNumOfElems; ++elemId)
+      packed = b.insert_element(packed, elems[elemId], b.i32_val(elemId));
+    return packed;
+  }
+
+  const AMD::TargetInfo &targetInfo;
+  MLSMatrixLoadToLocalOpConversion loadHelper;
+};
 
 struct MLSLocalAllocOpConversion
     : public ConvertOpToLLVMPattern<triton::gpu::LocalAllocOp> {
@@ -735,7 +1228,7 @@ struct MLSLocalAllocOpConversion
     auto resultTy = cast<MemDescType>(op.getType());
     auto typeConverter = getTypeConverter();
     auto sharedLayout =
-        dyn_cast<AMDMlsSharedEncodingAttr>(resultTy.getEncoding());
+        dyn_cast<HCUMlsSharedEncodingAttr>(resultTy.getEncoding());
     if (!sharedLayout)
       return failure();
 
@@ -788,7 +1281,7 @@ public:
     RankedTensorType dstTy = op.getType();
     Attribute srcLayout = srcTy.getEncoding();
     Attribute dstLayout = dstTy.getEncoding();
-    if (isa<triton::gpu::AMDMlsSharedEncodingAttr>(srcLayout)) {
+    if (isa<triton::gpu::HCUMlsSharedEncodingAttr>(srcLayout)) {
       if (isa<DotOperandEncodingAttr>(dstLayout) &&
           isa<AMDMfmaEncodingAttr>(
               cast<DotOperandEncodingAttr>(dstLayout).getParent())) {
@@ -831,14 +1324,23 @@ private:
     auto opIdx = dotOperandLayout.getOpIdx();
     auto mfmaLayout = cast<AMDMfmaEncodingAttr>(dotOperandLayout.getParent());
     Value linearWarpId = getLinearWarpId(loc, rewriter, targetInfo);
+    bool matrixStorePath = false;
+    for (Operation *parent = op; parent; parent = parent->getParentOp()) {
+      if (parent->hasAttr("triton.hcu.has_matrix_store")) {
+        matrixStorePath = true;
+        break;
+      }
+    }
 
     if ((opIdx == 0 && mfmaLayout.getMfmaTile()[0] == mfmaLayout.getInstrShape()[0]) ||
         (opIdx == 1 && mfmaLayout.getMfmaTile()[1] == mfmaLayout.getInstrShape()[1])) {
       res = convertLayoutUnitTilesPerWarp(dotOperandLayout.getOpIdx(), rewriter, loc, src,
-                                          dotOperandLayout, smemObj, typeConverter, linearWarpId);
+                                          dotOperandLayout, smemObj, typeConverter,
+                                          linearWarpId, matrixStorePath);
     } else {
         res = convertLayoutMultiTilesPerWarp(dotOperandLayout.getOpIdx(), rewriter, loc, src,
-                                             dotOperandLayout, smemObj, typeConverter, linearWarpId);
+                                             dotOperandLayout, smemObj, typeConverter,
+                                             linearWarpId, matrixStorePath);
     }
 
     if (!res)
@@ -853,9 +1355,11 @@ private:
                                 DotOperandEncodingAttr encoding,
                                 const SharedMemoryObject &smemObj,
                                 const LLVMTypeConverter *typeConverter,
-                                Value linearWarpId) const {
+                                Value linearWarpId,
+                                bool matrixStorePath) const {
     auto b = TritonLLVMOpBuilder(loc, rewriter);
     assert((opIdx == 0 || opIdx == 1) && "unexpected operand idx");
+    matrixStorePath = matrixStorePath && opIdx == 0;
     auto tensorTy = cast<MemDescType>(tensor.getType());
     ArrayRef<int64_t> shape = tensorTy.getShape();
     auto rank = shape.size();
@@ -864,7 +1368,7 @@ private:
     int kDimIdx2D = opIdx == 0 ? 1 : 0;
     int nonKDimIdx2D = opIdx == 0 ? 0 : 1;
 
-    auto sharedLayout = cast<AMDMlsSharedEncodingAttr>(tensorTy.getEncoding());
+    auto sharedLayout = cast<HCUMlsSharedEncodingAttr>(tensorTy.getEncoding());
     auto shapeE = getMlsExpandedShape(sharedLayout, shape, MlsTileKind::Elems);
     auto shapeS = getMlsExpandedShape(sharedLayout, shape, MlsTileKind::Shared);
 
@@ -960,20 +1464,66 @@ private:
       std::swap(mlsNumReps[0], mlsNumReps[1]);
     }
 
-    // 2. compute ds_read_matrix offsets
+    // 2. compute ds_read_matrix offsets into the full parent MLS buffer
+    auto parentShape = getMlsParentMatrixShape(tensorTy);
     auto offsets = computeDsReadMatrixOffsets(rewriter, loc,
                                sharedLayout, dsInsnAttr,
                                spatialWarpId, warpsPerBlockNonK, mlsNumReps,
-                               smemObj, shape);
+                               smemObj, parentShape, shape, matrixStorePath);
     Value smemBase = smemObj.getBase();
     Type smemPtrTy = ptr_ty(rewriter.getContext(), 3);
 
     assert(mlsInsn->getElemBitWidth() == 16 || mlsInsn->getElemBitWidth() == 8);
-    auto dsLoadsPerK = product(dsInsnAttr.instrsPerWarp);
+    unsigned dsRepPerWarpNonK = dsInsnAttr.instrsPerWarp[nonKDimIdx2D];
+    unsigned dsRepPerWarpK = dsInsnAttr.instrsPerWarp[kDimIdx2D];
+    unsigned dsLoadsPerK = dsRepPerWarpNonK * dsRepPerWarpK;
     unsigned numOfElemsPerDsInsn =
         (dsInsnAttr.instrShape[kDimIdx2D] *
          dsInsnAttr.instrShape[nonKDimIdx2D] / iWarpSize) /
         (isB4PackedDotOperand ? 2 : 1);
+
+    // Within-tile half view of a full-tile MLS write: trim nonK ds reps and
+    // fold parent dsByteOffsets delta into the GEP (offset attr is immediate).
+    Value nonKLoadBaseVal = b.i32_val(0);
+    bool withinTileHalfView = false;
+    unsigned elemByteWidth =
+        std::max<unsigned>(1, elemTy.getIntOrFloatBitWidth() / 8);
+    {
+      auto offs = smemObj.getOffsets();
+      if (offs.size() >= 2 && parentShape.size() >= 2) {
+        unsigned offBase = offs.size() - 2;
+        int64_t viewNonK = shape[nonKDimIdx];
+        int64_t parentNonK = parentShape[nonKDimIdx];
+        if (viewNonK > 0 && parentNonK > viewNonK &&
+            parentNonK % viewNonK == 0 &&
+            (!matrixStorePath ||
+             viewNonK / warpsPerBlockNonK <
+                 static_cast<int64_t>(mlsTile[nonKDimIdx2D]))) {
+          unsigned parts = static_cast<unsigned>(parentNonK / viewNonK);
+          if (dsRepPerWarpNonK % parts == 0) {
+            dsRepPerWarpNonK /= parts;
+            dsLoadsPerK = dsRepPerWarpNonK * dsRepPerWarpK;
+            withinTileHalfView = true;
+            // The subslice selects the parent MLS tile.  Within that tile,
+            // the spatial warp selects its ds-read half.
+            nonKLoadBaseVal = matrixStorePath
+                ? b.mul(spatialWarpId, b.i32_val(dsRepPerWarpNonK))
+                : b.mul(b.udiv(offs[offBase + nonKDimIdx2D],
+                               b.i32_val(viewNonK)),
+                        b.i32_val(dsRepPerWarpNonK));
+          }
+        }
+      }
+    }
+    auto selectDsByteOffsetUnit = [&](Value parentLoadIdxVal) -> Value {
+      Value selected = b.i32_val(dsInsnAttr.dsByteOffsets[0]);
+      for (unsigned i = 1; i < dsInsnAttr.dsByteOffsets.size(); ++i) {
+        selected =
+            b.select(b.icmp_eq(parentLoadIdxVal, b.i32_val(i)),
+                     b.i32_val(dsInsnAttr.dsByteOffsets[i]), selected);
+      }
+      return selected;
+    };
 
     // 3. create ds_read_matrix ops
     SmallVector<Value> loadedValues;
@@ -986,7 +1536,22 @@ private:
           auto loadOffset = offsets[mlsNonK * mlsNumRepK + mlsKIdx];
           loadOffset = b.add(loadOffset, batchOffset);
           for (int loadIdx = 0; loadIdx < dsLoadsPerK; ++loadIdx) {
-            Value loadAddress = b.gep(smemPtrTy, elemTy, smemBase, loadOffset);
+            unsigned loadNonKIdx = loadIdx / dsRepPerWarpK;
+            unsigned loadKIdx = loadIdx % dsRepPerWarpK;
+            unsigned localByteOff = dsInsnAttr.dsByteOffsets[loadIdx];
+            Value gepElems = loadOffset;
+            if (withinTileHalfView) {
+              Value parentLoadIdxVal = b.add(
+                  b.mul(b.add(nonKLoadBaseVal, b.i32_val(loadNonKIdx)),
+                        b.i32_val(dsRepPerWarpK)),
+                  b.i32_val(loadKIdx));
+              Value parentByteOff = selectDsByteOffsetUnit(parentLoadIdxVal);
+              Value adjElems =
+                  b.sdiv(b.sub(parentByteOff, b.i32_val(localByteOff)),
+                         b.i32_val(elemByteWidth));
+              gepElems = b.add(loadOffset, adjElems);
+            }
+            Value loadAddress = b.gep(smemPtrTy, elemTy, smemBase, gepElems);
 
             auto dsInsnResTy = getDsReadMatrixInsnResType(loc, rewriter, tensorTy,
                                                                 dsInsnAttr,
@@ -994,7 +1559,7 @@ private:
             Value loadedValue = generateDsReadMatrixOp(loc, rewriter, dsInsnAttr.insn,
                                                        dsInsnResTy,
                                                        loadAddress,
-                                                       dsInsnAttr.dsByteOffsets[loadIdx],
+                                                       localByteOff,
                                                        dsInsnAttr.flags);
             auto unpackedValues = unpackDsReadMatrixInsnRes(loc, rewriter, tensorTy,
                                                             dsInsnAttr,
@@ -1022,11 +1587,13 @@ private:
   convertLayoutMultiTilesPerWarp(int opIdx, ConversionPatternRewriter &rewriter,
                                  Location loc, Value tensor,
                                  DotOperandEncodingAttr encoding,
-                                 const SharedMemoryObject &smemObj,
-                                 const LLVMTypeConverter *typeConverter,
-                                 Value linearWarpId) const {
+                                const SharedMemoryObject &smemObj,
+                                const LLVMTypeConverter *typeConverter,
+                                Value linearWarpId,
+                                bool matrixStorePath) const {
     auto b = TritonLLVMOpBuilder(loc, rewriter);
     assert((opIdx == 0 || opIdx == 1) && "unexpected operand idx");
+    matrixStorePath = matrixStorePath && opIdx == 0;
     auto tensorTy = cast<MemDescType>(tensor.getType());
     ArrayRef<int64_t> shape = tensorTy.getShape();
     auto rank = shape.size();
@@ -1038,7 +1605,7 @@ private:
     auto mfmaLayout = cast<AMDMfmaEncodingAttr>(encoding.getParent());
     auto warpsPerCTA = mfmaLayout.getWarpsPerCTA();
 
-    auto sharedLayout = cast<AMDMlsSharedEncodingAttr>(tensorTy.getEncoding());
+    auto sharedLayout = cast<HCUMlsSharedEncodingAttr>(tensorTy.getEncoding());
     auto shapeE = getMlsExpandedShape(sharedLayout, shape, MlsTileKind::Elems);
     auto shapeS = getMlsExpandedShape(sharedLayout, shape, MlsTileKind::Shared);
 
@@ -1138,31 +1705,84 @@ private:
       std::swap(mlsNumReps[0], mlsNumReps[1]);
     }
 
-    // 2. compute ds_read_matrix offsets
+    // 2. compute ds_read_matrix offsets into the full parent MLS buffer
+    auto parentShape = getMlsParentMatrixShape(tensorTy);
     auto offsets = computeDsReadMatrixOffsets(rewriter, loc,
                                sharedLayout, dsInsnAttr,
                                spatialWarpId, warpsPerBlockNonK, mlsNumReps,
-                               smemObj, shape);
+                               smemObj, parentShape, shape, matrixStorePath);
     Value smemBase = smemObj.getBase();
     Type smemPtrTy = ptr_ty(rewriter.getContext(), 3);
 
     assert(mlsInsn->getElemBitWidth() == 16 || mlsInsn->getElemBitWidth() == 8);
-    auto dsLoadsPerK = product(dsInsnAttr.instrsPerWarp);
 
     // 3. create ds_read_matrix ops
     unsigned dsRepPerWarpNonK = dsInsnAttr.instrsPerWarp[nonKDimIdx2D];
     unsigned dsRepPerWarpK = dsInsnAttr.instrsPerWarp[kDimIdx2D];
-    assert(dsLoadsPerK == dsRepPerWarpNonK * dsRepPerWarpK);
 
     unsigned mfmaGroupPerDsInsn = dsInsnAttr.instrShape[nonKDimIdx2D] / mfmaInstrNonK;
     assert(mfmaGroupPerDsInsn >= 1);
     unsigned mfmaKStridePerDsInsn = dsInsnAttr.instrShape[kDimIdx2D] / mfmaTileK;
 
+    // Half-view of a full-tile MLS write: encoding still describes the parent
+    // tile (e.g. mlsTile 64x64 → 8 ds_reads) but this LocalLoad only needs the
+    // MFMA coverage for the view (e.g. 4 ds_reads → 32 elems).
+    unsigned nonKDsNeeded =
+        (mfmaInstrsPerWarpNonK + mfmaGroupPerDsInsn - 1) / mfmaGroupPerDsInsn;
+    if (nonKDsNeeded < dsRepPerWarpNonK)
+      dsRepPerWarpNonK = nonKDsNeeded;
+    unsigned dsLoadsPerK = dsRepPerWarpNonK * dsRepPerWarpK;
+
     unsigned numOfElemsPerDsInsn = (dsInsnAttr.instrShape[kDimIdx2D] *
                                     dsInsnAttr.instrShape[nonKDimIdx2D] / iWarpSize) / (isB4PackedDotOperand ? 2 : 1);
     unsigned totalElemsMfma = repB * (mfmaTileNumRepNonK * mfmaInstrsPerWarpNonK) * numRepK * numOfElems;
     unsigned totalElemsMls  = repB * mlsNumRepNonK * mlsNumRepK * dsLoadsPerK * numOfElemsPerDsInsn;
-    assert(totalElemsMfma == totalElemsMls);
+    assert(totalElemsMfma == totalElemsMls &&
+           "MLS LocalLoad elem count must match MFMA operand");
+
+    // Within-tile half of a full-tile MLS write: pick the matching half of
+    // dsByteOffsets. Offset comes from SharedMemoryObject (often an
+    // extractvalue, not a foldable constant). ds_read_matrix takes an immediate
+    // offset attr, so fold the parent-vs-local byte delta into the GEP.
+    Value nonKLoadBaseVal = b.i32_val(0);
+    bool withinTileHalfView = false;
+    unsigned elemByteWidth =
+        std::max<unsigned>(1, elemTy.getIntOrFloatBitWidth() / 8);
+    {
+      auto offs = smemObj.getOffsets();
+      if (offs.size() >= 2 && parentShape.size() >= 2) {
+        unsigned offBase = offs.size() - 2;
+        int64_t viewNonK = shape[nonKDimIdx];
+        int64_t parentNonK = parentShape[nonKDimIdx];
+        if (viewNonK > 0 && parentNonK > viewNonK &&
+            parentNonK % viewNonK == 0 &&
+            (!matrixStorePath ||
+             viewNonK / warpsPerBlockNonK <
+                 static_cast<int64_t>(mlsTile[nonKDimIdx2D]))) {
+          unsigned parts = static_cast<unsigned>(parentNonK / viewNonK);
+          unsigned dsRepFull = dsInsnAttr.instrsPerWarp[nonKDimIdx2D];
+          if (dsRepFull == dsRepPerWarpNonK * parts) {
+            withinTileHalfView = true;
+            // The subslice selects the parent MLS tile.  Within that tile,
+            // the spatial warp selects its ds-read half.
+            nonKLoadBaseVal = matrixStorePath
+                ? b.mul(spatialWarpId, b.i32_val(dsRepPerWarpNonK))
+                : b.mul(b.udiv(offs[offBase + nonKDimIdx2D],
+                               b.i32_val(viewNonK)),
+                        b.i32_val(dsRepPerWarpNonK));
+          }
+        }
+      }
+    }
+    auto selectDsByteOffset = [&](Value parentLoadIdxVal) -> Value {
+      Value selected = b.i32_val(dsInsnAttr.dsByteOffsets[0]);
+      for (unsigned i = 1; i < dsInsnAttr.dsByteOffsets.size(); ++i) {
+        selected =
+            b.select(b.icmp_eq(parentLoadIdxVal, b.i32_val(i)),
+                     b.i32_val(dsInsnAttr.dsByteOffsets[i]), selected);
+      }
+      return selected;
+    };
 
     SmallVector<Value> loadedValues(totalElemsMfma);
     for (int batchIdx = 0; batchIdx < repB; ++batchIdx) {
@@ -1179,7 +1799,20 @@ private:
           for (int loadIdx = 0; loadIdx < dsLoadsPerK; ++loadIdx) {
             unsigned loadNonKIdx = loadIdx / dsRepPerWarpK;
             unsigned loadKIdx = loadIdx % dsRepPerWarpK;
-            Value loadAddress = b.gep(smemPtrTy, elemTy, smemBase, loadOffset);
+            unsigned localByteOff = dsInsnAttr.dsByteOffsets[loadIdx];
+            Value gepElems = loadOffset;
+            if (withinTileHalfView) {
+              Value parentLoadIdxVal = b.add(
+                  b.mul(b.add(nonKLoadBaseVal, b.i32_val(loadNonKIdx)),
+                        b.i32_val(dsRepPerWarpK)),
+                  b.i32_val(loadKIdx));
+              Value parentByteOff = selectDsByteOffset(parentLoadIdxVal);
+              Value adjElems =
+                  b.sdiv(b.sub(parentByteOff, b.i32_val(localByteOff)),
+                         b.i32_val(elemByteWidth));
+              gepElems = b.add(loadOffset, adjElems);
+            }
+            Value loadAddress = b.gep(smemPtrTy, elemTy, smemBase, gepElems);
 
             auto dsInsnResTy = getDsReadMatrixInsnResType(loc, rewriter, tensorTy,
                                                                 dsInsnAttr,
@@ -1187,7 +1820,7 @@ private:
             Value loadedValue = generateDsReadMatrixOp(loc, rewriter, dsInsnAttr.insn,
                                               dsInsnResTy,
                                                        loadAddress,
-                                                       dsInsnAttr.dsByteOffsets[loadIdx],
+                                                       localByteOff,
                                                        dsInsnAttr.flags);
             auto unpackedValues = unpackDsReadMatrixInsnRes(loc, rewriter, tensorTy,
                                                             dsInsnAttr, mlsInsn->getElemBitWidth(),
@@ -1224,13 +1857,15 @@ private:
     return result;
   }
 
-  llvm::  SmallVector<Value>
+  llvm::SmallVector<Value>
   computeDsReadMatrixOffsets(ConversionPatternRewriter &rewriter, Location loc,
-                             const AMDMlsSharedEncodingAttr &sharedLayout,
+                             const HCUMlsSharedEncodingAttr &sharedLayout,
                              const DsReadMatrixInsnAttr &dsInsnAttr,
                              Value warpNonKId, int warpsPerBlockNonK,
                              ArrayRef<unsigned> mlsReps, SharedMemoryObject smemObj,
-                             ArrayRef<int64_t> shape) const {
+                             ArrayRef<int64_t> parentShape,
+                             ArrayRef<int64_t> viewShape,
+                             bool matrixStorePath) const {
     auto b = TritonLLVMOpBuilder(loc, rewriter);
     auto opIdx = sharedLayout.getOpIdx();
     auto mlsTile = sharedLayout.getMlsTile();
@@ -1245,27 +1880,68 @@ private:
     const auto numMlsTilesPerBlock = numRepK;
     const auto blockSize = numMlsTilesPerBlock;
 
-    auto shapeE = getMlsExpandedShape(sharedLayout, shape, MlsTileKind::Elems);
-    auto shapeS = getMlsExpandedShape(sharedLayout, shape, MlsTileKind::Shared);
+    // Layout geometry is always the full parent MLS buffer (allocShape).
+    // mlsReps / warps cover only this LocalLoad's view (possibly a half).
+    auto shapeE =
+        getMlsExpandedShape(sharedLayout, parentShape, MlsTileKind::Elems);
+    auto shapeS =
+        getMlsExpandedShape(sharedLayout, parentShape, MlsTileKind::Shared);
     auto divFactor = product(shapeE) / product(shapeS);
     auto divFactor0 = shapeE[0] / shapeS[0];
     auto divFactor1 = shapeE[1] / shapeS[1];
 
-    SmallVector<unsigned> flattenedMlsShape{shape};
-    flattenedMlsShape[0] = shapeS[0] * divFactor0 / sharedLayout.getMlsTile()[0];
-    flattenedMlsShape[1] = shapeS[1] * divFactor1 / sharedLayout.getMlsTile()[1];
+    SmallVector<unsigned> flattenedMlsShape{parentShape.begin(),
+                                            parentShape.end()};
+    flattenedMlsShape[0] =
+        shapeS[0] * divFactor0 / sharedLayout.getMlsTile()[0];
+    flattenedMlsShape[1] =
+        shapeS[1] * divFactor1 / sharedLayout.getMlsTile()[1];
+
+    // memdesc_subslice logical offsets → parent MLS coordinates.
+    // Within-tile halves (OnePTwoC A: mlsTile covers parent, view is half) are
+    // handled by selecting the matching dsByteOffsets half in the caller.
+    // Here handle tile-aligned subslices (offset is a multiple of mlsTile).
+    Value subsliceNonKTileOff = b.i32_val(0);
+    Value subsliceKTileOff = b.i32_val(0);
+    auto offs = smemObj.getOffsets();
+    if (offs.size() >= 2 && viewShape.size() >= 2) {
+      unsigned offBase = offs.size() - 2;
+      unsigned tileNonK = mlsTile[nonKDimIdx];
+      unsigned tileK = mlsTile[kDimIdx];
+      assert(tileNonK > 0 && tileK > 0);
+      int64_t viewNonK = viewShape[nonKDimIdx];
+      // Only apply tile-index offsets when the view itself is tile-sized (or
+      // larger). Within-tile half views leave tile udiv at 0.
+      if (viewNonK >= static_cast<int64_t>(tileNonK)) {
+        subsliceNonKTileOff =
+            b.udiv(offs[offBase + nonKDimIdx], b.i32_val(tileNonK));
+      }
+      subsliceKTileOff =
+          b.udiv(offs[offBase + kDimIdx], b.i32_val(tileK));
+    }
 
     llvm::SmallVector<Value> offsets(numBlocks * numMlsTilesPerBlock);
+    bool nonKSlicedView = matrixStorePath &&
+        viewShape[nonKDimIdx] < parentShape[nonKDimIdx];
+    bool warpWithinNonKTile =
+        viewShape[nonKDimIdx] / warpsPerBlockNonK <
+        static_cast<int64_t>(mlsTile[nonKDimIdx]);
     for (int block = 0; block < numBlocks; ++block) {
-      // assert(isKMajor(sharedLayout.getOrder(), opIdx));
       int blockNonKOffset = block * warpsPerBlockNonK;
 
       for (int mlsTileIdx = 0; mlsTileIdx < numMlsTilesPerBlock; ++mlsTileIdx) {
-        Value mlsNonKOff = b.add(b.i32_val(blockNonKOffset), warpNonKId);
-        Value mlsKOff = b.i32_val(mlsTileIdx);
+        // A within-tile WDRA subslice uses the parent tile plus a caller-side
+        // dsByteOffsets half.  Unsliced operands (notably B) retain the
+        // [block][warp] ownership matched by the direct non-contiguous store.
+        Value mlsNonKOff = nonKSlicedView && warpWithinNonKTile
+            ? b.add(b.i32_val(block), subsliceNonKTileOff)
+            : b.add(b.add(b.i32_val(blockNonKOffset), warpNonKId),
+                    subsliceNonKTileOff);
+        Value mlsKOff = b.add(b.i32_val(mlsTileIdx), subsliceKTileOff);
 
-        std::array<Value, 2> mlsCoords = opIdx == 0 ? std::array<Value, 2>{mlsNonKOff, mlsKOff}
-                                                    : std::array<Value, 2>{mlsKOff, mlsNonKOff};
+        std::array<Value, 2> mlsCoords =
+            opIdx == 0 ? std::array<Value, 2>{mlsNonKOff, mlsKOff}
+                       : std::array<Value, 2>{mlsKOff, mlsNonKOff};
 
         Value mlsOff = b.mul(linearize(rewriter, loc, mlsCoords,
                                         flattenedMlsShape, sharedLayout.getOrder()),
@@ -1275,6 +1951,22 @@ private:
     }
 
     return offsets;
+  }
+
+  // Last `rank` dims of allocShape when the memdesc is a subview of a larger
+  // MLS buffer; otherwise the view shape itself.
+  static SmallVector<int64_t>
+  getMlsParentMatrixShape(MemDescType tensorTy) {
+    ArrayRef<int64_t> shape = tensorTy.getShape();
+    ArrayRef<int64_t> allocShape = tensorTy.getAllocShape();
+    SmallVector<int64_t> parent(shape.begin(), shape.end());
+    if (allocShape.size() >= shape.size()) {
+      parent.assign(allocShape.end() - shape.size(), allocShape.end());
+      for (size_t i = 0; i < parent.size(); ++i)
+        if (parent[i] < shape[i])
+          parent[i] = shape[i];
+    }
+    return parent;
   }
 
   Type getDsReadMatrixInsnResType(Location loc, RewriterBase &rewriter,
@@ -1362,7 +2054,8 @@ void populateMLSOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                  PatternBenefit benefit) {
   patterns.add<MLSLocalAllocOpConversion,
                MLSMatrixLoadToLocalOpConversion,
-               MLSLocalLoadOpConversion>(typeConverter, targetInfo,
-                                         axisInfoAnalysis, benefit);
+               MLSLocalLoadOpConversion,
+               MLSMatrixStoreFromRegOpConversion>(
+      typeConverter, targetInfo, axisInfoAnalysis, benefit);
 }
 } // namespace mlir::triton::AMD

@@ -741,51 +741,28 @@ static void convertSimpleBlockSignature(
     ConversionPatternRewriter &rewriter, FatPointers &fatPtrs,
     llvm::SmallPtrSet<Block *, 8> &convertedBlocks);
 
-/// triton::gpu::WarpSpecializeOp so that pointer-like operands are represented
-/// as fat pointers (base, offset) and this representation is propagated into
-/// all partition regions.
-class ConvertWarpSpecializeOp
-    : public PointerCanonicalizationPattern<triton::gpu::WarpSpecializeOp> {
+/// WarpSpecializePartitionsOp so captures use fat pointers and the matching
+/// partition block arguments are converted in lockstep.
+class ConvertWarpSpecializePartitionsOp
+    : public PointerCanonicalizationPattern<
+          triton::gpu::WarpSpecializePartitionsOp> {
 public:
   using PointerCanonicalizationPattern::PointerCanonicalizationPattern;
 
   LogicalResult
-  matchAndRewrite_(triton::gpu::WarpSpecializeOp wsOp,
+  matchAndRewrite_(triton::gpu::WarpSpecializePartitionsOp partitionsOp,
                    OneToNOpAdaptor adaptor,
                    ConversionPatternRewriter &rewriter) const override {
     ArrayRef<ValueRange> remappedOperands = adaptor.getOperands();
 
-    // Flatten remapped operands into the new operand list.
     SmallVector<Value> flatOperands = flattenValues(remappedOperands);
-
-    // Update partition region block argument signatures to match remapped
-    // operands and propagate fat pointer attributes.
-    for (Region *region : wsOp.getPartitionRegions()) {
-      Block *entry = &region->front();
-      convertSimpleBlockSignature(entry, remappedOperands, rewriter, fatPtrs,
+    for (Region &region : partitionsOp.getPartitionRegions()) {
+      convertSimpleBlockSignature(&region.front(), remappedOperands, rewriter, fatPtrs,
                                   convertedBlocks);
     }
-
-    // Create a new WarpSpecializeOp with updated operands and the same result
-    // types and attributes, then move the regions over.
-    OperationState state(wsOp.getLoc(), wsOp->getName());
-    state.addOperands(flatOperands);
-    state.addTypes(wsOp->getResultTypes());
-    state.addAttributes(wsOp->getAttrs());
-    state.addRegion();
-    state.addRegion();
-
-    auto newOp =
-        cast<triton::gpu::WarpSpecializeOp>(rewriter.create(state));
-
-    rewriter.inlineRegionBefore(wsOp.getDefaultRegion(),
-                                newOp.getDefaultRegion(),
-                                newOp.getDefaultRegion().end());
-    rewriter.inlineRegionBefore(wsOp.getPartitionOpHolder(),
-                                newOp.getPartitionOpHolder(),
-                                newOp.getPartitionOpHolder().end());
-
-    rewriter.replaceOp(wsOp, newOp.getResults());
+    rewriter.modifyOpInPlace(partitionsOp, [&] {
+      partitionsOp->setOperands(flatOperands);
+    });
     return success();
   }
 };
@@ -2123,11 +2100,13 @@ static void getForwardSliceImpl(OpOperand *use, Operation *op,
                     /*useOffset*/ 1);
     addBlockArgUses(condBranchOp.getFalseDest()->getArguments(),
                     /*argOffset*/ 0, /*useOffset*/ 1);
-  } else if (auto wsOp = llvm::dyn_cast<triton::gpu::WarpSpecializeOp>(op)) {
-    // Each operand of WarpSpecializeOp is forwarded as the corresponding
-    // argument to every partition region; propagate uses accordingly.
-    for (Region *region : wsOp.getPartitionRegions())
-      addBlockArgUses(region->getArguments());
+  } else if (auto partitionsOp =
+                 llvm::dyn_cast<triton::gpu::WarpSpecializePartitionsOp>(op)) {
+    unsigned captureIdx = use->getOperandNumber();
+    for (Region &region : partitionsOp.getPartitionRegions()) {
+      if (captureIdx < region.getNumArguments())
+        addUses(region.getArgument(captureIdx).getUses());
+    }
   } else if (auto yield = llvm::dyn_cast<scf::YieldOp>(op)) {
     forwardSlice->insert(yield);
     if (auto ifOp = llvm::dyn_cast<scf::IfOp>(yield->getParentOp()))
@@ -2256,7 +2235,7 @@ void TritonAMDGPUCanonicalizePointersPass::runOnOperation() {
       ConvertExpandDims, ConvertReshape, ConvertSCFYieldOp, ConvertSCFIfOp,
       ConvertSCFConditionOp, ConvertSCFWhileOp, ConvertCFCondBranch,
       ConvertCFBranch, ConvertArithSelectOp, ConvertReturnOp,
-      ConvertWarpSpecializeOp>(
+      ConvertWarpSpecializePartitionsOp>(
       patterns.getContext(), opsToRewrite, fatPrs, convertedBlocks);
   if (failed(applyPartialConversion(func, target, std::move(patterns), config)))
     return signalPassFailure();

@@ -729,8 +729,8 @@ def GenericLinearEncodingAttr
 }
 
 
-def AMDMlsSharedEncodingAttr :
-  TritonGPU_Attr<"AMDMlsSharedEncoding", "hcu_mls_shared_encoding",
+def HCUMlsSharedEncodingAttr :
+  TritonGPU_Attr<"HCUMlsSharedEncoding", "hcu_mls_shared_encoding",
                 [SharedEncodingTrait, LayoutEncodingTrait]> {
   let mnemonic = "mls_shared";
   let description = [{

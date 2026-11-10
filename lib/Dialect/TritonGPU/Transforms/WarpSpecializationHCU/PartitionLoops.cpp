@@ -8,6 +8,7 @@
 #include "mlir/Transforms/RegionUtils.h"
 #include "nvidia/include/Dialect/NVWS/IR/Dialect.h"
 #include "nvidia/include/Dialect/NVWS/Transforms/Passes.h"
+#include "third_party/amd/include/Dialect/TritonAMDGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/Partition.h"
 #include "triton/Dialect/TritonGPU/Transforms/PipeliningUtility.h"
@@ -23,6 +24,13 @@ using namespace triton::gpu;
 namespace {
 
 using AsyncTaskId = int;
+namespace tta = triton::amdgpu;
+
+static bool hasMlsOperation(Operation *op) {
+  bool found = false;
+  op->walk([&](tta::MatrixLoadToLocalOp) { found = true; });
+  return found;
+}
 
 static SmallVector<AsyncTaskId> getAsyncTaskIds(Operation *op) {
   SmallVector<AsyncTaskId> asyncTaskIds;
@@ -144,6 +152,25 @@ getLoopVarIndicesToKeep(scf::ForOp loop, const Partition *partition,
   return getLoopVarIndicesToKeep(loop, partition, loopVarCategories);
 }
 
+SmallVector<size_t>
+getLoopVarIndicesToClone(scf::ForOp loop, const Partition *partition,
+                         const WarpSchedule &schedule) {
+  SmallVector<size_t> indices =
+      getLoopVarIndicesToKeep(loop, partition, schedule).first;
+  ModuleOp module = loop->getParentOfType<ModuleOp>();
+  bool hcuWasp = module && module->hasAttr("hcu.wasp_partition_warps");
+  if (!hcuWasp)
+    return indices;
+  for (size_t i = 0; i < loop.getNumRegionIterArgs(); ++i) {
+    if (loop.getResult(i).use_empty() || llvm::is_contained(indices, i))
+      continue;
+    if (isa<RankedTensorType>(loop.getResult(i).getType()) &&
+        (hcuWasp || isTensorResultComputedBy(loop, i, partition, schedule)))
+      indices.push_back(i);
+  }
+  return indices;
+}
+
 const Partition *getPartition(Operation *op, const WarpSchedule &schedule) {
   auto origOp = op;
   while (op && !schedule.getPartition(op)) {
@@ -166,19 +193,66 @@ void mapRange(ValueRange fromRange, ValueRange toRange, IRMapping &mapping) {
 
 SmallVector<size_t>
 getPartitionIndicesToCloneInto(const Partition *partition,
-                               const WarpSchedule &schedule) {
+                               const WarpSchedule &schedule);
+
+SmallVector<size_t>
+getPartitionIndicesToCloneInto(Operation *op, const WarpSchedule &schedule) {
+  auto parentLoop = op->getParentOfType<scf::ForOp>();
+  bool hcuMls = parentLoop &&
+                parentLoop->getParentOfType<ModuleOp>()->hasAttr(
+                    "hcu.wasp_partition_warps") &&
+                hasMlsOperation(parentLoop);
+  if (!hcuMls)
+    return getPartitionIndicesToCloneInto(getPartition(op, schedule), schedule);
+
   SmallVector<size_t> partitionIndices;
 
-  if (!partition || partition == schedule.getRootPartition()) {
+  if (!hasPartition(op)) {
+    if (auto yieldOp = dyn_cast<scf::YieldOp>(op)) {
+      if (auto ifOp = dyn_cast<scf::IfOp>(yieldOp->getParentOp()))
+        return getPartitionIndicesToCloneInto(ifOp, schedule);
+    }
+    const Partition *partition = getPartition(op, schedule);
+    if (partition && partition != schedule.getRootPartition()) {
+      partitionIndices.push_back(partition->getIndex());
+      return partitionIndices;
+    }
+    for (size_t i = 0; i < schedule.getNumPartitions(); ++i)
+      partitionIndices.push_back(i);
+    return partitionIndices;
+  }
+
+  auto ids = getPartitionIds(op);
+  if (llvm::is_contained(ids, schedule.getRootPartition()->getIndex())) {
     for (size_t i = 0; i < schedule.getNumPartitions(); ++i) {
       partitionIndices.push_back(i);
     }
+    return partitionIndices;
+  }
+
+  for (int id : ids)
+    partitionIndices.push_back(static_cast<size_t>(id));
+  return partitionIndices;
+}
+
+SmallVector<size_t>
+getPartitionIndicesToCloneInto(const Partition *partition,
+                               const WarpSchedule &schedule) {
+  SmallVector<size_t> partitionIndices;
+  if (!partition || partition == schedule.getRootPartition()) {
+    for (size_t i = 0; i < schedule.getNumPartitions(); ++i)
+      partitionIndices.push_back(i);
   } else {
     partitionIndices.push_back(partition->getIndex());
   }
-
   return partitionIndices;
 }
+
+void eraseOpAndNested(Operation *op) {
+  op->dropAllReferences();
+  op->erase();
+}
+
 int getPartitionIndex(Operation *op) {
   if (isa<nvws::WarpGroupOp>(op->getParentOp()))
     return op->getParentRegion()->getRegionNumber();
@@ -186,39 +260,91 @@ int getPartitionIndex(Operation *op) {
 }
 
 void cloneOpsInBlock(Block *block, SmallVector<WarpGroupBuilder> &builders,
-                     const WarpSchedule &schedule);
+                     const WarpSchedule &schedule,
+                     ArrayRef<size_t> forcedPartitionIndices = {});
+
+SmallVector<size_t>
+getForcedPartitionIndices(Operation *op, ArrayRef<size_t> forcedIndices) {
+  if (forcedIndices.empty())
+    return {};
+
+  auto asyncTaskIds = getAsyncTaskIds(op);
+  if (asyncTaskIds.empty() || forcedIndices.size() == 1 ||
+      asyncTaskIds.size() > forcedIndices.size())
+    return SmallVector<size_t>(forcedIndices.begin(), forcedIndices.end());
+
+  SmallVector<size_t> result;
+  for (AsyncTaskId taskId : asyncTaskIds) {
+    if (taskId < 0 || static_cast<size_t>(taskId) >= forcedIndices.size())
+      return SmallVector<size_t>(forcedIndices.begin(), forcedIndices.end());
+    result.push_back(forcedIndices[taskId]);
+  }
+  return result;
+}
+
+SmallVector<size_t>
+getIfResultIndices(scf::IfOp ifOp, size_t partitionId,
+                   ArrayRef<size_t> forcedPartitionIndices) {
+  if (forcedPartitionIndices.size() == ifOp.getNumResults() &&
+      forcedPartitionIndices.size() > 1) {
+    for (auto [index, target] :
+         llvm::enumerate(forcedPartitionIndices)) {
+      if (target == partitionId)
+        return {index};
+    }
+  }
+
+  SmallVector<size_t> result;
+  for (size_t index = 0; index < ifOp.getNumResults(); ++index)
+    result.push_back(index);
+  return result;
+}
 
 void cloneForOp(scf::ForOp forOp, SmallVector<WarpGroupBuilder> &builders,
-                const WarpSchedule &schedule) {
+                const WarpSchedule &schedule,
+                ArrayRef<size_t> forcedPartitionIndices = {}) {
+  SmallVector<size_t> partitionIndices;
+  if (forcedPartitionIndices.empty()) {
+    for (size_t i = 0; i < builders.size(); ++i)
+      partitionIndices.push_back(i);
+  } else {
+    partitionIndices.assign(forcedPartitionIndices.begin(),
+                            forcedPartitionIndices.end());
+  }
+
   SmallVector<scf::ForOp> newForOps;
-  for (auto [b, partition] : llvm::zip(builders, schedule.getPartitions())) {
-    auto [newLoopIndices, _] =
-        getLoopVarIndicesToKeep(forOp, &partition, schedule);
-    auto lb = b.mapping.lookupOrDefault(forOp.getLowerBound());
-    auto ub = b.mapping.lookupOrDefault(forOp.getUpperBound());
-    auto step = b.mapping.lookupOrDefault(forOp.getStep());
+  for (size_t partitionIndex : partitionIndices) {
+    auto &builder = builders[partitionIndex];
+    const Partition *partition = schedule.getPartition(partitionIndex);
+    SmallVector<size_t> newLoopIndices =
+        getLoopVarIndicesToClone(forOp, partition, schedule);
+    auto lb = builder.mapping.lookupOrDefault(forOp.getLowerBound());
+    auto ub = builder.mapping.lookupOrDefault(forOp.getUpperBound());
+    auto step = builder.mapping.lookupOrDefault(forOp.getStep());
     SmallVector<Value> initArgs;
     for (auto idx : newLoopIndices) {
-      initArgs.push_back(forOp.getInitArgs()[idx]);
+      initArgs.push_back(
+          builder.mapping.lookupOrDefault(forOp.getInitArgs()[idx]));
     }
     auto newForOp =
-        scf::ForOp::create(b, forOp.getLoc(), lb, ub, step, initArgs);
+        scf::ForOp::create(builder, forOp.getLoc(), lb, ub, step, initArgs);
     newForOp->setAttrs(forOp->getAttrs());
     newForOps.push_back(newForOp);
 
-    b.mapping.map(forOp.getInductionVar(), newForOp.getInductionVar());
+    builder.mapping.map(forOp.getInductionVar(), newForOp.getInductionVar());
 
     auto oldIterArgs = forOp.getRegionIterArgs();
     auto newIterArgs = newForOp.getRegionIterArgs();
     for (auto [newIdx, oldIdx] : llvm::enumerate(newLoopIndices)) {
-      b.mapping.map(oldIterArgs[oldIdx], newIterArgs[newIdx]);
-      b.mapping.map(forOp.getResult(oldIdx), newForOp.getResult(newIdx));
+      builder.mapping.map(oldIterArgs[oldIdx], newIterArgs[newIdx]);
+      builder.mapping.map(forOp.getResult(oldIdx), newForOp.getResult(newIdx));
     }
 
-    b.setInsertionPointToStart(newForOp.getBody());
+    builder.setInsertionPointToStart(newForOp.getBody());
   }
 
-  cloneOpsInBlock(forOp.getBody(), builders, schedule);
+  cloneOpsInBlock(forOp.getBody(), builders, schedule,
+                  forcedPartitionIndices);
 
   for (auto newForOp : newForOps) {
     builders[getPartitionIndex(newForOp)].setInsertionPointAfter(newForOp);
@@ -227,20 +353,31 @@ void cloneForOp(scf::ForOp forOp, SmallVector<WarpGroupBuilder> &builders,
 }
 
 void cloneIfOp(scf::IfOp ifOp, SmallVector<WarpGroupBuilder> &builders,
-               const WarpSchedule &schedule) {
+               const WarpSchedule &schedule,
+               ArrayRef<size_t> forcedPartitionIndices = {}) {
   auto partition = getPartition(ifOp, schedule);
-  auto partitionIndices = getPartitionIndicesToCloneInto(partition, schedule);
+  auto partitionIndices =
+      forcedPartitionIndices.empty()
+          ? getPartitionIndicesToCloneInto(partition, schedule)
+          : SmallVector<size_t>(forcedPartitionIndices.begin(),
+                                forcedPartitionIndices.end());
 
   SmallVector<scf::IfOp> newIfOps;
   for (size_t idx : partitionIndices) {
     auto &b = builders[idx];
     auto cond = b.mapping.lookupOrDefault(ifOp.getCondition());
-    auto newIfOp = scf::IfOp::create(b, ifOp.getLoc(), ifOp.getResultTypes(),
-                                       cond, ifOp.elseBlock() ? true : false);
+    auto resultIndices =
+        getIfResultIndices(ifOp, idx, forcedPartitionIndices);
+    SmallVector<Type> resultTypes;
+    for (size_t resultIndex : resultIndices)
+      resultTypes.push_back(ifOp.getResult(resultIndex).getType());
+    auto newIfOp = scf::IfOp::create(b, ifOp.getLoc(), resultTypes, cond,
+                                     ifOp.elseBlock() ? true : false);
     newIfOp->setAttrs(ifOp->getAttrs());
     newIfOps.push_back(newIfOp);
 
-    mapRange(ifOp.getResults(), newIfOp.getResults(), b.mapping);
+    for (auto [newIndex, oldIndex] : llvm::enumerate(resultIndices))
+      b.mapping.map(ifOp.getResult(oldIndex), newIfOp.getResult(newIndex));
     mapRange(ifOp.thenBlock()->getArguments(),
              newIfOp.thenBlock()->getArguments(), b.mapping);
 
@@ -252,13 +389,19 @@ void cloneIfOp(scf::IfOp ifOp, SmallVector<WarpGroupBuilder> &builders,
     b.setInsertionPointToStart(newIfOp.thenBlock());
   }
 
-  cloneOpsInBlock(ifOp.thenBlock(), builders, schedule);
+  ArrayRef<size_t> nestedPartitionIndices =
+      forcedPartitionIndices.empty()
+          ? llvm::ArrayRef<size_t>(partitionIndices)
+          : forcedPartitionIndices;
+  cloneOpsInBlock(ifOp.thenBlock(), builders, schedule,
+                  nestedPartitionIndices);
 
   if (auto elseBlock = ifOp.elseBlock()) {
-    for (auto [builder, newIfOp] : llvm::zip(builders, newIfOps)) {
-      builder.setInsertionPointToStart(newIfOp.elseBlock());
+    for (auto [idx, newIfOp] : llvm::zip(partitionIndices, newIfOps)) {
+      builders[idx].setInsertionPointToStart(newIfOp.elseBlock());
     }
-    cloneOpsInBlock(elseBlock, builders, schedule);
+    cloneOpsInBlock(elseBlock, builders, schedule,
+                    nestedPartitionIndices);
   }
 
   for (auto [idx, newIfOp] : llvm::zip(partitionIndices, newIfOps)) {
@@ -268,9 +411,17 @@ void cloneIfOp(scf::IfOp ifOp, SmallVector<WarpGroupBuilder> &builders,
 
 void cloneReduceOp(triton::ReduceOp reduceOp,
                    SmallVector<WarpGroupBuilder> &builders,
-                   const WarpSchedule &schedule) {
-  auto partition = getPartition(reduceOp, schedule);
-  auto partitionIndices = getPartitionIndicesToCloneInto(partition, schedule);
+                   const WarpSchedule &schedule,
+                   ArrayRef<size_t> forcedPartitionIndices = {}) {
+  SmallVector<size_t> partitionIndices;
+  if (forcedPartitionIndices.empty()) {
+    partitionIndices =
+        getPartitionIndicesToCloneInto(getPartition(reduceOp, schedule),
+                                       schedule);
+  } else {
+    partitionIndices.assign(forcedPartitionIndices.begin(),
+                            forcedPartitionIndices.end());
+  }
 
   SmallVector<ReduceOp> newReduceOps;
   for (size_t idx : partitionIndices) {
@@ -298,7 +449,7 @@ void cloneReduceOp(triton::ReduceOp reduceOp,
     b.setInsertionPointToStart(block);
   }
 
-  cloneOpsInBlock(reduceOp.getBody(), builders, schedule);
+  cloneOpsInBlock(reduceOp.getBody(), builders, schedule, partitionIndices);
 
   for (auto [idx, newReduceOp] : llvm::zip(partitionIndices, newReduceOps)) {
     builders[idx].setInsertionPointAfter(newReduceOp);
@@ -320,18 +471,21 @@ void cloneOp(Operation *op, SmallVector<WarpGroupBuilder> &builders,
 }
 
 void cloneOpsInBlock(Block *block, SmallVector<WarpGroupBuilder> &builders,
-                     const WarpSchedule &schedule) {
+                     const WarpSchedule &schedule,
+                     ArrayRef<size_t> forcedPartitionIndices) {
   for (auto &op_ : *block) {
     auto op = &op_;
-    auto partition = getPartition(op, schedule);
-    auto partitionIndices = getPartitionIndicesToCloneInto(partition, schedule);
+    auto partitionIndices =
+        forcedPartitionIndices.empty()
+            ? getPartitionIndicesToCloneInto(op, schedule)
+            : getForcedPartitionIndices(op, forcedPartitionIndices);
 
     if (auto forOp = dyn_cast<scf::ForOp>(op)) {
-      cloneForOp(forOp, builders, schedule);
+      cloneForOp(forOp, builders, schedule, partitionIndices);
     } else if (auto ifOp = dyn_cast<scf::IfOp>(op)) {
-      cloneIfOp(ifOp, builders, schedule);
+      cloneIfOp(ifOp, builders, schedule, forcedPartitionIndices);
     } else if (auto reduceOp = dyn_cast<triton::ReduceOp>(op)) {
-      cloneReduceOp(reduceOp, builders, schedule);
+      cloneReduceOp(reduceOp, builders, schedule, partitionIndices);
     } else if (auto yieldOp = dyn_cast<scf::YieldOp>(op)) {
       if (yieldOp.getOperands().empty()) {
         continue;
@@ -341,10 +495,13 @@ void cloneOpsInBlock(Block *block, SmallVector<WarpGroupBuilder> &builders,
         auto &builder = builders[idx];
         SmallVector<size_t> newOperandIndices;
         if (auto forOp = dyn_cast<scf::ForOp>(yieldOp->getParentOp())) {
+          newOperandIndices = getLoopVarIndicesToClone(
+              forOp, schedule.getPartition(builder.partitionId), schedule);
+        } else if (auto ifOp =
+                       dyn_cast<scf::IfOp>(yieldOp->getParentOp())) {
           newOperandIndices =
-              getLoopVarIndicesToKeep(
-                  forOp, schedule.getPartition(builder.partitionId), schedule)
-                  .first;
+              getIfResultIndices(ifOp, builder.partitionId,
+                                 forcedPartitionIndices);
         } else {
           for (size_t i = 0; i < yieldOp.getOperands().size(); ++i) {
             newOperandIndices.push_back(i);
@@ -353,8 +510,19 @@ void cloneOpsInBlock(Block *block, SmallVector<WarpGroupBuilder> &builders,
 
         SmallVector<Value> newYieldOperands;
         for (size_t i : newOperandIndices) {
-          newYieldOperands.push_back(
-              builder.mapping.lookupOrDefault(yieldOp.getOperand(i)));
+          Value mapped = builder.mapping.lookupOrNull(yieldOp.getOperand(i));
+          if (!mapped) {
+            auto forOp = dyn_cast<scf::ForOp>(yieldOp->getParentOp());
+            if (forOp)
+              mapped = builder.mapping.lookupOrNull(
+                  forOp.getRegionIterArgs()[i]);
+          }
+          if (!mapped) {
+            yieldOp.emitError("failed to map WASP loop yield operand ")
+                << i << " for partition " << builder.partitionId;
+            return;
+          }
+          newYieldOperands.push_back(mapped);
         }
 
         if (!newYieldOperands.empty()) {
@@ -371,11 +539,15 @@ void cloneOpsInBlock(Block *block, SmallVector<WarpGroupBuilder> &builders,
 namespace mlir::triton::gpu::hcu {
 LogicalResult partitionLoop(scf::ForOp loop) {
   FailureOr<WarpSchedule> scheduleOr = WarpSchedule::deserialize(loop);
-  if (failed(scheduleOr))
+  if (failed(scheduleOr)) {
+    loop.emitError("failed to deserialize WASP partition schedule");
     return failure();
+  }
   WarpSchedule schedule = std::move(*scheduleOr);
-  if (failed(schedule.verify(loop)))
+  if (failed(schedule.verify(loop))) {
+    loop.emitError("invalid WASP partition schedule");
     return failure();
+  }
 
   // Only the root node should have consumers at this point. The root (default)
   // partition is replicated into every warp group region, so its outputs are
@@ -418,26 +590,37 @@ LogicalResult partitionLoop(scf::ForOp loop) {
   auto loopVarCategories = classifyLoopVars(loop, defaultPartition, schedule);
   auto [loopVarIndices, newResultIndices] =
       getLoopVarIndicesToKeep(loop, defaultPartition, loopVarCategories);
+  ModuleOp module = loop->getParentOfType<ModuleOp>();
+  bool hcuWasp = module && module->hasAttr("hcu.wasp_partition_warps");
+  auto isHcuTensorResult = [&](size_t index) {
+    if (!hcuWasp || loop.getResult(index).use_empty() ||
+        !isa<RankedTensorType>(loop.getResult(index).getType()))
+      return false;
+    return true;
+  };
 
   ImplicitLocOpBuilder topBuilder(loop.getLoc(), loop);
-  SmallVector<Value> tensorResultAllocs(loop.getNumRegionIterArgs());
-  SmallVector<Value> tensorResults(loop.getNumRegionIterArgs());
-  //for (auto [i, res] : llvm::enumerate(loop.getResults())) {
-  //  // FIXME: If the result if computed by a mmac partition, do not allocate SMEM.
-  //  if (loopVarCategories[i] ==
-  //      LoopVarCategory::TensorResultFromOtherPartition) {
-  //    auto ty = cast<RankedTensorType>(res.getType());
-  //    auto memdesc = MemDescType::get(
-  //        ty.getShape(), ty.getElementType(), getSharedEncoding(ty),
-  //        SharedMemorySpaceAttr::get(ty.getContext()), /*mutable=*/true);
-  //    tensorResultAllocs[i] = topBuilder.create<LocalAllocOp>(memdesc);
-  //  }
-  //}
+  SmallVector<Value> tensorResultAllocs(loop.getNumResults());
+  for (auto [i, result] : llvm::enumerate(loop.getResults())) {
+    if (hcuWasp ||
+        loopVarCategories[i] !=
+            LoopVarCategory::TensorResultFromOtherPartition)
+      continue;
+    auto tensorType = cast<RankedTensorType>(result.getType());
+    auto memdescType = MemDescType::get(
+        tensorType.getShape(), tensorType.getElementType(),
+        getSharedEncoding(tensorType),
+        SharedMemorySpaceAttr::get(tensorType.getContext()),
+        /*mutableMemory=*/true);
+    tensorResultAllocs[i] = LocalAllocOp::create(topBuilder, memdescType);
+  }
 
   SmallVector<Type> resultTypes;
-  for (auto i : loopVarIndices) {
+  auto resultIndices =
+      hcuWasp ? getLoopVarIndicesToClone(loop, defaultPartition, schedule)
+              : loopVarIndices;
+  for (auto i : resultIndices)
     resultTypes.push_back(loop.getResultTypes()[i]);
-  }
 
   SmallVector<int32_t> numWarps(numPartitions, lookupNumWarps(loop));
   auto wgOp = nvws::WarpGroupOp::create(topBuilder, resultTypes, numWarps,
@@ -458,10 +641,15 @@ LogicalResult partitionLoop(scf::ForOp loop) {
       continue;
     // The partition attribute is a DenseI32ArrayAttr (upstream faeb1eb54
     // changed it from IntegerAttr); companion ops carry a single partition id.
-    if (hasPartition(op)) {
+    if (auto nestedFor = dyn_cast<scf::ForOp>(op)) {
+      cloneForOp(nestedFor, builders, schedule);
+      opsToErase.push_back(op);
+    } else if (hasPartition(op)) {
       auto ids = getPartitionIds(op);
-      assert(ids.size() == 1 && "expected single partition for companion op");
-      cloneOp(op, builders, {static_cast<size_t>(ids[0])});
+      SmallVector<size_t> indices;
+      for (int id : ids)
+        indices.push_back(static_cast<size_t>(id));
+      cloneOp(op, builders, indices);
       opsToErase.push_back(op);
     } else {
       assert(loop.getOperation() == op && "Unexpected op");
@@ -481,26 +669,28 @@ LogicalResult partitionLoop(scf::ForOp loop) {
     if (b.partitionId == 0) {
       nvws::WarpGroupYieldOp::create(b, wgOp.getLoc(), outputs);
     } else {
-      // Tensor results computed by non-default partitions are communicated back
-      // via SMEM.
-      // The calls to getLoopVarIndicesToKeep and isTensorResultComputedBy
-      // below are unnecessary if we can encode the partition index and the
-      // corresponding result tensor index of newForOp in
-      // LoopVarCategory::TensorResultFromOtherPartition. In the absence of such
-      // language support, we end up computing the same information multiple
-      // times.
-      auto [_, reverseIndices] =
-          getLoopVarIndicesToKeep(loop, &partition, schedule);
       for (size_t i = 0; i < loop.getNumRegionIterArgs(); ++i) {
-        if (loopVarCategories[i] ==
-                LoopVarCategory::TensorResultFromOtherPartition &&
-            isTensorResultComputedBy(loop, i, &partition, schedule)) {
-          assert(reverseIndices[i] && "A valid index is expected.");
-          auto result = newForOp.getResult(*reverseIndices[i]);
-          tensorResults[i] = result;
+        bool partitionComputesTensor =
+            isTensorResultComputedBy(loop, i, &partition, schedule) ||
+            (isHcuTensorResult(i) &&
+             llvm::any_of(newForOp.getBody()->getOperations(),
+                          [](Operation &op) {
+                            return isa<DotOpInterface>(&op);
+                          }));
+        if (hcuWasp ||
+            loopVarCategories[i] !=
+                LoopVarCategory::TensorResultFromOtherPartition ||
+            !partitionComputesTensor)
+          continue;
+        Value result = b.mapping.lookupOrNull(loop.getResult(i));
+        if (!result) {
+          loop.emitError("failed to map tensor result from WASP partition ")
+              << b.partitionId << " (result " << i << ")";
+          return failure();
         }
+        LocalStoreOp::create(b, wgOp.getLoc(), result, tensorResultAllocs[i]);
       }
-        nvws::WarpGroupReturnOp::create(b, wgOp.getLoc());
+      nvws::WarpGroupReturnOp::create(b, wgOp.getLoc());
     }
 
     // Record partitions that contain MMA ops so we can later route epilogue
@@ -518,20 +708,21 @@ LogicalResult partitionLoop(scf::ForOp loop) {
 
   topBuilder.setInsertionPointAfter(wgOp);
 
+  SmallVector<Value> resultReplacements(loop.getNumResults());
   for (auto [i, res] : llvm::enumerate(loop.getResults())) {
     if (res.use_empty())
       continue;
 
     if (loopVarCategories[i] ==
-        LoopVarCategory::TensorResultFromOtherPartition) {
-      auto ty = cast<RankedTensorType>(loop.getResult(i).getType());
-      (void)ty;
-      // auto output = topBuilder.create<LocalLoadOp>(ty, tensorResultAllocs[i]);
-      // topBuilder.create<LocalDeallocOp>(tensorResultAllocs[i]);
-      res.replaceAllUsesWith(tensorResults[i]);
+            LoopVarCategory::TensorResultFromOtherPartition ||
+        isHcuTensorResult(i)) {
+      continue;
     } else {
+      if (hcuWasp) {
+        continue;
+      }
       assert(newResultIndices[i] && "A valid index is expected.");
-      res.replaceAllUsesWith(wgOp.getResult(*newResultIndices[i]));
+      resultReplacements[i] = wgOp.getResult(*newResultIndices[i]);
     }
   }
 
@@ -600,39 +791,142 @@ LogicalResult partitionLoop(scf::ForOp loop) {
     return {async0Partition, async1Partition};
   };
 
+  auto isAvailableInWarpGroup = [&](Value value,
+                                    const IRMapping &mapping) {
+    if (mapping.lookupOrNull(value))
+      return true;
+
+    Operation *defOp = value.getDefiningOp();
+    if (!defOp)
+      defOp = cast<BlockArgument>(value).getOwner()->getParentOp();
+    while (defOp && defOp->getBlock() != wgOpBlock)
+      defOp = defOp->getParentOp();
+    return !defOp || defOp->isBeforeInBlock(wgOp);
+  };
+
   // Clone each op into the selected MMA partitions, using the existing
   // WarpGroupBuilder mappings so that operands are remapped correctly to the
   // per-partition SSA values. The original epilogue ops are erased afterwards.
-  for (Operation *op : opsToClone) {
-    if (op->getNumRegions() != 0)
-      continue; // Skip ops with regions for now.
-
-    SmallVector<size_t> targets = getTargetMmaPartitions(op);
-    for (size_t idx : targets) {
-      if (idx >= wgOp.getPartitionRegions().size())
+  SmallVector<std::pair<Value, Value>> epilogueResultReplacements;
+  if (!hcuWasp) {
+    for (Operation *op : opsToClone) {
+      if (op->getNumRegions() != 0)
+        continue;
+      SmallVector<size_t> targets = getTargetMmaPartitions(op);
+      for (size_t idx : targets) {
+        if (idx >= wgOp.getPartitionRegions().size())
+          continue;
+        auto &region = wgOp.getPartitionRegions()[idx];
+        auto &builder = builders[idx];
+        Operation *terminator = region.front().getTerminator();
+        builder.setInsertionPoint(terminator);
+        Operation *newOp = builder.clone(*op, builder.mapping);
+        mapRange(op->getResults(), newOp->getResults(), builder.mapping);
+      }
+    }
+    for (Operation *op : llvm::reverse(opsToClone)) {
+      if (op->getNumRegions() == 0)
+        op->erase();
+    }
+  } else {
+    for (Operation *op : opsToClone) {
+      if (op == loop.getOperation())
         continue;
 
-      auto &region = wgOp.getPartitionRegions()[idx];
-      auto &builder = builders[idx];
-      Operation *terminator = region.front().getTerminator();
-      builder.setInsertionPoint(terminator);
-      Operation *newOp = builder.clone(*op, builder.mapping);
-      mapRange(op->getResults(), newOp->getResults(), builder.mapping);
+      SmallVector<size_t> targets = getTargetMmaPartitions(op);
+      bool canClone = llvm::all_of(targets, [&](size_t idx) {
+        return llvm::all_of(op->getOperands(), [&](Value operand) {
+          return isAvailableInWarpGroup(operand, builders[idx].mapping);
+        });
+      });
+      if (!canClone)
+        continue;
+
+      if (auto ifOp = dyn_cast<scf::IfOp>(op)) {
+        cloneIfOp(ifOp, builders, schedule,
+                  llvm::ArrayRef<size_t>(targets));
+      } else {
+        for (size_t idx : targets) {
+          if (idx >= wgOp.getPartitionRegions().size())
+            continue;
+
+          auto &region = wgOp.getPartitionRegions()[idx];
+          auto &builder = builders[idx];
+          Operation *terminator = region.front().getTerminator();
+          builder.setInsertionPoint(terminator);
+          Operation *newOp = builder.clone(*op, builder.mapping);
+          mapRange(op->getResults(), newOp->getResults(), builder.mapping);
+        }
+      }
+
+      if (!targets.empty()) {
+        auto &mapping = builders[targets.front()].mapping;
+        for (Value result : op->getResults()) {
+          if (Value mapped = mapping.lookupOrNull(result))
+            epilogueResultReplacements.emplace_back(result, mapped);
+        }
+      }
     }
 
+    for (auto [original, replacement] : epilogueResultReplacements)
+      original.replaceAllUsesWith(replacement);
+
+    for (Operation *op : llvm::reverse(opsToClone)) {
+      if (op == loop.getOperation())
+        continue;
+      if (llvm::any_of(op->getResults(),
+                       [](Value result) { return !result.use_empty(); }))
+        continue;
+      if (op->getNumRegions() != 0) {
+        op->dropAllReferences();
+        op->erase();
+      } else {
+        eraseOpAndNested(op);
+      }
+    }
   }
 
-  // All ops in opsToClone are epilogue ops in the same block after wgOp.
-  // After cloning them into the MMA partitions, the originals should no longer
-  // execute, so we erase them unconditionally in reverse order.
-  for (Operation *op : llvm::reverse(opsToClone))
-    op->erase();
+  topBuilder.setInsertionPointAfter(wgOp);
+  for (auto [i, result] : llvm::enumerate(loop.getResults())) {
+    if (hcuWasp || result.use_empty() ||
+        loopVarCategories[i] !=
+            LoopVarCategory::TensorResultFromOtherPartition)
+      continue;
+    auto tensorType = cast<RankedTensorType>(result.getType());
+    Value output =
+        LocalLoadOp::create(topBuilder, tensorType, tensorResultAllocs[i]);
+    LocalDeallocOp::create(topBuilder, tensorResultAllocs[i]);
+    resultReplacements[i] = output;
+  }
+
+  for (auto [index, result] : llvm::enumerate(loop.getResults())) {
+    if (result.use_empty())
+      continue;
+    if (loopVarCategories[index] ==
+            LoopVarCategory::TensorResultFromOtherPartition ||
+        isHcuTensorResult(index)) {
+      result.replaceAllUsesWith(resultReplacements[index]);
+      continue;
+    }
+    if (hcuWasp) {
+      continue;
+    }
+    result.replaceAllUsesWith(resultReplacements[index]);
+  }
 
   // Some ops in opsToErase might already have been erased as part of
   // opsToClone. Guard on getBlock() to avoid double-erasing.
-  for (Operation *op : llvm::reverse(opsToErase))
-    if (op->getBlock())
-      op->erase();
+  if (loop->getBlock())
+    eraseOpAndNested(loop);
+  for (Operation *op : llvm::reverse(opsToErase)) {
+    if (op == loop || !op->getBlock())
+      continue;
+    if (llvm::any_of(op->getResults(),
+                     [](Value result) { return !result.use_empty(); })) {
+      continue;
+    }
+    eraseOpAndNested(op);
+  }
 
   return success();
 }

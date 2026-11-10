@@ -1,6 +1,7 @@
 #include "mlir/Analysis/TopologicalSortUtils.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Pass/Pass.h"
+#include "Dialect/TritonAMDGPU/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/MMAv5PipelineUtility.h"
@@ -14,15 +15,19 @@ using namespace mlir;
 using namespace triton;
 using namespace triton::gpu;
 namespace ttng = triton::nvidia_gpu;
+namespace tta = triton::amdgpu;
 
 // Find the users of an operation in the for loop, including future iterations
 static SmallVector<Operation *> findUsers(scf::ForOp loop, Operation *op) {
   SmallVector<OpOperand *> uses;
   SmallVector<Operation *> users;
+  DenseSet<OpOperand *> visitedUses;
   for (OpOperand &use : op->getUses())
     uses.push_back(&use);
   while (!uses.empty()) {
     OpOperand *use = uses.pop_back_val();
+    if (!visitedUses.insert(use).second)
+      continue;
     Operation *user = loop.getBody()->findAncestorOpInBlock(*use->getOwner());
 
     if (user == loop.getBody()->getTerminator()) {
@@ -81,10 +86,13 @@ static void iterateDefs(scf::ForOp loop, Operation *op,
 static void iterateUsers(scf::ForOp loop, Operation *op,
                          function_ref<void(Operation *)> callback) {
   SmallVector<OpOperand *> uses;
+  DenseSet<OpOperand *> visitedUses;
   for (OpOperand &use : op->getUses())
     uses.push_back(&use);
   while (!uses.empty()) {
     OpOperand *use = uses.pop_back_val();
+    if (!visitedUses.insert(use).second)
+      continue;
     Operation *owner = loop.getBody()->findAncestorOpInBlock(*use->getOwner());
     if (!isa<scf::YieldOp>(owner)) {
       callback(owner);
@@ -119,6 +127,7 @@ static bool hasDefPartition(scf::ForOp loop, Operation *op,
 static void scheduleDependencies(scf::ForOp loop, WarpSchedule &schedule,
                                  Partition *partition, Operation *op) {
   SmallVector<Value> deps;
+  DenseSet<Value> visited;
   for (Value value : getNestedOperands(op)) {
     if (isa<RankedTensorType, MemDescType>(value.getType()))
       deps.push_back(value);
@@ -126,6 +135,8 @@ static void scheduleDependencies(scf::ForOp loop, WarpSchedule &schedule,
 
   while (!deps.empty()) {
     Value dep = deps.pop_back_val();
+    if (!visited.insert(dep).second)
+      continue;
 
     if (auto arg = dyn_cast<BlockArgument>(dep)) {
       if (arg.getOwner() == loop.getBody() && arg != loop.getInductionVar())
@@ -147,10 +158,13 @@ static void scheduleDependencies(scf::ForOp loop, WarpSchedule &schedule,
 static void scheduleUsers(scf::ForOp loop, WarpSchedule &schedule,
                           Partition *partition, Operation *op) {
   SmallVector<OpOperand *> uses;
+  DenseSet<OpOperand *> visitedUses;
   for (OpOperand &use : op->getUses())
     uses.push_back(&use);
   while (!uses.empty()) {
     OpOperand *use = uses.pop_back_val();
+    if (!visitedUses.insert(use).second)
+      continue;
     Operation *user = loop.getBody()->findAncestorOpInBlock(*use->getOwner());
 
     if (user == loop.getBody()->getTerminator()) {
@@ -196,13 +210,33 @@ static std::optional<WarpSchedule> getInitialSchedule(scf::ForOp loop) {
   // Find loads to pipeline.
   SmallVector<Operation *> loadsAndAllocs;
   for (Operation &op : loop.getOps()) {
-    // Only buffer loads are supported at the moment.
-    if (!isa<LoadOp>(op))
+    bool isLoad = isa<LoadOp>(op);
+    auto mlsLoad = dyn_cast<tta::MatrixLoadToLocalOp>(op);
+    if (!isLoad && !mlsLoad)
       continue;
     schedule.trySchedule(loadPartition, &op);
     loadsAndAllocs.push_back(&op);
 
-    SharedEncodingTrait sharedEnc = getSharedEncoding(&op);
+    if (mlsLoad) {
+      if (auto alloc = mlsLoad.getDest().getDefiningOp<LocalAllocOp>()) {
+        schedule.trySchedule(loadPartition, alloc);
+        loadsAndAllocs.push_back(alloc);
+      }
+      for (Operation *user : findUsers(loop, &op)) {
+        if (!isa<AsyncCommitGroupOp>(user))
+          continue;
+        schedule.trySchedule(loadPartition, user);
+        loadsAndAllocs.push_back(user);
+        for (Operation *waitUser : findUsers(loop, user)) {
+          if (isa<AsyncWaitOp>(waitUser)) {
+            schedule.trySchedule(loadPartition, waitUser);
+            loadsAndAllocs.push_back(waitUser);
+          }
+        }
+      }
+      continue;
+    }
+
     for (Operation *user : findUsers(loop, &op)) {
       if (auto alloc = dyn_cast<LocalAllocOp>(user)) {
         schedule.trySchedule(loadPartition, alloc);
@@ -228,7 +262,7 @@ static std::optional<WarpSchedule> getInitialSchedule(scf::ForOp loop) {
     }
     while (!operandViews.empty()) {
       Operation *op = operandViews.pop_back_val();
-      if (!isa<LocalLoadOp>(op))
+      if (!isa<LocalLoadOp, TransOp, ConvertLayoutOp>(op))
         continue;
 
       // Duplicate the op if necessary to ensure that the MMA partition is the only user.
@@ -252,18 +286,16 @@ static std::optional<WarpSchedule> getInitialSchedule(scf::ForOp loop) {
   if (loadsAndAllocs.empty() && mmas.empty())
     return std::nullopt;
 
-  // Propagate users of loads and MMAs.
+  // Assign MMA epilogues before propagating load users so producer
+  // operations cannot claim values consumed by the MMA partitions.
+  for (auto mmaOp : mmas)
+    scheduleUsers(loop, schedule, mmaPartition, mmaOp);
+  for (Operation *op : llvm::to_vector(mmaPartition->getOps()))
+    scheduleDependencies(loop, schedule, mmaPartition, op);
+
+  // Propagate only the remaining load users into the default partition.
   for (Operation *loadOrAlloc : loadsAndAllocs)
     scheduleUsers(loop, schedule, defaultPartition, loadOrAlloc);
-
-  //SmallVector<Partition *> userPartitions;
-  //while (userPartitions.size() < mmas.size()) {
-  //  userPartitions.push_back(schedule.addPartition(userPartitions.size()));
-  //}
-  //for (auto [mmaOp, userPartition] : llvm::zip(mmas, userPartitions)) {
-  for (auto mmaOp : mmas) {
-    scheduleUsers(loop, schedule, mmaPartition, mmaOp);
-  }
 
   return schedule;
 }

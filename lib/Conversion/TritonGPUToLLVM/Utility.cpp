@@ -450,8 +450,7 @@ std::pair<Value, Value> getLaneAndWarpId(OpBuilder &rewriter, Location loc) {
     warpId = b.i32_val(0);
   } else {
     laneId = b.urem(tid, warpSizeVal);
-    warpId = mlir::triton::gpu::WarpIdOp::create(rewriter, loc,
-                                                 /*omitUniformHint=*/true);
+    warpId = b.udiv(tid, warpSizeVal);
   }
 
   return {laneId, warpId};
@@ -980,8 +979,7 @@ lowerLdSt(Location loc, MLIRContext *ctx, LinearLayout cvt,
       if (crossCTA) {
         innerCtaOffset = b.add(ctaOffset, b.i32_val(idxAndBlockAdd[1].second));
       }
-      auto vecAddr = b.gep(smemPtrTy, i8_ty, smemBase, innerOffset,
-                           LLVM::GEPNoWrapFlags::inbounds);
+      auto vecAddr = b.gep(smemPtrTy, i8_ty, smemBase, innerOffset);
       llvm::append_range(outVals, lowerInst(rewriter, loc, vals, vecAddr, i + j,
                                             vecTy, innerCtaOffset));
     }

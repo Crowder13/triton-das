@@ -98,10 +98,10 @@ SwizzledSharedEncodingAttr::toLinearLayout(ArrayRef<int64_t> shape) const {
 }
 
 LinearLayout
-AMDMlsSharedEncodingAttr::toLinearLayout(ArrayRef<int64_t> shape) const {
+HCUMlsSharedEncodingAttr::toLinearLayout(ArrayRef<int64_t> shape) const {
   (void)shape;
   llvm::report_fatal_error(
-      "AMDMlsSharedEncodingAttr toLinearLayout is not implemented");
+      "HCUMlsSharedEncodingAttr toLinearLayout is not implemented");
 }
 
 LinearLayout

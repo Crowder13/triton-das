@@ -14,6 +14,7 @@ pytest_cases=(
   "${hcu_file_path}/rmsnorm.py"
   "${hcu_file_path}/fused-attention.py"
   "${hcu_file_path}/mls-unit-test.py"
+  "${hcu_file_path}/test_mls_tiles_per_warp.py"
   "${hcu_file_path}/gemm-ds-read-m.py"
   "${hcu_file_path}/test_elementwise_fma.py"
   "${hcu_file_path}/test_amd_buffer_ops_4gb.py"
@@ -24,6 +25,8 @@ pytest_cases=(
   "${hcu_file_path}/test_buffer_atomic_dtypes.py"
   "${hcu_file_path}/regression_subprocess.py"
   "${hcu_file_path}/test_hcu_gemm_wasp_wdra_mlir.py"
+  # WASP/WDRA IR shape: lit test/TritonGPU/hcu/hcu-gemm-wasp-wdra.mlir
+  # Runtime matrix: test_wasp_mls_regression.py (run separately / via launch.sh)
 )
 
 pytest_args=()

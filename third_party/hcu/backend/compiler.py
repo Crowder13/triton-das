@@ -3,6 +3,7 @@ from triton._C.libtriton import ir, passes, llvm, amd, hcu, distributed
 from triton import knobs
 from triton.runtime.errors import HSACOError
 from dataclasses import dataclass
+from . import wasp
 from typing import Any, Dict, Tuple
 from types import ModuleType
 import hashlib
@@ -109,14 +110,13 @@ class HIPOptions:
     # mls ignore this and enable default due to better performance.
     buffer_cache_swizzle: bool = False
 
-    # wasp options
-    wasp_enabled: bool = False
-    wdra_enabled: bool = False
-    wasp_num_load_warps: int = None
-    wasp_num_mma_warps: int = None
-    wdra_num_load_regs: int = None
-    wdra_num_mma_regs_main: int = None
-    wdra_num_mma_regs_tail: int = None
+    # WASP/WDRA topology and per-partition register quotas.
+    wasp_partition_warps: Tuple[int, ...] = (4, 4, 4)
+    wasp_wdra: bool = True
+    wasp_partition_regs: Tuple[int, ...] = None
+
+    empty_arrive_after_mmac: bool = False
+    enable_v_mmac_cluster: int = 0
 
     # Same default as upstream 3.9 so callers can pass the option. WGP/CU mode
     # applies to gfx10, gfx11 and gfx120x; HCU does not emit it.
@@ -173,6 +173,8 @@ class HIPBackend(BaseBackend):
         return f"hip:{options.arch}"
 
     def parse_options(self, opts) -> Any:
+        if "wasp_total_num_warps" in opts:
+            raise ValueError("wasp_total_num_warps was removed; use wasp_partition_warps")
         legacy_sched_variant = opts.pop("instruction_sched_variant", None)
         args = {'arch': knobs.runtime.override_arch or self.target.arch}
 
@@ -216,21 +218,9 @@ class HIPBackend(BaseBackend):
         if "buffer_cache_swizzle" not in opts:
             args["buffer_cache_swizzle"] = knobs.amd.buffer_cache_swizzle
 
-        if args.get("wasp_enabled"):
-            if args.get("wdra_enabled"):
-                assert args["wasp_num_load_warps"] == 4
-                assert args["wasp_num_mma_warps"] in [4, 8]
-            else:
-                args.pop("wdra_num_load_regs", None)
-                args.pop("wdra_num_mma_regs_main", None)
-                args.pop("wdra_num_mma_regs_tail", None)
-        else:
-            assert not args.get("wdra_enabled"), "wdra_enabled is only supported when wasp_enabled is True"
-            args.pop("wasp_num_load_warps", None)
-            args.pop("wasp_num_mma_warps", None)
-            args.pop("wdra_num_load_regs", None)
-            args.pop("wdra_num_mma_regs_main", None)
-            args.pop("wdra_num_mma_regs_tail", None)
+        if "wasp_partition_warps" in opts:
+            args["wasp_partition_warps"] = opts["wasp_partition_warps"]
+        wasp.check_options(args)
 
         return HIPOptions(**args)
 
@@ -474,11 +464,14 @@ class HIPBackend(BaseBackend):
             "-mllvm=-disable-cluster-lds-memops=true",
             # Note: when register spill after ds_read_matrix, result is wrong for compiler backend. disable current.
             "-mllvm=-hcu-pre-emit-load-store-opt=false",
-            "-mllvm=-vgpr-greedy-alloc-mode=local-wave" if options.wdra_enabled else "",
+            "-mllvm=-vgpr-greedy-alloc-mode=local-wave"
+            if metadata.get("wasp_wdra", False) else "",
             # On the model (PMD/gem5), s_trap is not implemented; this tells the
             # HCUInsertWDRAInit pass to skip emitting the s_trap-based wdra init
             # prologue while keeping the rest of the WDRA setup.
-            "-mllvm=-run-on-model=true" if (options.wdra_enabled and os.environ.get("PMD_PATH")) else "",
+            "-mllvm=-turn-off-wdra-trap-handler=true"
+            if (metadata.get("wasp_wdra", False) and os.environ.get("PMD_PATH"))
+            else "",
             *options_args,
             "-O3",
         ]
@@ -505,6 +498,7 @@ class HIPBackend(BaseBackend):
 
     @staticmethod
     def make_ttgir(mod, metadata, options):
+        wasp.configure_wasp(mod, metadata, options)
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
         passes.ttir.add_convert_to_ttgpuir(pm, f"hip:{options.arch}", options.num_warps, options.warp_size,
@@ -513,6 +507,14 @@ class HIPBackend(BaseBackend):
         # distributed.passes.ttir.add_convert_to_ttgpuir_ext(pm, f"hip:{options.arch}", options.num_warps,
         #                                                    options.warp_size, options.num_ctas)
         pm.run(mod, 'make_ttgir_early')
+        b = ir.builder(mod.context)
+        mmac_cluster_on = int(options.enable_v_mmac_cluster) >= 1
+        mod.set_attr("hcu.sched_barrier_before_mmac",
+                     b.get_bool_attr(mmac_cluster_on))
+        mod.set_attr("hcu.empty_arrive_after_mmac",
+                     b.get_bool_attr(bool(options.empty_arrive_after_mmac)))
+        mod.set_attr("hcu.sched_barrier_between_a_b_loads",
+                     b.get_bool_attr(mmac_cluster_on))
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
         emuTF32 = False
@@ -520,6 +522,8 @@ class HIPBackend(BaseBackend):
         passes.ttgpuir.add_f32_dot_tc(pm, emuTF32)
         passes.ttgpuir.add_remove_layout_conversions(pm)
         passes.ttgpuir.add_optimize_thread_locality(pm)
+        if metadata.get("wasp_enabled", False):
+            hcu.passes.ttgpuir.add_prepare_wasp_split_plan(pm, 2)
         hcu.passes.ttgpuir.add_accelerate_matmul(pm, options.arch,
                                                  options.matrix_instr_nonkdim,
                                                  options.kpack,
@@ -551,12 +555,17 @@ class HIPBackend(BaseBackend):
             global_prefetch = 1
 
         async_copy_single_buffer = options.async_copy_use_single_buffer and (options.num_stages == 2 and not global_prefetch)
-        hcu.passes.ttgpuir.add_mls_stream_pipeline(pm, options.num_stages, global_prefetch, async_copy_single_buffer)
+        if not metadata.get("wasp_enabled", False) and not use_async_copy:
+            hcu.passes.ttgpuir.add_mls_stream_pipeline(pm, options.num_stages, global_prefetch, async_copy_single_buffer)
 
-        use_block_pingpong = is_pingpong_schedule_enabled(options.arch, use_async_copy)
-        amd.passes.ttgpuir.add_schedule_loops(pm, options.num_stages)
+        use_block_pingpong = (
+            is_pingpong_schedule_enabled(options.arch, use_async_copy)
+            and not metadata.get("wasp_enabled", False)
+        )
+        if not metadata.get("wasp_enabled", False):
+            amd.passes.ttgpuir.add_schedule_loops(pm, options.num_stages)
 
-        if not options.wasp_enabled:
+        if not metadata.get("wasp_enabled", False):
             # Triton 3.8: add_stream_pipeline removed from amd bindings.
             # if hasattr(amd.passes.ttgpuir, "add_stream_pipeline"):
             #     amd.passes.ttgpuir.add_stream_pipeline(
@@ -579,18 +588,21 @@ class HIPBackend(BaseBackend):
         if is_in_thread_transpose_enabled(options.arch):
             amd.passes.ttgpuir.add_in_thread_transpose(pm)
             passes.ttgpuir.add_remove_layout_conversions(pm)
-        amd.passes.ttgpuir.add_move_up_prologue_loads(pm)
+        if not metadata.get("wasp_enabled", False):
+            amd.passes.ttgpuir.add_move_up_prologue_loads(pm)
         if use_block_pingpong and options.num_stages > 1:
             amd.passes.ttgpuir.add_block_pingpong(pm, options.num_stages)
 
-        if options.wasp_enabled:
-            passes.ttgpuir.add_warp_specialize_hcu(pm, 2, options.wdra_enabled, options.wasp_num_load_warps, options.wasp_num_mma_warps)
+        if metadata.get("wasp_enabled", False):
+            passes.ttgpuir.add_warp_specialize_hcu(
+                pm, options.num_stages, metadata["wasp_wdra"])
             hcu.passes.ttgpuir.add_accelerate_matmul(pm, options.arch, options.matrix_instr_nonkdim, options.kpack, options.mmac_layout_force)
             passes.ttgpuir.add_remove_layout_conversions(pm)
             if options.optimize_epilogue:
                 amd.passes.ttgpuir.add_optimize_epilogue(pm)
             passes.ttgpuir.add_optimize_dot_operands(pm, True)
             amd.passes.ttgpuir.add_hoist_layout_conversions(pm)
+            hcu.passes.ttgpuir.add_consumer_pingpong(pm)
 
         if knobs.amd.use_buffer_ops:
             amd.passes.ttgpuir.add_canonicalize_pointers(pm)
@@ -631,12 +643,19 @@ class HIPBackend(BaseBackend):
         passes.ttgpuir.add_combine_tensor_select_and_if(pm)
 
         pm.run(mod, 'gluon_to_ttgir')
+        wasp.configure_wasp(mod, metadata, options)
+        if metadata.get("wasp_enabled", False):
+            pm = ir.pass_manager(mod.context)
+            hcu.passes.ttgpuir.add_optimize_partition_warps(
+                pm, metadata["wasp_wdra"])
+            pm.run(mod, 'gluon_wasp_partitions')
         metadata["tensordesc_meta"] = mod.get_tensordesc_metadata()
         return mod
 
     @staticmethod
     def make_llir(src, metadata, options):
         mod = src
+        wasp.configure_partitions(mod, metadata, options)
         # TritonGPU -> LLVM-IR (MLIR)
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
@@ -678,10 +697,9 @@ class HIPBackend(BaseBackend):
         passes.common.add_cse(pm)
         passes.common.add_symbol_dce(pm)
 
-        if options.wasp_enabled:
-            hcu.passes.ttgpuir.add_warp_specialize_to_llvm(pm, options.arch, options.wasp_num_load_warps,
-                options.wasp_num_mma_warps, options.wdra_enabled, options.wdra_num_load_regs or 0,
-                options.wdra_num_mma_regs_main or 0, options.wdra_num_mma_regs_tail or 0)
+        if metadata.get("wasp_enabled", False):
+            hcu.passes.ttgpuir.add_warp_specialize_to_llvm(
+                pm, options.arch, metadata["wasp_wdra"])
             passes.convert.add_arith_to_llvmir(pm)
             passes.common.add_canonicalizer(pm)
             passes.common.add_cse(pm)
@@ -753,10 +771,14 @@ class HIPBackend(BaseBackend):
         if not kernel_fn:
             raise RuntimeError("Could not find kernel function")
         # If wdra is enabled, this attribute is required by the LLVM backend.
-        if options.wdra_enabled:
+        if metadata.get("wasp_wdra", False):
             kernel_fn.add_fn_attr("hcu-wdra-waves-per-tg", str(total_num_warps))
         kernel_fn.set_calling_conv(amd.CALLING_CONV_AMDGPU_KERNEL)
-        kernel_fn.add_fn_attr("amdgpu-flat-work-group-size", f"1,{total_num_warps*options.warp_size}")
+        flat_work_group_size = total_num_warps * options.warp_size
+        kernel_fn.add_fn_attr(
+            "amdgpu-flat-work-group-size",
+            f"{flat_work_group_size},{flat_work_group_size}",
+        )
         if "memory-bound-attention" in options.schedule_hint.split(','):
             kernel_fn.add_fn_attr("amdgpu-sched-strategy", "iterative-ilp")
         kernel_fn.add_fn_attr("uniform-work-group-size", "true")
@@ -880,12 +902,31 @@ class HIPBackend(BaseBackend):
             # Compile to ASM
             asm_command = [clang_path] + clang_args + [llir_file, "-S", "-o", asm_file]
             result = subprocess.run(asm_command, check=True, capture_output=True, text=True)
-            if options.wdra_enabled:
-                log = result.stdout + result.stderr
-                print(log, flush=True)
-
             with open(asm_file, "r") as fd_out:
                 amdgcn = fd_out.read()
+
+            if metadata.get("wasp_wdra", False):
+                log = result.stdout + result.stderr
+                print(log, flush=True)
+                max_adjustments = 2
+                for adjustment in range(max_adjustments + 1):
+                    regs = wasp.check_and_adjust_wasp_wdra_regs(
+                        amdgcn, src, metadata, options)
+                    if regs is None:
+                        break
+                    if adjustment == max_adjustments:
+                        raise RuntimeError(
+                            "Backend register demand still exceeds adjusted "
+                            f"WASP quotas after {max_adjustments} adjustments")
+                    src = wasp.update_llir_regs(
+                        str(src), metadata["wasp_partition_regs"], regs)
+                    metadata["wasp_partition_regs"] = regs
+                    with open(llir_file, "w") as fd_in:
+                        fd_in.write(src)
+                    result = subprocess.run(
+                        asm_command, check=True, capture_output=True, text=True)
+                    with open(asm_file, "r") as fd_out:
+                        amdgcn = fd_out.read()
 
         except subprocess.CalledProcessError as e:
             HIPBackend._archive_failed_compilation(

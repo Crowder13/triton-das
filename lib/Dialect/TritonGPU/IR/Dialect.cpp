@@ -336,7 +336,7 @@ SmallVector<unsigned> getOrder(SharedEncodingTrait layout,
     return llvm::to_vector(sharedLayout.getOrder());
   }
   if (auto sharedLayout =
-          mlir::dyn_cast<AMDMlsSharedEncodingAttr>(layout)) {
+          mlir::dyn_cast<HCUMlsSharedEncodingAttr>(layout)) {
     return llvm::to_vector(sharedLayout.getOrder());
   }
   if (auto partitionedLayout =
@@ -556,7 +556,7 @@ int64_t getAllocationElems(Attribute encoding, ArrayRef<int64_t> shape,
   // product(getAllocationShapePerCTA(type.getShape())). That uses the logical
   // shape, not the larger allocShape left by memdesc_index. Bit4 expansion
   // and the per-CTA slice stay; MLS addressing is not a linear layout.
-  if (isa<AMDMlsSharedEncodingAttr>(encoding)) {
+  if (isa<HCUMlsSharedEncodingAttr>(encoding)) {
     auto expanded = getMlsExpandedShape(encoding, shape, MlsTileKind::Shared);
     return product<int64_t>(getShapePerCTA(encoding, expanded));
   }
@@ -646,7 +646,7 @@ SmallVector<int64_t> getMlsExpandedShape(Attribute layout,
   if (tileKind == MlsTileKind::Global)
     return retShape;
 
-  if (auto sharedLayout = dyn_cast<AMDMlsSharedEncodingAttr>(layout)) {
+  if (auto sharedLayout = dyn_cast<HCUMlsSharedEncodingAttr>(layout)) {
     assert(tileKind == MlsTileKind::Elems || tileKind == MlsTileKind::Shared);
     auto elemBitTyKind = sharedLayout.getElemBitTyKind();
     auto view = tileKind == MlsTileKind::Shared ? MlsFlowView::Shared

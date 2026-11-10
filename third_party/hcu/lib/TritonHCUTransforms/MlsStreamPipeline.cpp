@@ -120,7 +120,7 @@ struct LoadInfo {
   int distToUse = 0;
   Operation *use = nullptr;
 
-  ttg::AMDMlsSharedEncodingAttr mlsEncoding = nullptr;
+  ttg::HCUMlsSharedEncodingAttr mlsEncoding = nullptr;
   bool isMatrixLoad = false;
 
   LoadInfo() = default;
@@ -128,7 +128,7 @@ struct LoadInfo {
            int distToUse, Operation *use)
       : sharedEncoding(sharedEncoding), distToUse(distToUse),
         use(use) {}
-  LoadInfo(ttg::AMDMlsSharedEncodingAttr mlsEncoding,
+  LoadInfo(ttg::HCUMlsSharedEncodingAttr mlsEncoding,
            int distToUse, Operation *use)
       : mlsEncoding(mlsEncoding), distToUse(distToUse),
         use(use), isMatrixLoad(true) {}
@@ -334,13 +334,13 @@ getSharedEncIfAllUsersAreDotEnc(Value loadedValue) {
   return attr;
 }
 
-std::optional<ttg::AMDMlsSharedEncodingAttr>
+std::optional<ttg::HCUMlsSharedEncodingAttr>
 getMlsEncIfAllUsersAreDotEnc(Value val) {
   auto matrixOp = cast<tt::MatrixLoadOp>(val.getDefiningOp());
   auto matrixTy = cast<RankedTensorType>(matrixOp.getType());
   auto mlsAttr = matrixOp->getAttrOfType<tta::MlsEncodingAttr>(tta::MlsEncodingAttr::getMnemonic());
   auto cgaLayout = ttg::getCGALayout(matrixTy.getEncoding());
-  auto attr = ttg::AMDMlsSharedEncodingAttr::get(
+  auto attr = ttg::HCUMlsSharedEncodingAttr::get(
                             matrixOp.getContext(), mlsAttr.getOpIdx(), mlsAttr.getMlsTile(),
                             mlsAttr.getElemBitWidth(),
                             static_cast<ttg::MlsElemBitTyKind>(mlsAttr.getElemBitTyKind()),

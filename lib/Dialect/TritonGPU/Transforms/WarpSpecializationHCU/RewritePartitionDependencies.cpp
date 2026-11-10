@@ -265,7 +265,7 @@ class DependencyRewriter {
 public:
   DependencyRewriter(WarpSchedule &schedule, scf::ForOp &loop)
       : schedule(schedule), loop(loop), b(loop.getLoc(), loop),
-        endBuilder(loop.getLoc(), loop->getNextNode()) {}
+        endBuilder(loop.getLoc(), loop->getBlock()->getTerminator()) {}
 
   // Partition the loop.
   LogicalResult run();
@@ -439,7 +439,6 @@ LogicalResult DependencyRewriter::run() {
 
       // Allocate buffers for the value and its associated barriers.
       b.setLoc(output.getLoc());
-      ImplicitLocOpBuilder endBuilder(b.getLoc(), loop->getNextNode());
       AsyncRef aref =
           allocateAsyncValue(tensorType, multiplicitySize, maxDistance);
 
@@ -539,6 +538,13 @@ LogicalResult rewritePartitionDependencies(scf::ForOp &loop) {
   DependencyRewriter rewriter(schedule, loop);
   if (failed(rewriter.run()))
     return failure();
+  loop.getBody()->walk([&](Operation *op) {
+    if (!hasPartition(op)) {
+      SetVector<int> rootPartition;
+      rootPartition.insert(0);
+      setPartition(op, rootPartition);
+    }
+  });
   return success();
 }
 } // namespace mlir::triton::gpu::hcu
@@ -576,4 +582,16 @@ void RewritePartitionDependencies::runOnOperation() {
     if (failed(mlir::triton::gpu::hcu::rewritePartitionDependencies(loop)))
       return signalPassFailure();
   }
+
+  SetVector<int> rootPartition;
+  rootPartition.insert(0);
+  getOperation().walk([&](scf::ForOp loop) {
+    if (!loop->hasAttr("tt.warp_specialize") &&
+        !loop->hasAttr(kWarpSpecializeTagAttrName))
+      return;
+    loop.getBody()->walk([&](Operation *op) {
+      if (!hasPartition(op))
+        setPartition(op, rootPartition);
+    });
+  });
 }

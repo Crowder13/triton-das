@@ -21,6 +21,26 @@ def TritonHCUAccelerateMatmul : Pass<"tritonhcu-accelerate-matmul", "mlir::Modul
   ];
 }
 
+def TritonHCUPrepareWaspSplitPlan
+    : Pass<"tritonhcu-prepare-wasp-split-plan", "mlir::ModuleOp"> {
+  let summary = "Annotate warp-specialized loops with HCU WASP split plans";
+  let options = [
+    Option<"numConsumerGroups", "num-consumer-groups", "int32_t",
+           /*default=*/"2",
+           "Number of MMA consumer groups that will receive split data.">
+  ];
+}
+
+def TritonHCUConsumerPingpong
+    : Pass<"tritonhcu-consumer-pingpong", "mlir::ModuleOp"> {
+  let summary = "Stagger WASP MMA consumers";
+  let dependentDialects = [
+    "mlir::ROCDL::ROCDLDialect",
+    "mlir::arith::ArithDialect",
+    "mlir::scf::SCFDialect"
+  ];
+}
+
 def TritonHCUMlsStreamPipeline : Pass<"tritonhcu-mls-stream-pipeline", "mlir::ModuleOp"> {
   let summary = "Pipeline MatrixLoad to shared memory async";
   let dependentDialects = ["mlir::triton::amdgpu::TritonAMDGPUDialect"];
@@ -44,16 +64,11 @@ def TritonHCUMlsLowering: Pass<"tritonhcu-mls-lowering", "mlir::ModuleOp"> {
 // HCU wasp LLVM lowering.
 def HCUConvertWarpSpecializeToLLVM : Pass<"triton-hcu-convert-warp-specialize-to-llvm", "mlir::ModuleOp"> {
   let summary = "lower `ttg.warp_specialize` to LLVM (HCU)";
-  let constructor = "mlir::triton::createHCUConvertWarpSpecializeToLLVM(\"\", 4, 8, true, 32, 32, 32)";
+  let constructor = "mlir::triton::createHCUConvertWarpSpecializeToLLVM(\"\", true)";
   let dependentDialects = ["mlir::LLVM::LLVMDialect", "mlir::ROCDL::ROCDLDialect", "mlir::triton::amdgpu::TritonAMDGPUDialect"];
   let options = [
     Option<"arch", "arch", "std::string", /*default*/"\"\"", "gfx target device architecture">,
-    Option<"waspNumLoadWarps", "wasp_num_load_warps", "int", /*default*/"4", "total number of warps to do load">,
-    Option<"waspNumMmaWarps", "wasp_num_mma_warps", "int", /*default*/"8", "total number of warps to do mma">,
     Option<"wdraEnabled", "wdra-enabled", "bool", /*default*/"true", "flag to indicate wdra is enabled">,
-    Option<"wdraNumLoadRegs", "wdra_num_load_regs", "int", /*default*/"0", "max registers for load partition">,
-    Option<"wdraNumMmaRegsMain", "wdra_num_mma_regs_main", "int", /*default*/"0", "max registers for main mma partition">,
-    Option<"wdraNumMmaRegsTail", "wdra_num_mma_regs_tail", "int", /*default*/"0", "max registers for tail mma partition">,
   ];
 }
 

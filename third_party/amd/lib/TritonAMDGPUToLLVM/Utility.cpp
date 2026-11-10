@@ -1,6 +1,7 @@
 #include "Utility.h"
 #include "AsyncUtility.h"
 #include "Dialect/TritonAMDGPU/IR/Dialect.h"
+#include "TritonAMDGPUToLLVM/TargetUtils.h"
 #include "mlir/Dialect/LLVMIR/LLVMTypes.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -63,13 +64,14 @@ Value emitPermlaneX16Xor(Location loc, RewriterBase &rewriter, Value val,
 }
 
 Value emitPermlaneSwapXor(Location loc, RewriterBase &rewriter, Value val,
-                          uint32_t laneMask) {
+                          uint32_t laneMask, StringRef arch) {
   assert((laneMask == 16 || laneMask == 32) && "Expected a power of 2 mask");
   assert(val.getType().isInteger(32) && "permlane_swap operates on i32 values");
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   MLIRContext *ctx = rewriter.getContext();
-  const char *intrinsic = laneMask == 32 ? "llvm.amdgcn.permlane32.swap"
-                                         : "llvm.amdgcn.permlane16.swap";
+  StringRef intrinsic =
+      laneMask == 32 ? triton::AMD::getPermlane32SwapIntrinsic(arch)
+                     : triton::AMD::getPermlane16SwapIntrinsic(arch);
   Type retTy = struct_ty({i32_ty, i32_ty});
   Value f = b.false_val();
   Value perm = LLVM::createLLVMIntrinsicCallOp(rewriter, loc, intrinsic, retTy,
@@ -82,8 +84,8 @@ Value emitPermlaneSwapXor(Location loc, RewriterBase &rewriter, Value val,
 }
 
 Value shuffleCommonImpl(Location loc, RewriterBase &rewriter,
-                        ISAFamily isaFamily, Value val, Value i, int strideInt,
-                        ShflKind mode, Value clamp) {
+                        ISAFamily isaFamily, StringRef arch, Value val,
+                        Value i, int strideInt, ShflKind mode, Value clamp) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   unsigned bits = val.getType().getIntOrFloatBitWidth();
 
@@ -96,8 +98,8 @@ Value shuffleCommonImpl(Location loc, RewriterBase &rewriter,
     if (bits < 32)
       val = b.sext(i32_ty, val);
 
-    val = shuffleCommonImpl(loc, rewriter, isaFamily, val, i, strideInt, mode,
-                            clamp);
+    val = shuffleCommonImpl(loc, rewriter, isaFamily, arch, val, i, strideInt,
+                            mode, clamp);
 
     if (bits < 32)
       val = b.trunc(int_ty(bits), val, LLVM::IntegerOverflowFlags::nsw);
@@ -111,10 +113,10 @@ Value shuffleCommonImpl(Location loc, RewriterBase &rewriter,
     Value vec = b.bitcast(val, vecTy);
     Value val0 = b.extract_element(f32_ty, vec, b.i32_val(0));
     Value val1 = b.extract_element(f32_ty, vec, b.i32_val(1));
-    val0 = shuffleCommonImpl(loc, rewriter, isaFamily, val0, i, strideInt, mode,
-                             clamp);
-    val1 = shuffleCommonImpl(loc, rewriter, isaFamily, val1, i, strideInt, mode,
-                             clamp);
+    val0 = shuffleCommonImpl(loc, rewriter, isaFamily, arch, val0, i, strideInt,
+                             mode, clamp);
+    val1 = shuffleCommonImpl(loc, rewriter, isaFamily, arch, val1, i, strideInt,
+                             mode, clamp);
     vec = b.undef(vecTy);
     vec = b.insert_element(vecTy, vec, val0, b.i32_val(0));
     vec = b.insert_element(vecTy, vec, val1, b.i32_val(1));
@@ -211,9 +213,9 @@ Value shuffleCommonImpl(Location loc, RewriterBase &rewriter,
 
       if (usePermlaneSwap) {
         if (mask & 16)
-          result = emitPermlaneSwapXor(loc, rewriter, result, 16);
+          result = emitPermlaneSwapXor(loc, rewriter, result, 16, arch);
         if (mask & 32)
-          result = emitPermlaneSwapXor(loc, rewriter, result, 32);
+          result = emitPermlaneSwapXor(loc, rewriter, result, 32, arch);
       }
       return result;
     } else {
@@ -236,15 +238,15 @@ Value shuffleCommonImpl(Location loc, RewriterBase &rewriter,
 }
 
 Value shuffleCommon(Location loc, RewriterBase &rewriter, ISAFamily isaFamily,
-                    Value val, Value i, int strideInt, ShflKind mode,
-                    Value clamp) {
+                    StringRef arch, Value val, Value i, int strideInt,
+                    ShflKind mode, Value clamp) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   // To shuffle pointers, convert them to i64.
   Type valTy = val.getType();
   if (isa<LLVM::LLVMPointerType>(valTy))
     val = b.ptrtoint(i64_ty, val);
-  Value result = shuffleCommonImpl(loc, rewriter, isaFamily, val, i, strideInt,
-                                   mode, clamp);
+  Value result = shuffleCommonImpl(loc, rewriter, isaFamily, arch, val, i,
+                                   strideInt, mode, clamp);
   if (isa<LLVM::LLVMPointerType>(valTy))
     result = b.inttoptr(valTy, result);
   return result;
@@ -253,30 +255,30 @@ Value shuffleCommon(Location loc, RewriterBase &rewriter, ISAFamily isaFamily,
 } // namespace
 
 Value shuffleXor(Location loc, RewriterBase &rewriter, Value val, int i,
-                 ISAFamily isaFamily) {
+                 ISAFamily isaFamily, StringRef arch) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
-  return shuffleCommon(loc, rewriter, isaFamily, val, b.i32_val(i), i,
+  return shuffleCommon(loc, rewriter, isaFamily, arch, val, b.i32_val(i), i,
                        ShflKind::bfly, b.i32_val(0x1f));
 }
 
 Value shuffleUp(Location loc, RewriterBase &rewriter, Value val, int i,
-                ISAFamily isaFamily) {
+                ISAFamily isaFamily, StringRef arch) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
-  return shuffleCommon(loc, rewriter, isaFamily, val, b.i32_val(i), i,
+  return shuffleCommon(loc, rewriter, isaFamily, arch, val, b.i32_val(i), i,
                        ShflKind::up, b.i32_val(0x0));
 }
 
 Value shuffleIdx(Location loc, RewriterBase &rewriter, Value val, int i,
-                 ISAFamily isaFamily) {
+                 ISAFamily isaFamily, StringRef arch) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
-  return shuffleIdx(loc, rewriter, val, b.i32_val(i), isaFamily);
+  return shuffleIdx(loc, rewriter, val, b.i32_val(i), isaFamily, arch);
 }
 
 Value shuffleIdx(Location loc, RewriterBase &rewriter, Value val, Value i,
-                 ISAFamily isaFamily) {
+                 ISAFamily isaFamily, StringRef arch) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
-  return shuffleCommon(loc, rewriter, isaFamily, val, i, 0, ShflKind::idx,
-                       b.i32_val(0x1f));
+  return shuffleCommon(loc, rewriter, isaFamily, arch, val, i, 0,
+                       ShflKind::idx, b.i32_val(0x1f));
 }
 
 Value permute(Location loc, RewriterBase &rewriter, Value x, Value y,

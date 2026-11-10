@@ -13,6 +13,7 @@
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "TritonHCU/Passes.h"
+#include "TritonHCU/WaspSplitPlan.h"
 #include "third_party/amd/include/Dialect/TritonAMDGPU/IR/Dialect.h"
 
 namespace mlir::triton {
@@ -79,7 +80,7 @@ static void convertOpTypes(Operation *op, const TypeConverter &typeConverter) {
 // and one for the end barrier.
 enum BarrierIndex {
   kSwitchLoopBarrierIdx,
-  kPartitionStartBarrierIdx,
+  kConsumerPingpongBarrierIdx,
   kAbarrierInvBarrierIdx,
   kPartitionEndBarrierIdx,
   kDefaultWarpGroupBarrierIdx,
@@ -176,8 +177,16 @@ static void elideTrivialCaptures(LLVM::LLVMFuncOp func,
     for (auto [i, capture] :
          llvm::enumerate(partOp.getExplicitCaptures())) {
       subgraph.clear();
-      if (failed(findTrivialSubcomputation(func, capture, subgraph)))
+      if (failed(findTrivialSubcomputation(func, capture, subgraph))) {
+        auto partitions = wsOp.getPartitionRegions();
+        if (llvm::any_of(llvm::drop_begin(partitions), [&](Region *region) {
+              return !region->getArgument(i).use_empty();
+            }))
+          continue;
+        partitions.front()->getArgument(i).replaceAllUsesWith(capture);
+        toErase.set(i);
         continue;
+      }
       toErase.set(i);
       subgraph = topologicalSort(subgraph);
 
@@ -211,7 +220,8 @@ static void elideTrivialCaptures(LLVM::LLVMFuncOp func,
 // into `ebarrier` instructions. There is a maximum number of barriers.
 static LogicalResult rewriteWarpGroupBarriers(LLVM::LLVMFuncOp func,
                                               ArrayRef<WarpSpecializeOp> wsOps,
-                                              unsigned defaultNumWarps) {
+                                              unsigned defaultNumWarps,
+                                              unsigned mmaNumWarps) {
   func.walk<mlir::WalkOrder::PreOrder>([&](Operation *op) {
     // Walk into default regions but not partition regions.
     if (isa<WarpSpecializePartitionsOp>(op))
@@ -236,10 +246,13 @@ static LogicalResult rewriteWarpGroupBarriers(LLVM::LLVMFuncOp func,
                << " warp group partitions";
       }
       unsigned warpGroupSize = op.getPartitionNumWarps()[idx];
-      unsigned warpStartId = (*op.getWarpGroupStartIds())[idx];
       partition->walk([&](Operation *bar) {
         if (!isWarpGroupBarrierOp(bar))
           return;
+        if (bar->hasAttr(triton::HCU::kConsumerPingpongBarrierAttrName)) {
+          rewriteBarrierOp(bar, kConsumerPingpongBarrierIdx, mmaNumWarps);
+          return;
+        }
         rewriteBarrierOp(bar, barIdx, warpGroupSize);
       });
     }
@@ -249,8 +262,13 @@ static LogicalResult rewriteWarpGroupBarriers(LLVM::LLVMFuncOp func,
 }
 
 static void rewritePartitionRegions(WarpSpecializeOp ws, SmallVector<Block *> &sinkBlocks,
-                                    const AMD::TargetInfo &targetInfo) {
+                                    const AMD::TargetInfo &targetInfo,
+                                    const triton::HCU::WaspTopology &topology) {
   TritonLLVMIRRewriter b(ws.getLoc(), ws.getContext());
+  bool hasAbarrierInv = false;
+  for (auto [index, partition] : llvm::enumerate(ws.getPartitionRegions()))
+    if (topology.isMmaPartition(index))
+      partition->walk([&](ROCDL::HCUAbarrierInvOp) { hasAbarrierInv = true; });
 
   for (auto [idx, partition] : llvm::enumerate(ws.getPartitionRegions())) {
     Block *sinkBlock = sinkBlocks[idx];
@@ -282,9 +300,7 @@ static void rewritePartitionRegions(WarpSpecializeOp ws, SmallVector<Block *> &s
     // another barrier here.
     //createBarrier(b, kPartitionStartBarrierIdx, /*numWarps=*/std::nullopt);
 
-    // For the first partition, insert an ebarrier with id kAbarrierInvBarrierIdx
-    // before the earliest HCUAbarrierInvOp in the region, if any.
-    if (idx == 0 || idx == 2) {
+    if (topology.isMmaPartition(idx)) {
       ROCDL::HCUAbarrierInvOp earliestInvOp = nullptr;
       partition->walk<mlir::WalkOrder::PreOrder>(
           [&](ROCDL::HCUAbarrierInvOp op) {
@@ -300,13 +316,11 @@ static void rewritePartitionRegions(WarpSpecializeOp ws, SmallVector<Block *> &s
 
     // Rewrite all warp returns.
     Block *sink = sinkBlock;
-    bool isSecondPartition = (idx == 1);
-    partition->walk([&, sink, isSecondPartition](WarpReturnOp op) {
+    bool isLoadPartition = topology.isLoadPartition(idx);
+    partition->walk([&, sink, isLoadPartition](WarpReturnOp op) {
       TritonLLVMIRRewriter b(op.getLoc(), op);
       if (sink != nullptr) {
-        // For the second partition, insert an ebarrier with id
-        // kAbarrierInvBarrierIdx before the partition end barrier.
-        if (isSecondPartition)
+        if (isLoadPartition && hasAbarrierInv)
           createBarrier(b, kAbarrierInvBarrierIdx,
                         /*numWarps=*/std::nullopt);
         //createBarrier(b, kPartitionEndBarrierIdx, /*numWarps=*/std::nullopt);
@@ -314,7 +328,7 @@ static void rewritePartitionRegions(WarpSpecializeOp ws, SmallVector<Block *> &s
         createBarrier(b, kReturnBarrierIdx, /*numWarps=*/std::nullopt);
         b.replaceOpWithNewOp<LLVM::ReturnOp>(op, ValueRange{});
       } else {
-        if (isSecondPartition)
+        if (isLoadPartition && hasAbarrierInv)
           createBarrier(b, kAbarrierInvBarrierIdx,
                         /*numWarps=*/std::nullopt);
         //createBarrier(b, kPartitionEndBarrierIdx, /*numWarps=*/std::nullopt);
@@ -344,17 +358,30 @@ static void rewritePartitionRegions(WarpSpecializeOp ws, SmallVector<Block *> &s
 
 static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
                                          const AMD::TargetInfo &targetInfo,
-                                         int waspNumLoadWarps,
-                                         int waspNumMmaWarps,
-                                         bool wdraEnabled, 
-                                         int wdraNumLoadRegs, 
-                                         int wdraNumMmaRegsMain,
-                                         int wdraNumMmaRegsTail) {
+                                         bool wdraEnabled) {
   SmallVector<WarpSpecializeOp> wsOps;
   func.walk([&](WarpSpecializeOp op) { wsOps.push_back(op); });
   // Nothing to do. This kernel is not warp specialized.
   if (wsOps.empty())
     return success();
+
+  auto topology = triton::HCU::WaspTopology::get(
+      wsOps.front().getPartitionNumWarpsAttr());
+  if (!topology)
+    return func.emitError("invalid HCU WASP partitionNumWarps");
+  for (WarpSpecializeOp op : wsOps) {
+    if (op.getPartitionNumWarps() != topology->getPartitionWarps())
+      return op.emitError("HCU WASP requires identical partitionNumWarps");
+    if (op.getNumResults() ||
+        !llvm::hasSingleElement(op.getDefaultRegion().front()) ||
+        !isa<WarpYieldOp>(op.getDefaultRegion().front().front()))
+      return op.emitError("HCU WASP requires an empty default region");
+    if (!op.getWarpGroupStartIds())
+      return op.emitError("HCU WASP requires warpGroupStartIds");
+  }
+  if (wdraEnabled && llvm::any_of(topology->getPartitionWarps(),
+                                 [](int count) { return count != 4; }))
+    return func.emitError("HCU WDRA requires 4 waves per partition");
 
   // wdra requires all warpgroups to synchronize at the end of the kernel.
   func.walk([&](LLVM::ReturnOp op) {
@@ -365,12 +392,27 @@ static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
   // Before lowering away `ttg.warp_specialize`, lower warp group barriers.
   auto module = cast<ModuleOp>(func->getParentOp());
   unsigned threadsPerWarp = TritonGPUDialect::getThreadsPerWarp(module);
-  // The default partition is executed by the first mma partition.
-  // When wdra is enabled, the num of warps of all partition is 4.
-  unsigned defaultNumWarps = wdraEnabled ? 4 : waspNumMmaWarps;
+  unsigned defaultNumWarps = topology->getPartitionWarps(0);
+  SmallVector<int32_t> partitionRegs;
+  if (wdraEnabled) {
+    auto regs =
+        module->getAttrOfType<DenseI32ArrayAttr>("hcu.wasp_partition_regs");
+    if (!regs || regs.size() != topology->numPartitions())
+      return func.emitError("WDRA requires one VGPR quota per partition");
+    partitionRegs.assign(regs.asArrayRef().begin(), regs.asArrayRef().end());
+    unsigned sum = 0;
+    for (int quota : partitionRegs) {
+      if (quota < 4 || quota > 256 || quota % 4)
+        return func.emitError("invalid WASP partition VGPR quota");
+      sum += quota;
+    }
+    if (sum > 512 || sum % (4 * partitionRegs.size()))
+      return func.emitError("WASP quotas exceed SIMD capacity or violate alignment");
+  }
 
   // Replace the s_barrier in each partition with ebarrier.
-  if (failed(rewriteWarpGroupBarriers(func, wsOps, defaultNumWarps)))
+  if (failed(rewriteWarpGroupBarriers(func, wsOps, defaultNumWarps,
+                                     topology->getTotalConsumerWarps())))
     return failure();
 
   // Attempt to elide captures of trivial computations by hoisting them into the
@@ -388,11 +430,9 @@ static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
       func.getArguments(), [](BlockArgument arg) { return arg.getLoc(); }));
   Block *header = b.createBlock(entry, func.getArgumentTypes(), argLocs);
 
-  // The default partition is executed by the first mma partition,
-  // Allocate vgprs for the first mma partition.
   b.setInsertionPointToStart(entry);
   if (wdraEnabled)
-    ROCDL::HCUSetVgprSizeOp::create(b, b.getLoc(), wdraNumMmaRegsMain);
+    ROCDL::HCUSetVgprSizeOp::create(b, b.getLoc(), partitionRegs[0]);
 
   // Forward arguments from the header into the old entry block.
   for (auto [arg, oldArg] :
@@ -415,59 +455,72 @@ static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
 
   // Create the switch op in the first block.
   b.setInsertionPointToStart(header);
-  // Declare per-branch VGPR sizes once at kernel entry for WDRA. The backend
-  // HCUInsertWDRAInit pass consumes this: on HW it emits the s_trap 0xff wdra
-  // prologue with s_set_vgpr_size per branch; on the model (PMD) it lowers to a
-  // comment and VGPR allocation is resolved from HSACO metadata. Branches are
-  // ordered by ascending wave id: branch1=mma main (wave 0-3), branch2=load
-  // (wave 4-7), branch3=mma tail (wave 8-11), branch4=unused (wave 12-15).
-  if (wdraEnabled)
-    ROCDL::HCUWdraInitOp::create(b, b.getLoc(), wdraNumMmaRegsMain, wdraNumLoadRegs,
-                                   wdraNumMmaRegsTail, /*branch4=*/0);
+  if (wdraEnabled) {
+    SmallVector<int32_t> initRegs(partitionRegs);
+    initRegs.resize(4, 0);
+    ROCDL::HCUWdraInitOp::create(b, b.getLoc(), initRegs[0], initRegs[1],
+                                initRegs[2], initRegs[3]);
+  }
   Value wid = ROCDL::HCUGetWaveIdOp::create(b, b.getLoc());
 
-  // The number of warps in each partition is limited to 4 if wdra is enabled.
-  auto mmaNumWarps = wdraEnabled ? 4 : waspNumMmaWarps;
-  SmallVector<Block *> mmaPartitionVgprSettingBlocks;
-  SmallVector<Block *> loadPartitionVgprSettingBlocks;
-  SmallVector<Block *> switchBlocks(mmaNumWarps, entry);
+  SmallVector<ROCDL::HCUAbarrierInitOp> preambleInits;
+  func.walk([&](ROCDL::HCUAbarrierInitOp op) {
+    if (!op->getParentOfType<WarpSpecializeOp>())
+      preambleInits.push_back(op);
+  });
+  for (auto init : preambleInits) {
+    Block *before = init->getBlock();
+    Block *after = before->splitBlock(init->getIterator());
+    Block *initialize = b.createBlock(after);
+    b.setInsertionPointToEnd(before);
+    Value elected = b.icmp_eq(
+        wid, b.i32_val((*firstWsOp.getWarpGroupStartIds())[0]));
+    LLVM::CondBrOp::create(b, b.getLoc(), elected, initialize, after);
+    init->moveBefore(initialize, initialize->end());
+    b.setInsertionPointToEnd(initialize);
+    LLVM::BrOp::create(b, b.getLoc(), after);
+    b.setInsertionPointToStart(after);
+    createBarrier(b, kDefaultWarpGroupBarrierIdx, defaultNumWarps);
+  }
+  b.setInsertionPointToEnd(header);
 
-  // Cases values initialized to warp ids from 0 to the number of warps in the first mma partition.
+  unsigned firstPartitionWarps = firstWsOp.getPartitionNumWarps()[0];
+  unsigned firstPartitionStart = (*firstWsOp.getWarpGroupStartIds())[0];
+  SmallVector<Block *> vgprSettingBlocks(topology->numPartitions(), nullptr);
+  SmallVector<Block *> switchBlocks(firstPartitionWarps, entry);
   auto caseValues = llvm::to_vector(llvm::map_range(
-      llvm::seq<int8_t>(mmaNumWarps),
-      [](int8_t i) { return APInt(8, i); }));
+      llvm::seq<unsigned>(firstPartitionWarps),
+      [firstPartitionStart](unsigned offset) {
+        return APInt(8, firstPartitionStart + offset);
+      }));
 
   // Set the rest target blocks for the switch op.
   {
     TritonLLVMIRRewriter b(firstWsOp.getLoc(), firstWsOp);
     // Counter to generate unique block identifiers to prevent block merging
     unsigned blockCounter = 0;
-    unsigned nextCaseValue = mmaNumWarps;
     for (auto [idx, tuple] : llvm::enumerate(llvm::zip(
       *firstWsOp.getWarpGroupStartIds(), firstWsOp.getPartitionNumWarps(), firstWsOp.getPartitionRegions()))) {
       auto [startId, numWarps, partition] = tuple;
-      // idx 0: first MMA partition, already reached via entry block; skip.
       if (idx == 0)
         continue;
-      Block *vgprSettingBlock = b.createBlock(entry);
-      b.setInsertionPointToStart(vgprSettingBlock);
-      int numRegs = (idx == 1) ? wdraNumLoadRegs : wdraNumMmaRegsTail;
-      auto vgprOp = ROCDL::HCUSetVgprSizeOp::create(b, b.getLoc(), numRegs);
-      vgprOp->setAttr("block_id", b.getI32IntegerAttr(blockCounter));
-      auto brOp = LLVM::BrOp::create(b, b.getLoc(), &partition->front());
-      brOp->setAttr("block_id", b.getI32IntegerAttr(blockCounter));
-      blockCounter++;
-      // idx 1 = load partition; idx 2+ = additional MMA partitions
-      if (idx == 1)
-        loadPartitionVgprSettingBlocks.push_back(vgprSettingBlock);
-      else
-        mmaPartitionVgprSettingBlocks.push_back(vgprSettingBlock);
-      for (auto i : llvm::seq(numWarps)) {
-        Block *targetBlock = wdraEnabled ? vgprSettingBlock : &partition->front();
-        caseValues.push_back(APInt(8, nextCaseValue + i));
+      if (wdraEnabled) {
+        Block *vgprSettingBlock = b.createBlock(entry);
+        vgprSettingBlocks[idx] = vgprSettingBlock;
+        b.setInsertionPointToStart(vgprSettingBlock);
+        auto vgprOp = ROCDL::HCUSetVgprSizeOp::create(
+            b, b.getLoc(), partitionRegs[idx]);
+        vgprOp->setAttr("block_id", b.getI32IntegerAttr(blockCounter));
+        auto brOp = LLVM::BrOp::create(b, b.getLoc(), &partition->front());
+        brOp->setAttr("block_id", b.getI32IntegerAttr(blockCounter));
+        ++blockCounter;
+      }
+      for (auto offset : llvm::seq(numWarps)) {
+        Block *targetBlock =
+            wdraEnabled ? vgprSettingBlocks[idx] : &partition->front();
+        caseValues.push_back(APInt(8, startId + offset));
         switchBlocks.push_back(targetBlock);
       }
-      nextCaseValue += numWarps;
     }
   }
 
@@ -515,23 +568,10 @@ static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
     ws.replaceAllUsesWith(outputs);
 
     // Rewrite the partition regions
-    SmallVector<Block *> sinkBlocks = {nullptr, nullptr, nullptr};
-    rewritePartitionRegions(ws, sinkBlocks, targetInfo);
+    SmallVector<Block *> sinkBlocks(ws.getPartitionRegions().size(), nullptr);
+    rewritePartitionRegions(ws, sinkBlocks, targetInfo, *topology);
   }
 
-  // Reorder basic blocks so that blocks belonging to different branches
-  // (partitions) stay grouped together without interleaving, and tag MMA
-  // partitions with distinct attributes on their epilogue blocks so that later
-  // optimization passes do not merge them.
-  //
-  // Layout:
-  //   - first MMA partition (idx 0) blocks
-  //   - additional MMA partitions (idx >= 2): for each, its vgpr-setting blocks
-  //     followed immediately by its region blocks
-  //   - load partition (idx 1): vgpr-setting blocks followed by region blocks
-  //
-  // This ensures that for each branch, all of its basic blocks are laid out
-  // contiguously in the function.
   auto partitionNumWarps = firstWsOp.getPartitionNumWarps();
   unsigned numPartitions = partitionNumWarps.size();
 
@@ -564,43 +604,16 @@ static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
     }
   };
 
-  // 1) First MMA partition (idx 0) – no dedicated VGPR-setting blocks.
-  for (auto ws : wsOps) {
-    auto mmaPartition = ws.getPartitionRegions()[0];
-    tagMmaPartitionBlocks(mmaPartition, /*partitionId=*/0);
-    funcBlocks.splice(funcBlocks.end(), mmaPartition->getBlocks());
-  }
-
-  // 2) Additional MMA partitions (idx >= 2).
-  for (unsigned p = 2; p < numPartitions; ++p) {
-    unsigned numWarps = partitionNumWarps[p];
-    Block *block = mmaPartitionVgprSettingBlocks[0];
-    block->getParent()->getBlocks().remove(block);
-    funcBlocks.insert(funcBlocks.end(), block);
-
-    // Region blocks for this MMA partition from all warp-specialize ops.
-    for (auto ws : wsOps) {
-      if (p >= ws.getPartitionRegions().size())
-        continue;
-      auto region = ws.getPartitionRegions()[p];
-      tagMmaPartitionBlocks(region, /*partitionId=*/p);
-      funcBlocks.splice(funcBlocks.end(), region->getBlocks());
+  for (unsigned index = 0; index < numPartitions; ++index) {
+    if (Block *block = vgprSettingBlocks[index]) {
+      block->getParent()->getBlocks().remove(block);
+      funcBlocks.insert(funcBlocks.end(), block);
     }
-  }
-
-  // 3) Load partition (idx 1).
-  if (numPartitions > 1) {
-    unsigned numWarps = partitionNumWarps[1];
-    Block *block = loadPartitionVgprSettingBlocks[0];
-    block->getParent()->getBlocks().remove(block);
-    funcBlocks.insert(funcBlocks.end(), block);
-
-    // Region blocks for the load partition from all warp-specialize ops.
     for (auto ws : wsOps) {
-      if (ws.getPartitionRegions().size() <= 1)
-        continue;
-      auto loadPartition = ws.getPartitionRegions()[1];
-      funcBlocks.splice(funcBlocks.end(), loadPartition->getBlocks());
+      auto region = ws.getPartitionRegions()[index];
+      if (topology->isMmaPartition(index))
+        tagMmaPartitionBlocks(region, index);
+      funcBlocks.splice(funcBlocks.end(), region->getBlocks());
     }
   }
 
@@ -619,17 +632,11 @@ namespace {
 struct HCUConvertWarpSpecializeToLLVM
     : public mlir::triton::impl::HCUConvertWarpSpecializeToLLVMBase<
           HCUConvertWarpSpecializeToLLVM> {
-  explicit HCUConvertWarpSpecializeToLLVM(StringRef targetArch, int waspNumLoadWarps, 
-      int waspNumMmaWarps, bool wdraEnabled, int wdraNumLoadRegs, 
-      int wdraNumMmaRegsMain, int wdraNumMmaRegsTail) {
+  explicit HCUConvertWarpSpecializeToLLVM(StringRef targetArch,
+                                          bool wdraEnabled) {
 
     this->arch = targetArch.str();
-    this->waspNumLoadWarps = waspNumLoadWarps;
-    this->waspNumMmaWarps = waspNumMmaWarps;
     this->wdraEnabled = wdraEnabled;
-    this->wdraNumLoadRegs = wdraNumLoadRegs;
-    this->wdraNumMmaRegsMain = wdraNumMmaRegsMain;
-    this->wdraNumMmaRegsTail = wdraNumMmaRegsTail;
   }
 
   void runOnOperation() override {
@@ -661,9 +668,7 @@ struct HCUConvertWarpSpecializeToLLVM
     }
 
     for (LLVM::LLVMFuncOp kernel : kernels)
-      if (failed(lowerWarpSpecialize(kernel, targetInfo, 
-        this->waspNumLoadWarps, this->waspNumMmaWarps, this->wdraEnabled,
-        this->wdraNumLoadRegs, this->wdraNumMmaRegsMain, this->wdraNumMmaRegsTail)))
+      if (failed(lowerWarpSpecialize(kernel, targetInfo, this->wdraEnabled)))
         return signalPassFailure();
 
     // Convert GPU dialect to ROCDL dialect
@@ -689,7 +694,6 @@ struct HCUConvertWarpSpecializeToLLVM
     if (failed(applyPartialConversion(mod, gpuTarget, std::move(gpuPatterns)))) {
       return signalPassFailure();
     }
-
     // Elide canceling casts: unrealized_conversion_cast (A -> B) followed by
     // arith.index_cast (B -> A) can be removed.
     SmallVector<std::pair<UnrealizedConversionCastOp, arith::IndexCastOp>> cancelingPairs;
@@ -727,10 +731,10 @@ struct HCUConvertWarpSpecializeToLLVM
 namespace mlir::triton {
 
   std::unique_ptr<OperationPass<ModuleOp>>
-  createHCUConvertWarpSpecializeToLLVM(StringRef targetArch, int waspNumLoadWarps, int waspNumMmaWarps, 
-     bool wdraEnabled, int wdraNumLoadRegs, int wdraNumMmaRegsMain, int wdraNumMmaRegsTail) {
-    return std::make_unique<HCUConvertWarpSpecializeToLLVM>(targetArch, waspNumLoadWarps, waspNumMmaWarps,
-      wdraEnabled, wdraNumLoadRegs, wdraNumMmaRegsMain, wdraNumMmaRegsTail);
+  createHCUConvertWarpSpecializeToLLVM(StringRef targetArch,
+                                       bool wdraEnabled) {
+    return std::make_unique<HCUConvertWarpSpecializeToLLVM>(targetArch,
+                                                             wdraEnabled);
   }
   
   } // namespace mlir::triton

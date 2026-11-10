@@ -4,9 +4,23 @@ set(TRITON_HCU1_INCLUDE_DIRS
   ${CMAKE_CURRENT_BINARY_DIR}/../../../amd/include
 )
 
+add_triton_library(TritonHCUWaspSupport
+  WaspSplitPlan.cpp
+  MlsGroup.cpp
+
+  DEPENDS
+  TritonGPUIR
+
+  LINK_LIBS PUBLIC
+  TritonGPUIR
+)
+
+target_include_directories(TritonHCUWaspSupport PRIVATE ${TRITON_HCU1_INCLUDE_DIRS})
+
 add_triton_library(TritonHCUTransforms
   AccelerateHCUMatmul.cpp
-  MlsGroup.cpp
+  ConsumerPingpong.cpp
+  PrepareWaspSplitPlan.cpp
   MlsEncodingInsertion.cpp
   MlsStreamPipeline.cpp
   MlsLowering.cpp

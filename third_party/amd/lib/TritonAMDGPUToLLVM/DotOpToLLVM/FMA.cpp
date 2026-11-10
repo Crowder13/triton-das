@@ -1,3 +1,4 @@
+#include "TritonAMDGPUToLLVM/TargetUtils.h"
 #include "triton/Conversion/TritonGPUToLLVM/FMADotUtility.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
@@ -13,6 +14,7 @@ struct DotIntrinsic {
   Type outElemTy;
   StringRef intrinsicName;
   SmallVector<Value> additionalArgs;
+  bool bitcastBF16OperandsToI16 = false;
 };
 
 class AMDFMAVectorMultiplier : public FMAVectorMultiplier {
@@ -30,12 +32,21 @@ class AMDFMAVectorMultiplier : public FMAVectorMultiplier {
     DotIntrinsic chosenOp;
 
     auto b = TritonLLVMOpBuilder(loc, rewriter);
+    auto arch = getAMDArch(op->getParentOfType<ModuleOp>());
+    assert(arch.has_value() && "expected arch");
     if ((aElemTy.isF16() || aElemTy.isBF16()) && dElemTy.isF32()) {
       chosenOp.vectorSize = 2;
       chosenOp.outElemTy = f32_ty;
-      chosenOp.intrinsicName =
-          aElemTy.isF16() ? "llvm.amdgcn.fdot2" : "llvm.amdgcn.fdot2.f32.bf16";
-      chosenOp.additionalArgs = {b.false_val()};
+      if (aElemTy.isBF16() && *arch == "gfx946") {
+        chosenOp.intrinsicName = "llvm.hcu.dot2.f32.bf16";
+        chosenOp.additionalArgs = {b.i32_val(0), b.i32_val(3)};
+        chosenOp.bitcastBF16OperandsToI16 = true;
+      } else {
+        chosenOp.intrinsicName =
+            aElemTy.isF16() ? "llvm.amdgcn.fdot2"
+                            : "llvm.amdgcn.fdot2.f32.bf16";
+        chosenOp.additionalArgs = {b.false_val()};
+      }
       return chosenOp;
     }
     if (aElemTy.isInteger(8) && dElemTy.isInteger(32)) {
@@ -83,6 +94,12 @@ class AMDFMAVectorMultiplier : public FMAVectorMultiplier {
   }
 
   Value generateDotInstr(Value a, Value b, Value c) {
+    if (intrinsic.bitcastBF16OperandsToI16) {
+      auto builder = TritonLLVMOpBuilder(loc, rewriter);
+      auto packedI16Ty = vec_ty(i16_ty, intrinsic.vectorSize);
+      a = builder.bitcast(a, packedI16Ty);
+      b = builder.bitcast(b, packedI16Ty);
+    }
     SmallVector<Value> args{a, b, c};
     args.append(intrinsic.additionalArgs.begin(),
                 intrinsic.additionalArgs.end());

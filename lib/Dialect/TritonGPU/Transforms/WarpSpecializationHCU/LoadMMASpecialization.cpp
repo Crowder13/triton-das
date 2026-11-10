@@ -15,12 +15,16 @@
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonGPU/Transforms/WarpSpecialization.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
+#include "Dialect/TritonAMDGPU/IR/Dialect.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
+#include "TritonHCU/WaspSplitPlan.h"
 
 using namespace mlir;
 using namespace triton;
 using namespace triton::gpu;
 namespace ttng = triton::nvidia_gpu;
+namespace tta = triton::amdgpu;
+namespace hcu = triton::HCU;
 
 //===----------------------------------------------------------------------===//
 // getPartitionScheme
@@ -28,9 +32,7 @@ namespace ttng = triton::nvidia_gpu;
 
 namespace {
 struct PipelinedLoad {
-  PipelinedLoad(Operation *loadOp)
-      : loadOp(loadOp), type(getResult().getType()),
-        sharedEnc(getSharedEncoding(loadOp)) {}
+  PipelinedLoad(Operation *loadOp);
 
   TypedValue<RankedTensorType> getResult() const {
     return cast<TypedValue<RankedTensorType>>(loadOp->getResult(0));
@@ -43,6 +45,7 @@ struct PipelinedLoad {
                                    WarpSchedule &schedule);
 
   Operation *loadOp;
+  bool isMls = false;
   RankedTensorType type;
   SharedEncodingTrait sharedEnc;
 
@@ -51,6 +54,40 @@ struct PipelinedLoad {
   SmallVector<std::pair<Operation *, bool>, 0> liveUntilOps;
   SmallVector<Operation *, 1> asyncUsers;
 };
+
+PipelinedLoad::PipelinedLoad(Operation *loadOp) : loadOp(loadOp) {
+  if (auto mls = dyn_cast<tta::MatrixLoadToLocalOp>(loadOp)) {
+    isMls = true;
+    auto memDesc = cast<MemDescType>(mls.getDest().getType());
+    sharedEnc = cast<SharedEncodingTrait>(memDesc.getEncoding());
+    if (auto alloc = mls.getDest().getDefiningOp<LocalAllocOp>())
+      allocOps.push_back(alloc);
+    for (Operation *allocOp : allocOps) {
+      for (Operation *user : allocOp->getUsers()) {
+        if (auto localLoad = dyn_cast<LocalLoadOp>(user)) {
+          type = localLoad.getType();
+          return;
+        }
+      }
+    }
+    auto ctx = loadOp->getContext();
+    auto order = getOrder(memDesc);
+    auto ctaLayout = getCGALayout(sharedEnc);
+    SmallVector<unsigned> sizePerThread(order.size(), 1);
+    SmallVector<unsigned> threadsPerWarp(order.size(), 1);
+    SmallVector<unsigned> warpsPerCTA(order.size(), 1);
+    if (!threadsPerWarp.empty())
+      threadsPerWarp.back() = 1;
+    type = RankedTensorType::get(
+        memDesc.getShape(), memDesc.getElementType(),
+        BlockedEncodingAttr::get(ctx, sizePerThread, threadsPerWarp,
+                                 warpsPerCTA, order, ctaLayout));
+    return;
+  }
+
+  type = cast<RankedTensorType>(loadOp->getResult(0).getType());
+  sharedEnc = getSharedEncoding(loadOp);
+}
 
 struct PipelinedMMA {
   PipelinedMMA(DotOpInterface mmaOp) : mmaOp(mmaOp) {}
@@ -65,13 +102,20 @@ getPartitionScheme(scf::ForOp loop, const WarpSchedule &schedule) {
   SmallVector<PipelinedMMA> mmas;
 
   for (Operation &op : loop.getOps()) {
-    if (!isa<LoadOp>(op))
+    if (isa<LoadOp>(op)) {
+      auto &load = loads.emplace_back(&op);
+      for (Operation *user : op.getUsers()) {
+        if (schedule.getPartition(user) == schedule.getPartition(&op) &&
+            isa<LocalAllocOp>(user))
+          load.allocOps.push_back(user);
+      }
       continue;
-    auto &load = loads.emplace_back(&op);
-    for (Operation *user : op.getUsers()) {
-      if (schedule.getPartition(user) == schedule.getPartition(&op) &&
-          isa<LocalAllocOp>(user))
-        load.allocOps.push_back(user);
+    }
+    if (isa<tta::MatrixLoadToLocalOp>(op)) {
+      auto &load = loads.emplace_back(&op);
+      llvm::erase_if(load.allocOps, [&](Operation *alloc) {
+        return schedule.getPartition(alloc) != schedule.getPartition(&op);
+      });
     }
   }
 
@@ -89,16 +133,23 @@ getPartitionScheme(scf::ForOp loop, const WarpSchedule &schedule) {
 static std::pair<Value, Value> postIncrementModulo(ImplicitLocOpBuilder &b,
                                                    Value index, Value phase,
                                                    unsigned numStages) {
-  auto intCst = [&](int value) {
-    return arith::ConstantIntOp::create(b, b.getLoc(), value, 32);
+  auto intCst = [&](int value) -> Value {
+    return arith::ConstantIntOp::create(b, b.getLoc(), value, 32).getResult();
   };
-  Value nextIndex = arith::AddIOp::create(b, b.getLoc(), index, intCst(1));
-  Value nextPhase = arith::XOrIOp::create(b, b.getLoc(), phase, intCst(1));
+  Value nextIndex =
+      arith::AddIOp::create(b, b.getLoc(), index, intCst(1)).getResult();
+  Value nextPhase =
+      arith::XOrIOp::create(b, b.getLoc(), phase, intCst(1)).getResult();
 
-  Value rollover = arith::CmpIOp::create(b, b.getLoc(), arith::CmpIPredicate::eq, nextIndex,
-                                           intCst(numStages));
-  nextIndex = arith::SelectOp::create(b, b.getLoc(), rollover, intCst(0), nextIndex);
-  nextPhase = arith::SelectOp::create(b, b.getLoc(), rollover, nextPhase, phase);
+  Value rollover = arith::CmpIOp::create(
+                       b, b.getLoc(), arith::CmpIPredicate::eq, nextIndex,
+                       intCst(numStages))
+                       .getResult();
+  nextIndex = arith::SelectOp::create(b, b.getLoc(), rollover, intCst(0),
+                                      nextIndex)
+                  .getResult();
+  nextPhase = arith::SelectOp::create(b, b.getLoc(), rollover, nextPhase, phase)
+                  .getResult();
 
   return {nextIndex, nextPhase};
 }
@@ -124,7 +175,8 @@ addIndexAndPhase(PartitionBuilder &b, scf::ForOp &loop, unsigned numStages,
     nextIndex = arith::SelectOp::create(b, b.getLoc(), epilogue, nextIndex, index);
     nextPhase = arith::SelectOp::create(b, b.getLoc(), epilogue, nextPhase, phase);
   }
-  yield->insertOperands(yield.getNumOperands(), {nextIndex, nextPhase});
+  SmallVector<Value, 2> iterYield{nextIndex, nextPhase};
+  yield->insertOperands(yield.getNumOperands(), iterYield);
 
   return {index, phase};
 }
@@ -182,6 +234,8 @@ findSharedMemorySinkOps(Value value, SmallVectorImpl<Operation *> &sinkOps) {
     } else if (user->hasTrait<OpTrait::MemDescViewTrait>()) {
       if (failed(findSharedMemorySinkOps(user->getResult(0), sinkOps)))
         return failure();
+    } else if (isa<tta::MatrixLoadToLocalOp>(user)) {
+      continue;
     } else {
       return mlir::emitWarning(user->getLoc(),
                                "failed to warp specialize: cannot handle sink "
@@ -197,20 +251,27 @@ LogicalResult PipelinedLoad::determineLiveRange(Block &container,
                                                 WarpSchedule &schedule) {
   // Find the liveBefore and liveUntil operations of the load.
   llvm::MapVector<Partition *, SmallVector<Operation *>> regSinks, shmemSinks;
-  for (Operation *user : loadOp->getUsers()) {
-    auto it = llvm::find(allocOps, user);
-    if (it == allocOps.end()) {
-      // This is an in-register use of the load. The result must be live before
-      // the op. Since it will be loaded out of shared memory, it only needs to
-      // be live until the op as well.
-      regSinks[schedule.getPartition(user)].push_back(user);
-      continue;
+  if (isMls) {
+    for (Operation *allocOp : allocOps) {
+      SmallVector<Operation *> sinkOps;
+      if (failed(findSharedMemorySinkOps(allocOp->getResult(0), sinkOps)))
+        return failure();
+      for (Operation *sinkOp : sinkOps)
+        shmemSinks[schedule.getPartition(sinkOp)].push_back(sinkOp);
     }
-    SmallVector<Operation *> sinkOps;
-    if (failed(findSharedMemorySinkOps((*it)->getResult(0), sinkOps)))
-      return failure();
-    for (Operation *sinkOp : sinkOps)
-      shmemSinks[schedule.getPartition(sinkOp)].push_back(sinkOp);
+  } else {
+    for (Operation *user : loadOp->getUsers()) {
+      auto it = llvm::find(allocOps, user);
+      if (it == allocOps.end()) {
+        regSinks[schedule.getPartition(user)].push_back(user);
+        continue;
+      }
+      SmallVector<Operation *> sinkOps;
+      if (failed(findSharedMemorySinkOps((*it)->getResult(0), sinkOps)))
+        return failure();
+      for (Operation *sinkOp : sinkOps)
+        shmemSinks[schedule.getPartition(sinkOp)].push_back(sinkOp);
+    }
   }
   SetVector<Partition *> userPartitions;
   userPartitions.insert_range(llvm::make_first_range(regSinks));
@@ -227,10 +288,31 @@ LogicalResult PipelinedLoad::determineLiveRange(Block &container,
     liveBeforeOps.push_back(liveBeforeOp);
 
     SmallVector<Operation *> shmemTerminals;
+    Operation *attrAnchor =
+        !shmemSink.empty()
+            ? shmemSink.front()
+            : (!container.empty() ? &container.front() : nullptr);
+    const bool delayEmptyArrive =
+        attrAnchor ? hcu::getEmptyArriveAfterMmacAttr(attrAnchor,
+                                                      /*defaultVal=*/true)
+                   : true;
     for (Operation *sinkOp : shmemSink) {
       sinkOp = container.findAncestorOpInBlock(*sinkOp);
-      // The sink operation is synchronous and the memory is released after the
-      // operation.
+      if (delayEmptyArrive) {
+        SmallVector<Operation *> consumers;
+        if (auto localLoad = dyn_cast<LocalLoadOp>(sinkOp)) {
+          for (Operation *user : localLoad.getResult().getUsers()) {
+            if (Operation *ancestor = container.findAncestorOpInBlock(*user))
+              consumers.push_back(ancestor);
+          }
+        }
+        if (!consumers.empty()) {
+          Operation *lastConsumer =
+              findNearestCommonPostDominator(consumers, postDomInfo);
+          shmemTerminals.push_back(lastConsumer ? lastConsumer : sinkOp);
+          continue;
+        }
+      }
       shmemTerminals.push_back(sinkOp);
     }
 
@@ -275,12 +357,23 @@ static void propagateMutability(Value value) {
 }
 
 namespace {
+static void maybeSetAsyncTaskId(Operation *op, unsigned pair,
+                                unsigned numPairs) {
+  if (numPairs <= 1)
+    return;
+  op->setAttr("async_task_id",
+              DenseI32ArrayAttr::get(op->getContext(),
+                                     {static_cast<int32_t>(pair)}));
+}
+} // namespace
+
+namespace {
 
 struct PipelinedLoadGroup {
   Location getLoc();
   void allocateAref(scf::ForOp &loop, int numStages,
-                    SmallVector<int> &availableAbarrierIds, bool wdraEnabled,
-                    int waspNumLoadWarps, int waspNumMmaWarps);
+                    SmallVector<int> &availableAbarrierIds,
+                    const hcu::WaspTopology &topology);
   LogicalResult lowerLoads(WarpSchedule &schedule, DominanceInfo &domInfo,
                            PostDominanceInfo &postDomInfo);
 
@@ -289,6 +382,8 @@ struct PipelinedLoadGroup {
   SmallVector<Value> loadBuffers;
   SmallVector<int, 8> emptyBarIds;
   SmallVector<int, 8> readyBarIds;
+  unsigned numBarrierPairs = 1;
+  unsigned numStagesStored = 0;
   BlockArgument index;
   BlockArgument phase;
 };
@@ -302,8 +397,7 @@ Location PipelinedLoadGroup::getLoc() {
 
 void PipelinedLoadGroup::allocateAref(scf::ForOp &loop, int numStages,
                                       SmallVector<int> &availableAbarrierIds,
-                                      bool wdraEnabled, int waspNumLoadWarps,
-                                      int waspNumMmaWarps) {
+                                      const hcu::WaspTopology &topology) {
   assert(loadBuffers.empty() && "already allocated");
 
   // Create buffers for each the loads.
@@ -325,19 +419,28 @@ void PipelinedLoadGroup::allocateAref(scf::ForOp &loop, int numStages,
 
   // Share the same set of barriers all loads in the group.
   PartitionBuilder b(getLoc(), loop);
-  for (auto i : llvm::seq(numStages)) {
-    int barId = availableAbarrierIds[i * 2];
-    createAbarrier(loop, barId, waspNumMmaWarps);
-    emptyBarIds.push_back(barId);
-    // All buffers are initially in the empty state.
-    if (wdraEnabled && waspNumMmaWarps > 4)
-      ROCDL::HCUAbarrierArriveOp::create(b, b.getLoc(), barId, 2);
-    else
-      ROCDL::HCUAbarrierArriveOp::create(b, b.getLoc(), barId, 1);
+  numBarrierPairs = std::max(1u, topology.numBarrierPairs());
+  numStagesStored = numStages;
+  int emptyInitCount =
+      topology.producerSliced()
+          ? topology.getPartitionWarps(topology.numLoadGroups())
+          : topology.getTotalConsumerWarps();
+  int readyInitCount = topology.producerSliced()
+                           ? topology.getPartitionWarps(0)
+                           : topology.getTotalLoadWarps();
+  int initializingWarps = topology.getPartitionWarps(0);
+  int preArrive = emptyInitCount / initializingWarps;
+  for (unsigned pair = 0; pair < numBarrierPairs; ++pair) {
+    for (auto i : llvm::seq(numStages)) {
+      int barId = availableAbarrierIds[pair * numStages * 2 + i * 2];
+      createAbarrier(loop, barId, emptyInitCount);
+      emptyBarIds.push_back(barId);
+      ROCDL::HCUAbarrierArriveOp::create(b, b.getLoc(), barId, preArrive);
 
-    barId = availableAbarrierIds[i * 2 + 1];
-    createAbarrier(loop, barId, waspNumLoadWarps);
-    readyBarIds.push_back(barId);
+      barId = availableAbarrierIds[pair * numStages * 2 + i * 2 + 1];
+      createAbarrier(loop, barId, readyInitCount);
+      readyBarIds.push_back(barId);
+    }
   }
   
   std::tie(index, phase) = addIndexAndPhase(b, loop, numStages);
@@ -363,60 +466,122 @@ LogicalResult PipelinedLoadGroup::lowerLoads(WarpSchedule &schedule,
   Partition &loadPartition = *schedule.getPartition(firstLoad->loadOp);
   PartitionBuilder b(getLoc(), firstLoad->loadOp);
 
+  Operation *tryWaitInsertPt =
+      firstAllocOp ? firstAllocOp : firstLoad->loadOp;
+  b.setInsertionPoint(tryWaitInsertPt);
+
   // Producer acquire.
   StageCluster stageCluster = getStageCluster(firstLoad->loadOp);
   auto intCst = [&](int value) { return arith::ConstantIntOp::create(b, b.getLoc(), value, 32); };
-  Value curEmptyBarId = intCst(emptyBarIds.back());
-  {
-    Value isFirstStage =
-        arith::CmpIOp::create(b, b.getLoc(), arith::CmpIPredicate::eq, index, intCst(0));
-    curEmptyBarId = arith::SelectOp::create(b, b.getLoc(), 
-        isFirstStage, intCst(emptyBarIds.front()), curEmptyBarId);
+  auto selectStageBarId = [&](ArrayRef<int> barIds) {
+    Value selected = intCst(barIds.back());
+    for (int stage = static_cast<int>(barIds.size()) - 2; stage >= 0;
+         --stage) {
+      Value isStage = arith::CmpIOp::create(
+          b, b.getLoc(), arith::CmpIPredicate::eq, index, intCst(stage));
+      selected = arith::SelectOp::create(b, b.getLoc(), isStage,
+                                         intCst(barIds[stage]), selected);
+    }
+    return selected;
+  };
+  SmallVector<ROCDL::HCUAbarrierTryWaitOp> tryWaitOps;
+  for (unsigned pair = 0; pair < numBarrierPairs; ++pair) {
+    ArrayRef<int> pairEmpty(emptyBarIds.data() + pair * numStagesStored,
+                            numStagesStored);
+    if (pair == 0)
+      b.setInsertionPoint(tryWaitInsertPt);
+    else
+      b.setInsertionPointAfter(tryWaitOps.back());
+    Value curEmptyBarId = selectStageBarId(pairEmpty);
+    auto tryWaitOp = b.createInto<ROCDL::HCUAbarrierTryWaitOp>(
+        loadPartition, stageCluster, curEmptyBarId, phase);
+    maybeSetAsyncTaskId(tryWaitOp, pair, numBarrierPairs);
+    tryWaitOps.push_back(tryWaitOp);
   }
-  b.setInsertionPoint(firstAllocOp);
-  auto tryWaitOp = b.createInto<ROCDL::HCUAbarrierTryWaitOp>(loadPartition, stageCluster, curEmptyBarId, phase);
+  Operation *lastProducerAcquire = tryWaitOps.back();
 
+  if (llvm::any_of(loads, [](const PipelinedLoad &load) { return load.isMls; })) {
+    for (unsigned pair = 0; pair < numBarrierPairs; ++pair) {
+      ArrayRef<int> pairReady(readyBarIds.data() + pair * numStagesStored,
+                              numStagesStored);
+      b.setInsertionPointAfter(tryWaitOps[pair]);
+      Value curReadyBarId = selectStageBarId(pairReady);
+      auto seqOp = b.createInto<ROCDL::HCUAbarrierSeqOp>(
+          loadPartition, stageCluster, curReadyBarId);
+      maybeSetAsyncTaskId(seqOp, pair, numBarrierPairs);
+    }
+  }
   // Set up the consumer wait. We know the live before ops are the same for all
   // loads since that's how they were grouped.
-  DenseMap<Partition *, ROCDL::HCUAbarrierArriveOp> arriveOps;
+  DenseMap<Partition *, SmallVector<Operation *>> arriveOps;
   for (auto [i, liveBeforeOp] : llvm::enumerate(firstLoad->liveBeforeOps)) {
-    // 每一个 userPartition 贡献一个 liveBeforeOp，所以遍历 liveBeforeOp 也就是遍历 userPartition
-    b.setInsertionPoint(liveBeforeOp);
     Partition &userPartition = *schedule.getPartition(liveBeforeOp);
     StageCluster userStageCluster = getStageCluster(liveBeforeOp);
-    auto intCst = [&](int value) { return arith::ConstantIntOp::create(b, b.getLoc(), value, 32); };
-    Value curReadyBarId = intCst(readyBarIds.back());
-    {
-      Value isFirstStage =
-          arith::CmpIOp::create(b, b.getLoc(), arith::CmpIPredicate::eq, index, intCst(0));
-      curReadyBarId = arith::SelectOp::create(b, b.getLoc(), 
-          isFirstStage, intCst(readyBarIds.front()), curReadyBarId);
-    }
-    b.createInto<ROCDL::HCUAbarrierTryWaitOp>(userPartition, userStageCluster, curReadyBarId, phase);
+    for (unsigned pair = 0; pair < numBarrierPairs; ++pair) {
+      ArrayRef<int> pairReady(readyBarIds.data() + pair * numStagesStored,
+                              numStagesStored);
+      ArrayRef<int> pairEmpty(emptyBarIds.data() + pair * numStagesStored,
+                              numStagesStored);
+      b.setInsertionPoint(liveBeforeOp);
+      Value curReadyBarId = selectStageBarId(pairReady);
+      auto consumerWait = b.createInto<ROCDL::HCUAbarrierTryWaitOp>(
+          userPartition, userStageCluster, curReadyBarId, phase);
+      maybeSetAsyncTaskId(consumerWait, pair, numBarrierPairs);
 
-    // 所有的 load 在当前这个 userPartition 中的 liveUntilOp 的集合
-    SmallVector<Operation *> liveUntilOps;
-    for (PipelinedLoad &load : loads) {
-      auto [liveUntilOp, after] = load.liveUntilOps[i];
-      if (liveUntilOp)
-        liveUntilOps.push_back(after ? liveUntilOp->getNextNode() : liveUntilOp);
-    }
-    if (!liveUntilOps.empty()) {
-      Operation *liveUntilOp =
-          findNearestCommonPostDominator(liveUntilOps, postDomInfo);
-      b.setInsertionPoint(liveUntilOp);
-      auto arriveOp = b.createInto<ROCDL::HCUAbarrierArriveOp>(
-          userPartition, userStageCluster, curEmptyBarId, 1);
-      arriveOps[schedule.getPartition(liveUntilOp)] = arriveOp;
+      SmallVector<Operation *> liveUntilOps;
+      for (PipelinedLoad &load : loads) {
+        auto [liveUntilOp, after] = load.liveUntilOps[i];
+        if (liveUntilOp)
+          liveUntilOps.push_back(after ? liveUntilOp->getNextNode()
+                                       : liveUntilOp);
+      }
+      if (!liveUntilOps.empty()) {
+        Operation *liveUntilOp =
+            findNearestCommonPostDominator(liveUntilOps, postDomInfo);
+        b.setInsertionPoint(liveUntilOp);
+        Value curEmptyBarId = selectStageBarId(pairEmpty);
+        auto arriveOp = b.createInto<ROCDL::HCUAbarrierArriveOp>(
+            userPartition, userStageCluster, curEmptyBarId, 1);
+        maybeSetAsyncTaskId(arriveOp, pair, numBarrierPairs);
+        arriveOps[schedule.getPartition(liveUntilOp)].push_back(arriveOp);
+      }
     }
   }
-
   // 将 Load 的结果放到 loadBuffers 中
   SmallVector<Operation *> storeOps;
   for (auto [load, buffer] : llvm::zip(loads, loadBuffers)) {
     b.setInsertionPoint(load.loadOp);
     Value view = createSingleBufferView(b, buffer, index);
-    b.setInsertionPointAfter(tryWaitOp);
+    if (load.isMls) {
+      auto mlsOp = cast<tta::MatrixLoadToLocalOp>(load.loadOp);
+      mlsOp.getDestMutable().assign(view);
+      for (Operation *allocOp : load.allocOps) {
+        replaceUsesAndPropagateType(b, allocOp, view);
+        allocOp->erase();
+      }
+      SmallVector<Operation *> asyncOps;
+      for (Operation *user : mlsOp->getUsers()) {
+        auto commit = dyn_cast<AsyncCommitGroupOp>(user);
+        if (!commit)
+          continue;
+        for (Operation *waitUser : commit->getUsers()) {
+          if (auto wait = dyn_cast<AsyncWaitOp>(waitUser)) {
+            wait.getResult().replaceAllUsesWith(commit.getResult());
+            asyncOps.push_back(waitUser);
+          }
+        }
+        commit.getResult().replaceAllUsesWith(mlsOp.getToken());
+        asyncOps.push_back(commit);
+      }
+      for (Operation *op : asyncOps)
+        op->erase();
+      storeOps.push_back(mlsOp);
+      continue;
+    }
+    b.setInsertionPointAfter(
+        domInfo.properlyDominates(lastProducerAcquire, load.loadOp)
+            ? load.loadOp
+            : lastProducerAcquire);
     auto storeOp = b.createInto<LocalStoreOp>(loadPartition, stageCluster, load.getResult(), view);
     storeOps.push_back(storeOp);
     for (Operation *allocOp : load.allocOps) {
@@ -434,32 +599,30 @@ LogicalResult PipelinedLoadGroup::lowerLoads(WarpSchedule &schedule,
     for (auto &[partition, uses] : regUses) {
       auto users = llvm::to_vector(llvm::map_range(
           uses, [](OpOperand *use) { return use->getOwner(); }));
-      if (Operation *arriveOp = arriveOps.lookup(partition))
-        users.push_back(arriveOp);
+      llvm::append_range(users, arriveOps.lookup(partition));
       Operation *loadBeforeOp = findNearestCommonDominator(users, domInfo);
       b.setInsertionPoint(loadBeforeOp);
       StageCluster userStageCluster = getStageCluster(loadBeforeOp);
       Value loaded = b.createInto<LocalLoadOp>(*partition, userStageCluster,
                                                load.type, view);
-      b.createInto<ttng::FenceAsyncSharedOp>(*partition, userStageCluster,
-                                             /*bCluster=*/false);
       for (OpOperand *use : uses)
         use->set(loaded);
     }
   }
-
   // 标记 loadGroup 的结束
   auto loadAndStoreOps = llvm::to_vector(llvm::concat<Operation *>(storeOps, 
                                          map_range(loads, [](PipelinedLoad &load) { return load.loadOp; })));
   Operation *lastLoadAndStore = findNearestCommonPostDominator(loadAndStoreOps, postDomInfo);
-  b.setInsertionPoint(lastLoadAndStore);
-  Value curReadyBarId = intCst(readyBarIds.back());
-  for (int i = readyBarIds.size() - 2; i >= 0; --i) {
-    Value cond = arith::CmpIOp::create(b, b.getLoc(), arith::CmpIPredicate::eq, index, intCst(i));
-    curReadyBarId = arith::SelectOp::create(b, b.getLoc(), cond, intCst(readyBarIds[i]), curReadyBarId);
+  for (unsigned pair = 0; pair < numBarrierPairs; ++pair) {
+    ArrayRef<int> pairReady(readyBarIds.data() + pair * numStagesStored,
+                            numStagesStored);
+    b.setInsertionPoint(lastLoadAndStore);
+    Value curReadyBarId = selectStageBarId(pairReady);
+    b.setInsertionPointAfter(lastLoadAndStore);
+    auto readyArrive = b.createInto<ROCDL::HCUAbarrierArriveOp>(
+        loadPartition, stageCluster, curReadyBarId, 1);
+    maybeSetAsyncTaskId(readyArrive, pair, numBarrierPairs);
   }
-  b.setInsertionPointAfter(lastLoadAndStore);
-  b.createInto<ROCDL::HCUAbarrierArriveOp>(loadPartition, stageCluster, curReadyBarId, 1);
 
   return success();
 }
@@ -471,8 +634,8 @@ LogicalResult PipelinedLoadGroup::lowerLoads(WarpSchedule &schedule,
 LogicalResult lowerLoops(scf::ForOp &loop, MutableArrayRef<PipelinedLoad> loads,
                          MutableArrayRef<PipelinedMMA> mmas,
                          WarpSchedule &schedule, int numLoadStages,
-                         bool wdraEnabled, int waspNumLoadWarps,
-                         int waspNumMmaWarps) {
+                         bool wdraEnabled,
+                         const hcu::WaspTopology &topology) {
   Block &body = *loop.getBody();
   DominanceInfo domInfo(loop);
   PostDominanceInfo postDomInfo(loop);
@@ -505,15 +668,16 @@ LogicalResult lowerLoops(scf::ForOp &loop, MutableArrayRef<PipelinedLoad> loads,
 
   // Multi-buffer and lower the loads.
   auto numLoadGroups = loadGroups.size();
-  auto neededAbarrierNum = 2 * numLoadGroups * numLoadStages;
+  auto numBarrierPairs = std::max(1u, topology.numBarrierPairs());
+  auto neededAbarrierNum =
+      2 * numLoadGroups * numLoadStages * numBarrierPairs;
   llvm::SmallVector<int> availableAbarrierIds =
       getAvailableAbarrierIds(loop, neededAbarrierNum);
   for (PipelinedLoadGroup &group : loadGroups) {
-    group.allocateAref(loop, numLoadStages, availableAbarrierIds, wdraEnabled,
-                       waspNumLoadWarps, waspNumMmaWarps);
+    group.allocateAref(loop, numLoadStages, availableAbarrierIds, topology);
     availableAbarrierIds.erase(availableAbarrierIds.begin(),
-                               availableAbarrierIds.begin() +
-                                   2 * numLoadStages);
+                               availableAbarrierIds.begin() + 2 *
+                                   numLoadStages * numBarrierPairs);
   }
 
   for (PipelinedLoadGroup &group : loadGroups) {
@@ -544,6 +708,11 @@ struct LoadMMASpecialization
 } // namespace
 
 void LoadMMASpecialization::runOnOperation() {
+  auto topology = triton::HCU::getWaspTopologyFromModule(getOperation());
+  if (!topology) {
+    getOperation().emitError("missing or invalid hcu.wasp_partition_warps");
+    return signalPassFailure();
+  }
   SmallVector<scf::ForOp> loops;
   getOperation().walk([&](scf::ForOp loop) {
     if (loop->hasAttr(kWarpSpecializeAttrName))
@@ -559,7 +728,15 @@ void LoadMMASpecialization::runOnOperation() {
       continue;
     int loopNumStages = getNumStagesOrDefault(loop, numStages);
     if (failed(lowerLoops(loop, loads, mmas, *schedule, loopNumStages,
-                          wdraEnabled, waspNumLoadWarps, waspNumMmaWarps)))
+                         wdraEnabled, *topology))) {
+      loop.emitError("WASP load/MMA specialization failed to lower loop");
       continue;
+    }
   }
+  mod.walk([&](Operation *op) {
+    for (auto [index, operand] : llvm::enumerate(op->getOperands())) {
+      if (!operand)
+        op->emitOpError() << "WASP lowering left null operand #" << index;
+    }
+  });
 }

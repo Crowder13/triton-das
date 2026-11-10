@@ -124,7 +124,7 @@ MemDescFootprint getMemDescAddresses(
   }
   // MLS shared memory is addressed by ds_read_matrix, not a linear layout.
   // Occupy every allocated byte so membar treats the buffer as fully used.
-  if (isa<ttg::AMDMlsSharedEncodingAttr>(ty.getEncoding())) {
+  if (isa<ttg::HCUMlsSharedEncodingAttr>(ty.getEncoding())) {
     uint32_t base = partitionBases.empty()
                         ? storageBase
                         : partitionBases[affinePartitionOffset];
@@ -277,7 +277,7 @@ getMemDescSubsliceUnpaddedOffsets(ttg::MemDescSubsliceOp op) {
   Attribute encoding = srcTy.getEncoding();
   // No linear layout for MLS. A zero offset keeps the view on the parent
   // allocation; getMemDescAddresses then marks that whole buffer used.
-  if (isa<ttg::AMDMlsSharedEncodingAttr>(encoding))
+  if (isa<ttg::HCUMlsSharedEncodingAttr>(encoding))
     return MemDescSubsliceOffsets{};
   auto layoutOffsets = ttg::dropPipeliningDim(offsets, encoding);
   auto layoutRank = layoutOffsets.size();

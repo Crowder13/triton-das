@@ -2643,6 +2643,21 @@ def matrix_load(base: tensor,
 
 
 @builtin
+def matrix_store(base: tensor,
+                 value: tensor,
+                 shape: List[tensor],
+                 strides: List[tensor],
+                 block_shape: List[constexpr],
+                 offsets: Sequence[constexpr | tensor],
+                 boundary_check=(),
+                 cache_modifier="",
+                 eviction_policy="",
+                 _semantic=None):
+    return _semantic.matrix_store(base, value, shape, strides, block_shape, offsets,
+                                  boundary_check, cache_modifier, eviction_policy)
+
+
+@builtin
 def load_tensor_descriptor(desc: tensor_descriptor_base, offsets: Sequence[constexpr | tensor],
                            _semantic=None) -> tensor:
     """Load a block of data from a tensor descriptor."""

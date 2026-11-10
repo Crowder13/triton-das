@@ -408,8 +408,7 @@ lowerDsReadTr(Operation *op,
             {{kReg, b.i32_val(i + i2)}, {kLane, laneId}, {kWarp, warpId}});
         smemBaseVal = b.extract_element(basesVec, partOut[0].second);
       }
-      auto vecAddr = b.gep(smemPtrTy, i8_ty, smemBaseVal, innerOffset,
-                           LLVM::GEPNoWrapFlags::inbounds);
+      auto vecAddr = b.gep(smemPtrTy, i8_ty, smemBaseVal, innerOffset);
       llvm::append_range(vals,
                          emitDsReadTr(op, loc, vecAddr, vecTy, llvmElemTy,
                                       logicalBitWidth, rewriter, targetInfo));
