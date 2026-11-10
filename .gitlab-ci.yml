@@ -75,9 +75,11 @@ build:triton-wheel:
   script:
     - export FILE_SERVER_PWD_DECODED=$(echo -n "${FILE_SERVER_PWD}" | base64 -d)
     - test -n "${HCU_LLVM_TRITON_GIT_URL}" || (echo "HCU_LLVM_TRITON_GIT_URL is not set" && exit 1)
-    # 构建并修复 manylinux wheel（默认执行 repair）
+    # 构建并修复 manylinux wheel（默认执行 repair）。
+    # llvm remote 不能嵌入 job token：LLVM 生成 VCSRevision.h 时会拒绝带密码的 URL。
+    # 认证走上面的 GIT_ASKPASS。
     - bash scripts/hcu/build_hcu_wheel.sh
-        --llvm-repo "http://gitlab-ci-token:${CI_JOB_TOKEN}@${HCU_LLVM_TRITON_GIT_URL}"
+        --llvm-repo "http://${HCU_LLVM_TRITON_GIT_URL}"
         --file-server-ip "${FILE_SERVER_IP}"
         --file-server-user "${FILE_SERVER_USER}"
         --file-server-pwd "${FILE_SERVER_PWD_DECODED}"
@@ -142,9 +144,11 @@ publish:
   script:
     - export FILE_SERVER_PWD_DECODED=$(echo -n "${FILE_SERVER_PWD}" | base64 -d)
     - test -n "${HCU_LLVM_TRITON_GIT_URL}" || (echo "HCU_LLVM_TRITON_GIT_URL is not set" && exit 1)
-    # 构建并修复 manylinux wheel（默认执行 repair）
+    # 构建并修复 manylinux wheel（默认执行 repair）。
+    # llvm remote 不能嵌入 job token：LLVM 生成 VCSRevision.h 时会拒绝带密码的 URL。
+    # 认证走上面的 GIT_ASKPASS。
     - bash scripts/hcu/build_hcu_wheel.sh
-        --llvm-repo "http://gitlab-ci-token:${CI_JOB_TOKEN}@${HCU_LLVM_TRITON_GIT_URL}"
+        --llvm-repo "http://${HCU_LLVM_TRITON_GIT_URL}"
         --file-server-ip "${FILE_SERVER_IP}"
         --file-server-user "${FILE_SERVER_USER}"
         --file-server-pwd "${FILE_SERVER_PWD_DECODED}"

@@ -118,7 +118,7 @@ function run_lit() {
     "${LIT_TEST_DIR}/TritonGPU/wsmaterialization.mlir"
     "${LIT_TEST_DIR}/TritonGPU/wsmutex.mlir"
     "${LIT_TEST_DIR}/TritonGPU/wspipeline.mlir"
-    "${LIT_TEST_DIR}/TritonGPU/amd/hcu-gemm-wasp-wdra.mlir"
+    "${LIT_TEST_DIR}/TritonGPU/hcu/hcu-gemm-wasp-wdra.mlir"
   )
   test_exclude=(
     "${LIT_TEST_DIR}/Conversion/AMDGPU/mfma_variants.mlir"
@@ -233,9 +233,14 @@ function build_llvm() {
     # git repo not exist, reclone
     else
       rm -rf llvm-project
-      git clone ${repo} llvm-project
+      git clone "${repo}" llvm-project
       cd llvm-project
     fi
+    # LLVM's GenerateVersionFromVCS refuses a remote URL with an embedded
+    # password and stops the build at VCSRevision.h. Drop userinfo after
+    # clone/fetch; GIT_ASKPASS still authenticates later fetches.
+    public_repo="$(printf '%s' "${repo}" | sed -E 's#^(https?://)[^/@]+:[^/@]+@#\1#')"
+    git remote set-url origin "${public_repo}"
     git reset ${hash} --hard
     git clean -fd
     mkdir -p build
