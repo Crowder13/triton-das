@@ -113,10 +113,12 @@ unsigned getVectorSize(Value ptr, Value offset,
 Type scaleDotElemTypeToMLIRType(MLIRContext *ctx, triton::ScaleDotElemType t);
 
 // Returns true if we can perform coalesced write from the source encoding to
-// the destination encoding for a given vec size.
+// the destination encoding for a given vec size. redundantLaneMask may only
+// contain lane bits disabled by the caller's redundant-thread predicate.
 bool canCoalesceWriteIntoSharedMemory(MLIRContext *ctx,
                                       const LinearLayout &srcToSharedLayout,
-                                      unsigned threadsPerWarp);
+                                      unsigned threadsPerWarp,
+                                      unsigned redundantLaneMask = 0);
 
 // The vector sizes the pointers/offsets and the mask each allow. Zero means
 // unknown, in which case no attribution is made.
@@ -132,13 +134,16 @@ struct DirectToLdsVecInfo {
 // This function expects the caller to pass in |vectorSize| as the vector size
 // reading from global memory, after factoring in axis information and alignment
 // hints. It will be updated to factor in shared memory |dstEnc| constraints.
+// |redundantLaneMask| is set only by buffer_load_to_local, which predicates
+// those lanes off. Other direct-to-LDS copies pass 0.
 // On failure |*failureReason|, if non-null, is set to an explanation of the
 // check that failed and how to satisfy it.
 bool canLoadDirectToLDS(const triton::AMD::TargetInfo &targetInfo,
                         RankedTensorType srcTy, Attribute dstEnc,
                         ArrayRef<int64_t> dstAllocShape, unsigned &vectorSize,
                         DirectToLdsVecInfo vecInfo = {},
-                        std::string *failureReason = nullptr);
+                        std::string *failureReason = nullptr,
+                        unsigned redundantLaneMask = 0);
 
 // Check if the result of this tl.dot is used as opA or opB of another tl.dot.
 bool isChainDotHead(mlir::triton::DotOpInterface dotOp, unsigned opIdx = 0);

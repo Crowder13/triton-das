@@ -1,3 +1,4 @@
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 from __future__ import annotations
 
 import math
@@ -2653,6 +2654,12 @@ def matrix_store(base: tensor,
                  cache_modifier="",
                  eviction_policy="",
                  _semantic=None):
+    """Store a block of data via HCU matrix_store.
+
+    Currently this supports fp16/bf16 output produced from an fp32 MMAC C layout-3
+    accumulator and stores it directly from VGPRs. A supported matrix-store
+    tile can replace multiple scalar or buffer stores.
+    """
     return _semantic.matrix_store(base, value, shape, strides, block_shape, offsets,
                                   boundary_check, cache_modifier, eviction_policy)
 

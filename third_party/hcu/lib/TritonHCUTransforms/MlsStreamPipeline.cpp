@@ -188,7 +188,8 @@ AsyncCopyChainOps createAsyncCopy(tt::MatrixLoadOp loadOp, Value alloc,
   auto copyOp = tta::MatrixLoadToLocalOp::create(
       builder, loc, loadOp.getBase(), loadOp.getShape(), loadOp.getStrides(),
       loadOp.getTensorShape(), loadOp.getIndices(), loadOp.getBoundaryCheck(),
-      loadOp.getCache(), loadOp.getEvict(), loadOp.getIsVolatile(), viewLoad);
+      loadOp.getCache(), loadOp.getEvict(), loadOp.getIsVolatile(), viewLoad,
+      Value());
 
   auto mlsAttr = loadOp->getAttrOfType<tta::MlsEncodingAttr>(
                                                         tta::MlsEncodingAttr::getMnemonic());
@@ -1152,20 +1153,8 @@ struct MlsPipelinePass : impl::TritonHCUMlsStreamPipelineBase<MlsPipelinePass> {
 
   void runOnOperation() override {
     ModuleOp moduleOp = getOperation();
-    // check numStages
-    if (numStages == 1)
-      return;
-
-    // check numStages
-    if (globalPrefetch < 0 || globalPrefetch >= numStages) {
-      moduleOp.emitWarning("global prefetch control must be in [0, ")
-          << numStages << "); " << globalPrefetch
-          << " is out of range, fallback to 0";
-      globalPrefetch = 0;
-    }
-
     constexpr int localPrefetch = 0;
-    constexpr bool useAsyncCopy = true;
+    bool useAsyncCopy = this->useAsyncCopy;
 
     SmallVector<scf::ForOp> loops;
     getOperation()->walk([&](scf::ForOp forOp) {
@@ -1173,6 +1162,10 @@ struct MlsPipelinePass : impl::TritonHCUMlsStreamPipelineBase<MlsPipelinePass> {
       if (tt::getNumStagesOrDefault(forOp, numStages) > 1)
         loops.push_back(forOp);
     });
+    // A loop's tt.num_stages can enable MLS pipelining even when the kernel
+    // default is one stage. Leave only loops with an effective depth <= 1.
+    if (loops.empty())
+      return;
 
     for (scf::ForOp forOp : loops) {
       if (!triton::gpu::isSafeToPipeline(forOp)) {
@@ -1188,20 +1181,42 @@ struct MlsPipelinePass : impl::TritonHCUMlsStreamPipelineBase<MlsPipelinePass> {
       // i.e., we can still disable `waitAtTail` by explicitly disabling
       // pingpong, which is the only use case of this scheduling variant.
       int numStagesThis = tt::getNumStagesOrDefault(forOp, numStages);
+      int globalPrefetchThis = globalPrefetch;
+      if (globalPrefetchThis < 0 || globalPrefetchThis >= numStagesThis) {
+        forOp.emitWarning("global prefetch control must be in [0, ")
+            << numStagesThis << "); " << globalPrefetchThis
+            << " is out of range, fallback to 0";
+        globalPrefetchThis = 0;
+      }
       bool waitAtTail = false; // usePingpong && (numStagesThis == 3) && useAsyncCopy;
-      (void)pipelineLoop(forOp, numStagesThis, globalPrefetch, localPrefetch,
-                         useAsyncCopy, waitAtTail,
-                         asyncCopySingleBuffer != 0);
+      // The Python flag is derived from the kernel num_stages. tl.range can
+      // request 2 stages while that option is 1; 3.6 still uses one buffer.
+      bool singleBuffer = asyncCopySingleBuffer != 0;
+      if (numStagesThis == 2 && globalPrefetchThis == 0 &&
+          numStages != numStagesThis)
+        singleBuffer = true;
+      (void)pipelineLoop(forOp, numStagesThis, globalPrefetchThis, localPrefetch,
+                         useAsyncCopy, waitAtTail, singleBuffer);
     }
 
     // NOTE: Leave empty for now, until we utilize customEpiloguePeeling
     DenseSet<ttg::MaskOp> peeledMaskOps;
     tt::resolveMaskOp(moduleOp);
 
-    if (useAsyncCopy) {
+    auto arch = getAMDArch(moduleOp);
+    if (arch && triton::AMD::TargetInfo(arch).useAsyncMarks()) {
+      // MLS uses direct-to-LDS independently of useAsyncCopy. After expansion,
+      // derive outstanding commit-group counts from the loop-carried tokens:
+      // retaining the initial num=0 would also wait for newer prefetched tiles.
+      // The AMD pipeline only updates waits when useAsyncCopy is enabled, and
+      // UpdateAsyncWaitCount preserves num on asyncmark targets.
+      tt::updateWaits(moduleOp);
+    } else {
+      // Legacy targets still derive instruction counts downstream.
       llvm::SmallSetVector<Operation *, 8> waitOps;
-      moduleOp.walk(
-          [&](ttg::AsyncWaitOp waitOp) { waitOps.insert(waitOp.getOperation()); });
+      moduleOp.walk([&](ttg::AsyncWaitOp waitOp) {
+        waitOps.insert(waitOp.getOperation());
+      });
       tt::combineRedundantWaitOps(
           waitOps,
           [](Operation *op) { return isa<ttg::AsyncCommitGroupOp>(op); },

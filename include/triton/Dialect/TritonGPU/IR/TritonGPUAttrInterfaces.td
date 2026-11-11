@@ -24,6 +24,14 @@ def LayoutEncodingTrait : AttrInterface<"LayoutEncodingTrait"> {
 def DeclareLayoutEncodingMethods : DeclareAttrInterfaceMethods<
   LayoutEncodingTrait, ["getCGALayout"]>;
 
+// Wrappers preserve the parent's base configuration, not its element mapping.
+def LayoutEncodingWrapperInterface : AttrInterface<"LayoutEncodingWrapperInterface"> {
+  let cppNamespace = "::mlir::triton::gpu";
+  let methods = [InterfaceMethod<
+    "Get the wrapped encoding for base-configuration queries only.",
+    "Attribute", "getParentEncoding">];
+}
+
 def SharedEncodingTrait : AttrInterface<"SharedEncodingTrait"> {
   let cppNamespace = "::mlir::triton::gpu";
 

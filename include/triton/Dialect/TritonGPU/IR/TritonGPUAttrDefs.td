@@ -698,6 +698,20 @@ def LinearEncodingAttr
   let hasCustomAssemblyFormat = 1;
 }
 
+// HCU MLS interleave2 B and matching MMAC result register mappings.
+// Parent is the existing B DotOperand encoding or result AMDMfma encoding.
+def HCUMmacInterleave2EncodingAttr
+    : DistributedEncoding<"HCUMmacInterleave2Encoding", "hcu_mmac_interleave2_encoding",
+                          [LayoutEncodingWrapperInterface]> {
+  let mnemonic = "hcu_mmac_interleave2";
+  let parameters = (ins "Attribute":$parent);
+  let assemblyFormat = "`<` struct(params) `>`";
+  let genVerifyDecl = 1;
+  let extraClassDeclaration = extraDistributedDeclaration # [{
+    Attribute getParentEncoding() const { return getParent(); }
+  }];
+}
+
 //===----------------------------------------------------------------------===//
 // Generic Linear Layout Encoding
 //===----------------------------------------------------------------------===//

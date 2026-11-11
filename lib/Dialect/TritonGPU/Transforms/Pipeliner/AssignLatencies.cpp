@@ -1,3 +1,4 @@
+// Modified by Hygon Information Technology Co., Ltd., 2026.
 #include "triton/Analysis/AxisInfo.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/MMAv5PipelineUtility.h"
@@ -148,6 +149,10 @@ public:
   isPipeliningBeneficial(Operation *op, Operation *finalUser,
                          tt::ModuleAxisInfoAnalysis &axisInfoAnalysis,
                          bool filterSmall) {
+    // MLS has a fixed direct-to-LDS layout. Always treat it as beneficial;
+    // ScheduleLoops decides whether the surrounding loop may be pipelined.
+    if (isa<tt::MatrixLoadOp>(op))
+      return true;
     if (auto loadOp = dyn_cast<tt::LoadOp>(op)) {
       if (filterSmall && !canBeConvertedToAsyncLoad(loadOp, axisInfoAnalysis)) {
         LDBG("Load " << *loadOp << " is too small for pipelining");
@@ -348,7 +353,7 @@ loadOpsToIndirectionLevel(scf::ForOp forOp, bool pipelineWithoutDot,
       [&](Operation *op, Operation *finalUser, int distance) {
         if (!seen.insert(op).second || excluded.contains(op))
           return;
-        if (isa<tt::LoadOp, tt::DescriptorLoadLikeOpInterface>(op)) {
+        if (isa<tt::LoadOp, tt::MatrixLoadOp, tt::DescriptorLoadLikeOpInterface>(op)) {
           if (!AssignLoadLatencies::isPipeliningBeneficial(
                   op, finalUser, axisInfoAnalysis, filterSmall))
             return;

@@ -227,6 +227,44 @@ def _compile_case(*, wasp, wdra, load_warps, mma_warps, auto_regs=False):
     )
 
 
+def check_mls_filter_clamps(compiled):
+    llir = compiled.asm["llir"]
+    for extent in (16, 64):
+        assert re.search(rf"@llvm\.smin\.i32\(i32 [^,]+, i32 {extent}\)", llir)
+
+
+@triton.jit
+def _mls_boundary_kernel(a_ptr, b_ptr, c_ptr, M, N, K):
+    a = tl.matrix_load(
+        a_ptr, shape=[M, K], strides=[K, 1], block_shape=[64, 64],
+        offsets=[0, 0], boundary_check=(0, 1),
+    )
+    b = tl.matrix_load(
+        b_ptr, shape=[K, N], strides=[1, N], block_shape=[64, 256],
+        offsets=[0, 0], boundary_check=(0, 1),
+    )
+    acc = tl.dot(a, b)
+    rows = tl.arange(0, 64)
+    cols = tl.arange(0, 256)
+    tl.store(c_ptr + rows[:, None] * N + cols[None, :], acc)
+
+
+def test_mls_filter_clamps():
+    compiled = triton.compile(
+        ASTSource(
+            _mls_boundary_kernel,
+            {
+                "a_ptr": "*fp16", "b_ptr": "*fp16", "c_ptr": "*fp32",
+                "M": "i32", "N": "i32", "K": "i32",
+            },
+            attrs={(i,): [["tt.divisibility", 16]] for i in range(6)},
+        ),
+        target=GPUTarget("hip", "gfx946", 64),
+        options={"num_warps": 4, "num_stages": 1},
+    )
+    check_mls_filter_clamps(compiled)
+
+
 def _assert_wdra_contract(compiled, expected=None):
     llir = compiled.asm["llir"]
     init = re.findall(r"call void @llvm\.hcu\.wdra\.init\(([^)]*)\)", llir)

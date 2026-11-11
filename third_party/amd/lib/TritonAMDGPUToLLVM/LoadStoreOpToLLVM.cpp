@@ -1,3 +1,5 @@
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 #include "AsyncUtility.h"
 #include "AtomicRMWOpsEmitter.h"
 #include "BufferOpsEmitter.h"
@@ -308,8 +310,17 @@ struct DirectToLdsLoadConversionBase : public LoadStoreConversionBase {
                           unsigned &vec,
                           LLVM::AMD::DirectToLdsVecInfo vecInfo) const {
     std::string reason;
+    // Match 3.6: only buffer_load_to_local predicates redundant lanes, so only
+    // that op may ignore their zero bases. Other direct-to-LDS copies still
+    // require a full-warp coalesced mapping.
+    unsigned redundantLaneMask = 0;
+    if (isa<triton::amdgpu::BufferLoadToLocalOp>(op)) {
+      LinearLayout srcLayout = triton::gpu::toLinearLayout(srcTy);
+      redundantLaneMask = srcLayout.getFreeVariableMasks().lookup(
+          StringAttr::get(srcTy.getContext(), "lane"));
+    }
     if (LLVM::AMD::canLoadDirectToLDS(targetInfo, srcTy, dstEnc, dstAllocShape,
-                                      vec, vecInfo, &reason))
+                                      vec, vecInfo, &reason, redundantLaneMask))
       return success();
     return op->emitError() << "cannot lower '" << op->getName()
                            << "' to a direct-to-LDS copy: " << reason;
@@ -508,7 +519,29 @@ struct DirectToLdsLoadConversionBase : public LoadStoreConversionBase {
     auto maskSpanAffineOffset =
         SharedMemoryObject::getMaskSpanOffsets(sharedTy);
 
-    auto [laneId, warpId] = getLaneAndWarpId(rewriter, loc);
+    Value laneId, warpId;
+    if (isLoad && llvm::is_contained({ISAFamily::CDNA3, ISAFamily::CDNA4},
+                                     targetInfo.getISAFamily())) {
+      // GFX9 computes wave_id from workitem.id.x and moves it to a scalar
+      // register with readfirstlane. That intrinsic is convergent, so
+      // MachineLICM will not lift it out of a loop. The IDs are invariant:
+      // hoist them to the function entry, or to the WASP partition entry so
+      // an isolated region does not capture a value from outside.
+      auto insertPt = rewriter.saveInsertionPoint();
+      Region *scope = insertPt.getBlock()->getParent();
+      while (!isa<LLVM::LLVMFuncOp, WarpSpecializeOp, WarpSpecializePartitionsOp>(
+          scope->getParentOp()))
+        scope = scope->getParentOp()->getParentRegion();
+      rewriter.setInsertionPointToStart(&scope->front());
+
+      std::tie(laneId, warpId) = getLaneAndWarpId(rewriter, loc);
+      auto call = LLVM::createLLVMIntrinsicCallOp(
+          rewriter, loc, "llvm.amdgcn.readfirstlane", {i32_ty}, {warpId});
+      warpId = call.getResult(0);
+      rewriter.restoreInsertionPoint(insertPt);
+    } else {
+      std::tie(laneId, warpId) = getLaneAndWarpId(rewriter, loc);
+    }
 
     auto paddingShifts = getPaddedSharedShifts(
         sharedTy.getEncoding(), sharedTy.getElementTypeBitWidth(),

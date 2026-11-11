@@ -1763,6 +1763,20 @@ LogicalResult ClusterBarrierWaitOp::verify() {
   return success();
 }
 
+LogicalResult MatrixStoreFromRegOp::verify() {
+  auto type = cast<RankedTensorType>(getValue().getType());
+  auto encoding = type.getEncoding();
+  // The interleave2 attribute verifies its parent MMAC layout. Instruction-
+  // specific store restrictions are checked by the target lowering.
+  if (auto interleave =
+          dyn_cast<triton::gpu::HCUMmacInterleave2EncodingAttr>(encoding))
+    encoding = interleave.getParent();
+  if (type.getRank() != 2 ||
+      !isa<triton::gpu::AMDMfmaEncodingAttr>(encoding))
+    return emitOpError("matrix store requires a rank-two MMAC result layout");
+  return success();
+}
+
 // -- PredicatedOpInterface implementations --
 
 Value BufferLoadOp::getPredicateOperand() { return getMask(); }
@@ -1810,6 +1824,14 @@ void TDMPrefetchOp::setPredicateOperand(Value pred) {
   getPredMutable().assign(pred);
 }
 Type TDMPrefetchOp::getPredicateOperandTypeLike() {
+  return IntegerType::get(getContext(), 1);
+}
+
+Value MatrixLoadToLocalOp::getPredicateOperand() { return getPred(); }
+void MatrixLoadToLocalOp::setPredicateOperand(Value pred) {
+  getPredMutable().assign(pred);
+}
+Type MatrixLoadToLocalOp::getPredicateOperandTypeLike() {
   return IntegerType::get(getContext(), 1);
 }
 

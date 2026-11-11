@@ -313,7 +313,6 @@ struct DotOpMFMAConversionHelper {
     unsigned kBase = maybeMfmaIntrinsic->kBase;
 
     auto aEncoding = cast<DotOperandEncodingAttr>(aTensorTy.getEncoding());
-    auto bEncoding = cast<DotOperandEncodingAttr>(bTensorTy.getEncoding());
     int kWidth = aEncoding.getKWidth();
 
     intrinsicName = maybeMfmaIntrinsic->name;
@@ -706,7 +705,9 @@ struct ScaledDotOpMFMAConversionHelper : DotOpMFMAConversionHelper {
     ScaleDotElemType aElemType = op.getAElemType();
     ScaleDotElemType bElemType = op.getBElemType();
     auto aEncoding = cast<DotOperandEncodingAttr>(aTensorTy.getEncoding());
-    auto bEncoding = cast<DotOperandEncodingAttr>(bTensorTy.getEncoding());
+    auto bEncoding = triton::gpu::getUnderlyingDotOperandEncoding(
+        bTensorTy.getEncoding());
+    assert(bEncoding && "B should be DotOperand layout.");
 
     auto supportsTypes = [](ScaleDotElemType elemType) {
       return elemType == ScaleDotElemType::E2M1 ||
@@ -981,12 +982,13 @@ LogicalResult convertMFMA(triton::DotOp op, triton::DotOp::Adaptor adaptor,
   };
 
   assert(isa<DotOperandEncodingAttr>(rankedTType(op.getA()).getEncoding()) &&
-         isa<DotOperandEncodingAttr>(rankedTType(op.getB()).getEncoding()) &&
+         triton::gpu::getUnderlyingDotOperandEncoding(
+             rankedTType(op.getB()).getEncoding()) &&
          "Both A and B should be DotOperand layout.");
 
   auto cTensorTy = rankedTType(op.getC());
   auto dTensorTy = rankedTType(op.getD());
-  assert(isa<AMDMfmaEncodingAttr>(cTensorTy.getEncoding()) &&
+  assert(triton::gpu::getUnderlyingMmacEncoding(cTensorTy.getEncoding()) &&
          "Currently, we only support C with a mfma layout.");
 
   assert(cTensorTy.getShape()[0] == dTensorTy.getShape()[0] &&
@@ -994,8 +996,8 @@ LogicalResult convertMFMA(triton::DotOp op, triton::DotOp::Adaptor adaptor,
          "DotOp's C operand should pass the same number of values as D.");
 
   auto loc = op.getLoc();
-  auto mfmaLayout = cast<AMDMfmaEncodingAttr>(
-      cast<RankedTensorType>(op.getResult().getType()).getEncoding());
+  auto mfmaLayout =
+      triton::gpu::getUnderlyingMmacEncoding(dTensorTy.getEncoding());
 
   DotOpMFMAConversionHelper helper(mfmaLayout, rewriter, typeConverter, loc);
 
@@ -1041,7 +1043,7 @@ LogicalResult convertScaledMFMA(triton::DotScaledOp op,
 
   auto cTensorTy = op.getC().getType();
   auto dTensorTy = op.getD().getType();
-  assert(isa<AMDMfmaEncodingAttr>(cTensorTy.getEncoding()) &&
+  assert(triton::gpu::getUnderlyingMmacEncoding(cTensorTy.getEncoding()) &&
          "Currently, we only support C with a mfma layout.");
 
   assert(cTensorTy.getShape()[0] == dTensorTy.getShape()[0] &&
@@ -1049,8 +1051,8 @@ LogicalResult convertScaledMFMA(triton::DotScaledOp op,
          "DotOp's C operand should pass the same number of values as D.");
 
   auto loc = op.getLoc();
-  auto mfmaLayout = cast<AMDMfmaEncodingAttr>(
-      cast<RankedTensorType>(op.getResult().getType()).getEncoding());
+  auto mfmaLayout =
+      triton::gpu::getUnderlyingMmacEncoding(dTensorTy.getEncoding());
 
   ScaledDotOpMFMAConversionHelper helper(mfmaLayout, rewriter, typeConverter,
                                          loc);

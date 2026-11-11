@@ -1,3 +1,4 @@
+// Modified by Hygon Information Technology Co., Ltd., 2026.
 /*
  * Copyright (c) 2024, Advanced Micro Devices, Inc. All rights reserved.
  *
@@ -823,11 +824,14 @@ def LocalLoadPackedTransposedOp : TT_AMDGPU_Op<"local_load_packed_transposed", [
 }
 
 def MatrixLoadToLocalOp : TT_AMDGPU_Op<"matrix_load_to_local", [
-    GlobalToLocalCopyTrait, AttrSizedOperandSegments]> {
+    GlobalToLocalCopyTrait, AttrSizedOperandSegments,
+    DeclareOpInterfaceMethods<PredicatedOpInterface>]> {
   let summary = "matrix load from global memory to local memory";
   let description = [{
     This operation load matrix data from global memory to local memory asynchronously.
     This is analogue to tt.matrix_load except the data are copied to local memory.
+    The optional scalar `pred` is a workgroup-uniform pipeline execution
+    predicate. False disables the transfer, not the surrounding commit group.
   }];
 
   let arguments = (ins
@@ -840,13 +844,15 @@ def MatrixLoadToLocalOp : TT_AMDGPU_Op<"matrix_load_to_local", [
     DefaultValuedAttr<TT_CacheModifierAttr, "triton::CacheModifier::NONE">:$cache,
     DefaultValuedAttr<TT_EvictionPolicyAttr, "triton::EvictionPolicy::NORMAL">:$evict,
     DefaultValuedAttr<BoolAttr, "false">:$isVolatile,
-    Arg<TTG_MemDescType, "Shared memory slice to write to", [MemWrite<SharedMemory>]>:$dest
+    Arg<TTG_MemDescType, "Shared memory slice to write to", [MemWrite<SharedMemory>]>:$dest,
+    Optional<I1>:$pred
   );
   let results = (outs TTG_AsyncToken:$token);
 
   let assemblyFormat = [{
     $base `,` $dest `,` `shape` `=` `[` $shape `]` `,` `strides` `=` `[` $strides `]` `,`
     `tensorShape` `=` $tensorShape `,` `indices` `=` `[` $indices `]`
+    (`pred` `=` $pred^)?
     oilist(
       `boundaryCheck` `=` $boundaryCheck |
       `cacheModifier` `=` $cache |
@@ -859,7 +865,8 @@ def MatrixLoadToLocalOp : TT_AMDGPU_Op<"matrix_load_to_local", [
 def MatrixStoreFromRegOp : TT_AMDGPU_Op<"matrix_store_from_reg", [AttrSizedOperandSegments]> {
   let summary = "matrix store from VGPR registers to global memory";
   let description = [{
-    Store an MMAC C-layout tensor from VGPRs to global memory via HCU matrix_store.
+    Store an fp16/bf16 MMAC C layout-3 tensor from VGPRs to global memory via HCU
+    `matrix_store_*` (VGPR→GMEM).
   }];
 
   let arguments = (ins
@@ -873,6 +880,8 @@ def MatrixStoreFromRegOp : TT_AMDGPU_Op<"matrix_store_from_reg", [AttrSizedOpera
     DefaultValuedAttr<TT_CacheModifierAttr, "triton::CacheModifier::NONE">:$cache,
     DefaultValuedAttr<TT_EvictionPolicyAttr, "triton::EvictionPolicy::NORMAL">:$evict
   );
+
+  let hasVerifier = 1;
 
   let assemblyFormat = [{
     $value `,` $base `,` `shape` `=` `[` $shape `]` `,` `strides` `=` `[` $strides `]` `,`

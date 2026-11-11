@@ -1,3 +1,4 @@
+// Modified by Hygon Information Technology Co., Ltd., 2026.
 // This file implements the data partitioning logic used by the Warp
 // Specialization pass for the HCU backend.  The goal is to split
 // computations across the two MMA partitions that the hardware provides.
@@ -2111,7 +2112,7 @@ static Operation *sliceOp(Operation *op, int offset, IRMapping &mappings,
     auto clonedMls = builder.createWithAsyncTaskIds<tta::MatrixLoadToLocalOp>(
         op->getLoc(), base, shapeValues, strideValues, tensorShape, indices,
         mlsOp.getBoundaryCheck(), mlsOp.getCache(), mlsOp.getEvict(),
-        mlsOp.getIsVolatile(), dest);
+        mlsOp.getIsVolatile(), dest, Value());
     if (partitionScheme.producerSliced)
       hcu::setAsyncTaskIds(clonedMls, sliceTaskIds);
     else

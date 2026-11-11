@@ -1,4 +1,6 @@
+// Modified by Hygon Information Technology Co., Ltd., 2026.
 #include "ir.h"
+#include "hcu_gluon_ir.h"
 #include "llvm/ADT/DenseSet.h"
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/function.h>
@@ -12,8 +14,13 @@
 #include <optional>
 #include <stdexcept>
 
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "TritonAMDGPUTransforms/MfmaGroup.h"
+#include "TritonHCU/MlsGroup.h"
+#include "TritonHCU/TargetUtils.h"
+#include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "mlir/IR/DialectRegistry.h"
 #include "mlir/IR/Types.h"
 #include "third_party/amd/include/Dialect/TritonAMDGPU/IR/Dialect.h"
@@ -233,6 +240,18 @@ py::object layoutToGluon(Attribute layout, bool isRubin = false) {
   } else if (auto sliced = dyn_cast<ttg::SliceEncodingAttr>(layout)) {
     return layouts.SliceLayout(sliced.getDim(),
                                layoutToGluon(sliced.getParent(), isRubin));
+  } else if (auto interleave =
+                 dyn_cast<ttg::HCUMmacInterleave2EncodingAttr>(layout)) {
+    return py::module_::import_("triton.experimental.gluon.language.amd.hcu")
+        .attr("MmacInterleave2Layout")(
+            layoutToGluon(interleave.getParent(), isRubin));
+  } else if (auto mls = dyn_cast<ttg::HCUMlsSharedEncodingAttr>(layout)) {
+    return py::module_::import_("triton.experimental.gluon.language.amd.hcu")
+        .attr("MlsSharedLayout")(
+            mls.getOpIdx(), toStdVector(mls.getMlsTile()),
+            mls.getElemBitWidth(),
+            static_cast<unsigned>(mls.getElemBitTyKind()), mls.getAlt2Kind(),
+            mls.getVersion(), toStdVector(mls.getOrder()));
   } else if (auto linearEnc = dyn_cast<ttg::LinearEncodingTrait>(layout)) {
     const auto &ll = linearEnc.getLinearLayout();
     auto ctx = layout.getContext();
@@ -281,24 +300,17 @@ py::object layoutToGluon(Attribute layout, bool isRubin = false) {
     return layouts.CoalescedLayout();
   } else if (auto amdMfma = dyn_cast<ttg::AMDMfmaEncodingAttr>(layout)) {
     auto cgaBases = getCgaLayoutBases(amdMfma.getCGALayout());
-    // Reverse the mapping from get_amd_mfma_layout: mmacLayout encodes the
-    // transposed semantics that were originally passed as Python `transposed`.
-    bool transposed;
-    switch (amdMfma.getMmacLayout()) {
-    case ttg::MmacLayout::MFMA:
-      transposed = amdMfma.getIsTransposed();
-      break;
-    case ttg::MmacLayout::INTERLEAVE:
-    case ttg::MmacLayout::TRANSPOSE:
-      transposed = true;
-      break;
-    case ttg::MmacLayout::LEGACY:
-    case ttg::MmacLayout::INTERLEAVE_TRANSPOSE:
-      transposed = false;
-      break;
-    }
+    // 3.6 round-trips the hardware mode. Mapping it back to `transposed`
+    // and through get_amd_mfma_layout selects a different mmacLayout.
+    if (amdMfma.getMmacLayout() == ttg::MmacLayout::MFMA)
+      return layouts.AMDMFMALayout(
+          amdMfma.getVersion(), toStdVector(amdMfma.getInstrShape()),
+          amdMfma.getIsTransposed(), toStdVector(amdMfma.getWarpsPerCTA()),
+          amdMfma.getElementBitWidth(), toStdVector(amdMfma.getTilesPerWarp()),
+          cgaBases);
     return layouts.AMDMFMALayout(
-        amdMfma.getVersion(), toStdVector(amdMfma.getInstrShape()), transposed,
+        amdMfma.getVersion(), toStdVector(amdMfma.getInstrShape()),
+        static_cast<unsigned>(amdMfma.getMmacLayout()),
         toStdVector(amdMfma.getWarpsPerCTA()), amdMfma.getElementBitWidth(),
         toStdVector(amdMfma.getTilesPerWarp()), cgaBases);
   } else if (auto amdWmma = dyn_cast<ttg::AMDWmmaEncodingAttr>(layout)) {
@@ -1457,6 +1469,218 @@ void init_gluon_ir(py::module_ &m) {
                border->setAttr("triton.warp_pipeline.priority",
                                IntegerAttr::get(i32Ty, priority));
              }
+           })
+      .def("get_hcu_mmac_layout",
+           [](GluonOpBuilder &self, unsigned version,
+              std::vector<unsigned> &warpsPerCta,
+              std::vector<unsigned> &instrShape, unsigned mmacLayout,
+              std::vector<std::vector<int32_t>> &cgaBases,
+              std::vector<unsigned> &tilesPerWarp, unsigned elementBitWidth,
+              const std::string &archName) -> Attribute {
+             auto ctx = self.getContext();
+             unsigned rank = warpsPerCta.size();
+             auto cgaLayout = buildCgaLayoutAttr(ctx, cgaBases, rank);
+             static const llvm::DenseSet<llvm::StringRef> hcuArchs = {
+                 "gfx928", "gfx936", "gfx938", "gfx92a", "gfx946", "gfx948"};
+             if (!hcuArchs.count(archName))
+               throw std::invalid_argument("AMDMFMALayout requires an HCU target");
+             if (mmacLayout < 1 || mmacLayout > 4)
+               throw std::invalid_argument("MMAC layout must be in [1,4]");
+             if (mmacLayout != 1 && archName != "gfx938" &&
+                 archName != "gfx946" && archName != "gfx948")
+               throw std::invalid_argument(
+                   "target does not support LIT/LTS MMAC layouts");
+             return ttg::AMDMfmaEncodingAttr::get(
+                 ctx, version, warpsPerCta, instrShape, false, cgaLayout,
+                 tilesPerWarp, elementBitWidth,
+                 static_cast<ttg::MmacLayout>(mmacLayout));
+           })
+      .def("create_hcu_set_priority",
+           [](GluonOpBuilder &self, int32_t priority) {
+             enableHcuGluonInlining(self.getContext());
+             self.create<ROCDL::SetPrioOp>(priority);
+           })
+      .def("create_hcu_wait_lgkmcnt",
+           [](GluonOpBuilder &self, int32_t count) {
+             self.create<ttag::MemoryCounterWaitOp>(
+                 /*load=*/nullptr, /*store=*/nullptr,
+                 /*ds=*/self.getBuilder().getI32IntegerAttr(count));
+           })
+      .def("create_hcu_wave_id",
+           [](GluonOpBuilder &self) -> Value {
+             constexpr int32_t hwreg = 23 | ((5 - 1) << 11);
+             Value selector =
+                 self.create<arith::ConstantOp>(self.getBuilder().getI32IntegerAttr(hwreg));
+             return LLVM::createLLVMIntrinsicCallOp(
+                        self.getBuilder(), self.getLastLoc(),
+                        "llvm.amdgcn.s.getreg",
+                        TypeRange{self.getBuilder().getI32Type()},
+                        ValueRange{selector})
+                 .getResult(0);
+           })
+      .def("get_hcu_mmac_instruction",
+           [](GluonOpBuilder &self, Type a, Type b, Type, unsigned maxK,
+              std::vector<unsigned> tile, unsigned version, unsigned layout,
+              const std::string &arch) {
+             if (tile.size() != 2 || maxK == 0)
+               throw py::value_error(
+                   "MMAC query requires a rank-two tile and positive max_k");
+             if (layout < 1 || layout > 4)
+               throw py::value_error("requested MMAC layout must be in [1,4]");
+             if (layout != 1 &&
+                 !triton::HCU::supportsHCUISAFeature(
+                     arch, triton::HCU::HCUISAFeature::MMAC_LAYOUT))
+               throw py::value_error(
+                   "target does not support native MMAC layout modifiers");
+             auto instruction = MfmaIntrinsic::selectFor(
+                 self.getLastLoc(), version, tile[0], tile[1], maxK, a, b,
+                 false, false, triton::HCU::deduceHCUISAFeature(arch));
+             if (failed(instruction))
+               throw py::value_error(
+                   "no native MMAC instruction for the requested dtype/geometry");
+             return std::make_tuple(
+                 std::vector<unsigned>{instruction->mDim, instruction->nDim,
+                                       instruction->kDim},
+                 instruction->kBase);
+           })
+      .def("get_hcu_mmac_interleave2_layout",
+           [](GluonOpBuilder &self, Attribute parent) -> Attribute {
+             return self.getChecked<ttg::HCUMmacInterleave2EncodingAttr>(
+                 self.getContext(), parent);
+           })
+      .def("check_hcu_mls_store_configuration",
+           [](GluonOpBuilder &, std::vector<unsigned> tile, unsigned bits,
+              unsigned interleave, unsigned version,
+              std::vector<unsigned> order) {
+             if (tile.size() != 2 || order.size() != 2 ||
+                 failed(triton::HCU::MlsInsn::selectOrGetMatrixStoreInsn(
+                     tile[0], tile[1], bits, version,
+                     static_cast<triton::HCU::MlsInterleaveKind>(interleave),
+                     order[0] == 1)))
+               throw py::value_error(
+                   "unsupported HCU matrix_store tile, element width, version, "
+                   "order or interleave");
+           })
+      .def("create_hcu_mls_store_from_registers",
+           [](GluonOpBuilder &self, Value base, Value value,
+              std::vector<Value> shape, std::vector<Value> strides,
+              std::vector<Value> indices, std::vector<unsigned> tile,
+              unsigned interleave, unsigned version,
+              std::vector<unsigned> order, std::vector<int32_t> boundaryCheck) {
+             auto ty = cast<RankedTensorType>(value.getType());
+             auto f = ttg::getUnderlyingMmacEncoding(ty.getEncoding());
+             if (!f)
+               throw std::invalid_argument(
+                   "MLS store requires an MMAC result layout");
+             auto ctx = self.getContext();
+             auto tensorShape = DenseI32ArrayAttr::get(
+                 ctx, llvm::to_vector(llvm::map_range(
+                          ty.getShape(),
+                          [](int64_t x) { return int32_t(x); })));
+             auto op = self.create<ttag::MatrixStoreFromRegOp>(
+                 base, value, shape, strides, tensorShape, indices,
+                 DenseI32ArrayAttr::get(ctx, boundaryCheck),
+                 tt::CacheModifier::NONE, tt::EvictionPolicy::NORMAL);
+             auto attr = ttag::MlsStoreEncodingAttr::get(
+                 ctx, tile, ty.getElementType().getIntOrFloatBitWidth(),
+                 interleave, version, order, f.getWarpsPerCTA());
+             op->setAttr(ttag::MlsStoreEncodingAttr::getMnemonic(), attr);
+           })
+      .def("create_hcu_sched_barrier",
+           [](GluonOpBuilder &self, uint32_t mask) {
+             enableHcuGluonInlining(self.getContext());
+             auto schedMask = ROCDL::symbolizeSchedGroupMask(mask);
+             if (!schedMask)
+               throw std::invalid_argument("invalid scheduling barrier mask " +
+                                           std::to_string(mask));
+             self.create<ROCDL::SchedBarrier>(*schedMask);
+           })
+      .def("create_hcu_sched_group_barrier",
+           [](GluonOpBuilder &self, uint32_t mask, uint32_t count,
+              uint32_t sync) {
+             enableHcuGluonInlining(self.getContext());
+             auto schedMask = ROCDL::symbolizeSchedGroupMask(mask);
+             if (!schedMask)
+               throw std::invalid_argument("invalid scheduling barrier mask " +
+                                           std::to_string(mask));
+             self.create<ROCDL::SchedGroupBarrier>(*schedMask, count, sync);
+           })
+      .def("create_hcu_ebarrier_arrive",
+           [](GluonOpBuilder &self, Value id, int count) {
+             enableHcuGluonInlining(self.getContext());
+             self.create<ROCDL::HCUEbarrierArriveOp>(id, count);
+           })
+      .def("create_hcu_ebarrier_sync",
+           [](GluonOpBuilder &self, Value id, int count) {
+             enableHcuGluonInlining(self.getContext());
+             self.create<ROCDL::HCUEbarrierSyncOp>(id, count);
+           })
+      .def("create_hcu_abarrier_try_wait",
+           [](GluonOpBuilder &self, Value id, Value phase) -> Value {
+             enableHcuGluonInlining(self.getContext());
+             return self.create<ROCDL::HCUAbarrierTryWaitOp>(id, phase)
+                 .getResult();
+           })
+      .def("create_hcu_abarrier_test_wait",
+           [](GluonOpBuilder &self, Value id, Value phase) -> Value {
+             enableHcuGluonInlining(self.getContext());
+             return self.create<ROCDL::HCUAbarrierTestWaitOp>(id, phase)
+                 .getResult();
+           })
+      .def("create_hcu_abarrier_seq",
+           [](GluonOpBuilder &self, Value id) {
+             enableHcuGluonInlining(self.getContext());
+             self.create<ROCDL::HCUAbarrierSeqOp>(id);
+           })
+      .def("create_hcu_abarrier_arrive",
+           [](GluonOpBuilder &self, Value id, int count) {
+             enableHcuGluonInlining(self.getContext());
+             self.create<ROCDL::HCUAbarrierArriveOp>(id, count);
+           })
+      .def("create_hcu_abarrier_init",
+           [](GluonOpBuilder &self, int id, int count) {
+             enableHcuGluonInlining(self.getContext());
+             self.create<ROCDL::HCUAbarrierInitOp>(id, count);
+           })
+      .def("create_hcu_abarrier_invalidate",
+           [](GluonOpBuilder &self, int id) {
+             enableHcuGluonInlining(self.getContext());
+             self.create<ROCDL::HCUAbarrierInvOp>(id);
+           })
+      .def("get_hcu_mls_shared_layout",
+           [](GluonOpBuilder &self, unsigned opIdx, std::vector<unsigned> tile,
+              unsigned bits, unsigned kind, unsigned alt, unsigned version,
+              std::vector<unsigned> order) -> Attribute {
+             auto *ctx = self.getContext();
+             std::vector<std::vector<int32_t>> noCga;
+             auto cga = buildCgaLayoutAttr(ctx, noCga, 2);
+             return ttg::HCUMlsSharedEncodingAttr::get(
+                 ctx, opIdx, tile, bits,
+                 static_cast<ttg::MlsElemBitTyKind>(kind), alt, version, order,
+                 cga);
+           })
+      .def("create_hcu_mls_load_to_shared",
+           [](GluonOpBuilder &self, Value dest, Value base,
+              std::vector<Value> shape, std::vector<Value> strides,
+              std::vector<Value> indices, std::vector<unsigned> warps,
+              Value pred, std::vector<int32_t> boundaryCheck) {
+             auto ty = cast<ttg::MemDescType>(dest.getType());
+             auto a = cast<ttg::HCUMlsSharedEncodingAttr>(ty.getEncoding());
+             auto tileShape = DenseI32ArrayAttr::get(
+                 self.getContext(),
+                 llvm::to_vector(llvm::map_range(
+                     ty.getShape(), [](int64_t x) { return int32_t(x); })));
+             auto op = self.create<ttag::MatrixLoadToLocalOp>(
+                 base, shape, strides, tileShape, indices,
+                 DenseI32ArrayAttr::get(self.getContext(), boundaryCheck),
+                 tt::CacheModifier::NONE, tt::EvictionPolicy::NORMAL, false,
+                 dest, pred);
+             auto attr = ttag::MlsEncodingAttr::get(
+                 self.getContext(), a.getOpIdx(), a.getMlsTile(),
+                 a.getElemBitWidth(),
+                 static_cast<unsigned>(a.getElemBitTyKind()), a.getAlt2Kind(),
+                 a.getVersion(), a.getOrder(), warps);
+             op->setAttr(ttag::MlsEncodingAttr::getMnemonic(), attr);
            });
 
   m.def("compute_tmem_reg_layout",

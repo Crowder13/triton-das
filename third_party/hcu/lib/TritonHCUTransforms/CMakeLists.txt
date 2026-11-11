@@ -24,6 +24,7 @@ add_triton_library(TritonHCUTransforms
   MlsEncodingInsertion.cpp
   MlsStreamPipeline.cpp
   MlsLowering.cpp
+  UpdateAsyncWaitCount.cpp
   MmacGroup.cpp
   UtilityHCU.cpp
 
@@ -35,6 +36,7 @@ add_triton_library(TritonHCUTransforms
 
   LINK_LIBS PUBLIC
   TritonAMDGPUIR
+  TritonAMDGPUTransforms
   TritonGPUIR
   TritonAMDUtils
   TritonAMDAnalysis

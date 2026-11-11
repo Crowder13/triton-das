@@ -1,3 +1,4 @@
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 import ast
 import builtins
 import contextlib
@@ -273,6 +274,10 @@ class ASTFunction:
 
         def build_value(path, ty):
             nonlocal cursor, handles
+            # constexpr defaults that were not specialized stay None. 3.6 skips
+            # them here and lets the function default supply the value.
+            if ty is None:
+                return
             # > set attributes
             attr_specs = self.attrs.get(path, [])
             for attr_name, attr_val in attr_specs:

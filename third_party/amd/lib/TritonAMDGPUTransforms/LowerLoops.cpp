@@ -1,3 +1,4 @@
+// Modified by Hygon Information Technology Co., Ltd., 2026.
 #include "Dialect/TritonAMDGPU/IR/TargetFeatures.h"
 #include "TritonAMDGPUTransforms/Passes.h"
 #include "Utility.h"
@@ -35,7 +36,9 @@ struct StreamCopyChainOps {
 };
 
 struct AsyncCopyChainOps {
-  ttg::AsyncCopyGlobalToLocalOp copyOp;
+  // Generic async copy and HCU MLS share scheduling and group semantics.
+  // Either ttg::AsyncCopyGlobalToLocalOp or amdg.matrix_load_to_local.
+  Operation *copyOp;
   ttg::AsyncCommitGroupOp commitOp;
   ttg::AsyncWaitOp waitOp;
   ttg::LocalLoadOp maybeLocalLoadOp;
@@ -147,6 +150,43 @@ AsyncCopyChainOps createAsyncCopy(tt::LoadOp loadOp, Value alloc,
       builder, loadOp->getResult(0), viewLoad, waitOp);
 
   return {copyOp, commitOp, waitOp, maybeSharedLoad};
+}
+
+static ttg::SharedEncodingTrait getMlsSharedEncoding(tt::MatrixLoadOp load) {
+  auto attr = load->getAttrOfType<tt::amdgpu::MlsEncodingAttr>(
+      tt::amdgpu::MlsEncodingAttr::getMnemonic());
+  auto ty = cast<RankedTensorType>(load.getType());
+  return ttg::HCUMlsSharedEncodingAttr::get(
+      load.getContext(), attr.getOpIdx(), attr.getMlsTile(),
+      attr.getElemBitWidth(),
+      static_cast<ttg::MlsElemBitTyKind>(attr.getElemBitTyKind()),
+      attr.getAlt2Kind(), attr.getVersion(), attr.getOrder(),
+      ttg::getCGALayout(ty.getEncoding()));
+}
+
+static AsyncCopyChainOps createMlsCopy(tt::MatrixLoadOp load, Value alloc,
+                                       Value extractIdx,
+                                       tt::CoarseSchedule &schedule) {
+  OpBuilder builder(load);
+  auto loc = load.getLoc();
+  auto view = triton::createSingleBufferView(builder, alloc, extractIdx);
+  auto copy = tt::amdgpu::MatrixLoadToLocalOp::create(
+      builder, loc, load.getBase(), load.getShape(), load.getStrides(),
+      load.getTensorShape(), load.getIndices(), load.getBoundaryCheck(),
+      load.getCache(), load.getEvict(), load.getIsVolatile(), view, Value());
+  auto name = tt::amdgpu::MlsEncodingAttr::getMnemonic();
+  copy->setAttr(name, load->getAttr(name));
+  auto commit = ttg::AsyncCommitGroupOp::create(builder, loc, copy.getToken());
+  auto wait = ttg::AsyncWaitOp::create(builder, loc, commit.getResult(), 0);
+  auto local = tt::replaceUsesWithLocalLoad(builder, load->getResult(0), view,
+                                            wait.getResult());
+  // Keep the scheduling anchor on the replacement copy. The original MLS is
+  // erased by the caller after createStreamOps; erasing it here would leave a
+  // dangling key in loadToInfo for the descriptor-cleanup walk.
+  auto [stage, cluster] = schedule[load];
+  schedule.insert(copy, stage, cluster);
+  schedule.erase(load);
+  return {copy, commit, wait, local};
 }
 
 void scheduleLocalLoad(ttg::LocalLoadOp localLoadOp,
@@ -406,7 +446,8 @@ bool canBeConvertedToAsyncLoad(unsigned numBuffers, tt::LoadOp loadOp,
 LoadToStreamOpMap
 createStreamOps(const LoadToInfoMap &loadToInfo, scf::ForOp &forOp,
                 const int &numBuffers, bool useAsyncCopy,
-                tt::ModuleAxisInfoAnalysis &axisInfoAnalysis) {
+                tt::ModuleAxisInfoAnalysis &axisInfoAnalysis,
+                tt::CoarseSchedule &schedule) {
   IRRewriter builder(forOp);
   Location loc = forOp.getLoc();
   Value minusOne = arith::ConstantIntOp::create(builder, loc, -1, 32);
@@ -437,6 +478,17 @@ createStreamOps(const LoadToInfoMap &loadToInfo, scf::ForOp &forOp,
   for (auto &[op, info] : loadToInfo) {
     if (!info.sharedEncoding)
       continue;
+
+    // Keep the MLS adaptation separate so the ordinary load path below stays
+    // aligned with upstream. Both paths share buffer rotation and scheduling.
+    if (auto matrixLoad = dyn_cast<tt::MatrixLoadOp>(op)) {
+      auto ty = cast<RankedTensorType>(matrixLoad.getType());
+      Value alloc = triton::createAlloc(forOp, ty, matrixLoad.getLoc(),
+                                        info.sharedEncoding, numBuffers);
+      auto copy = createMlsCopy(matrixLoad, alloc, extractIdx, schedule);
+      loadToStreamOp[copy.copyOp] = copy;
+      continue;
+    }
 
     auto loadOp = dyn_cast<tt::LoadOp>(op);
     auto descLoadOp = dyn_cast<tt::DescriptorLoadOp>(op);
@@ -483,27 +535,30 @@ createStreamOps(const LoadToInfoMap &loadToInfo, scf::ForOp &forOp,
 namespace SingleDotSchedule {
 namespace {
 using namespace mlir::SingleDotSchedule;
-using ClusterMap = DenseMap<tt::CoarseSchedule::ClusterHash, int>;
+using ClusterHash = tt::CoarseSchedule::ClusterHash;
+struct ClusterMap {
+  // Hash the cluster node before clusters.clear(). The hash is the node
+  // address, so it cannot be recomputed after the list is rebuilt.
+  DenseMap<ClusterHash, int> hashToId;
+  DenseMap<Operation *, ClusterHash> opHash;
+};
 
 ClusterMap createClusterMap(tt::CoarseSchedule &schedule) {
-  DenseMap<tt::CoarseSchedule::ClusterHash, int> clusterMap;
+  ClusterMap clusterMap;
   for (auto &[op, stageAndCluster] : schedule.opToStageAndCluster) {
-    auto [stage, cluster] = stageAndCluster;
-    tt::CoarseSchedule::ClusterHash clusterHash =
-        tt::CoarseSchedule::hashCluster(cluster);
-    clusterMap[clusterHash] = *cluster;
+    ClusterHash clusterHash =
+        tt::CoarseSchedule::hashCluster(stageAndCluster.second);
+    clusterMap.hashToId[clusterHash] = *stageAndCluster.second;
+    clusterMap.opHash[op] = clusterHash;
   }
-
   return clusterMap;
 }
 
 // Remap global and compute clusters to the right place
-void remapClusters(tt::CoarseSchedule &schedule, ClusterMap clusterMap,
+void remapClusters(tt::CoarseSchedule &schedule, const ClusterMap &clusterMap,
                    Clusters &clusters) {
   for (auto &[op, stageAndCluster] : schedule.opToStageAndCluster) {
-    tt::CoarseSchedule::ClusterHash clusterHash =
-        tt::CoarseSchedule::hashCluster(stageAndCluster.second);
-    int oldClusterId = clusterMap[clusterHash];
+    int oldClusterId = clusterMap.hashToId.lookup(clusterMap.opHash.lookup(op));
     if (oldClusterId == 0) {
       stageAndCluster.second = clusters[SCHED_GLOBAL_LOAD];
     } else {
@@ -689,7 +744,7 @@ void scheduleTDMOps(Operation *tdmOp, Operation *waitOp,
   }
 }
 
-void scheduleAsyncCopy(const AsyncCopyChainOps &asyncOps, tt::LoadOp loadOp,
+void scheduleAsyncCopy(const AsyncCopyChainOps &asyncOps, Operation *loadOp,
                        tt::CoarseSchedule &schedule, const Stages &stages,
                        const Clusters &clusters) {
   auto [copyOp, commitOp, waitOp, maybeLocalLoadOp] = asyncOps;
@@ -739,8 +794,7 @@ void scheduleStreamOps(const LoadToStreamOpMap &loadToStreamOp,
       auto [tdmOp, waitOp, localLoad] = *asyncOps;
       scheduleTDMOps(tdmOp, waitOp, localLoad, l, schedule, stages, clusters);
     } else if (auto asyncOps = std::get_if<AsyncCopyChainOps>(&streamOps)) {
-      auto loadOp = cast<tt::LoadOp>(l);
-      scheduleAsyncCopy(*asyncOps, loadOp, schedule, stages, clusters);
+      scheduleAsyncCopy(*asyncOps, l, schedule, stages, clusters);
     } else if (auto sOps = std::get_if<StreamCopyChainOps>(&streamOps)) {
       auto loadOp = cast<tt::LoadOp>(l);
       scheduleStreamCopy(*sOps, loadOp, schedule, stages, clusters);
@@ -772,13 +826,14 @@ void updateSchedule(scf::ForOp &forOp, const LoadToInfoMap &loadToInfo,
 
   // Convert the loads into shared memory allocations and loads from them.
   auto loadToStreamOps = createStreamOps(loadToInfo, forOp, numBuffers,
-                                         useAsyncCopy, axisInfoAnalysis);
+                                         useAsyncCopy, axisInfoAnalysis,
+                                         schedule);
 
   scheduleStreamOps(loadToStreamOps, schedule, stages, clusters);
   dumpScheduleDebug(schedule, DEBUG_TYPE, "Coarse schedule stream ops:");
 
   for (auto [l, _] : loadToInfo) {
-    if (isa<tt::DescriptorLoadOp, tt::DescriptorGatherOp>(l)) {
+    if (isa<tt::DescriptorLoadOp, tt::DescriptorGatherOp, tt::MatrixLoadOp>(l)) {
       schedule.erase(l);
       l->erase();
     }
@@ -799,7 +854,7 @@ namespace ChainedDotSchedule {
 namespace {
 using namespace mlir::ChainedDotSchedule;
 
-void scheduleAsyncCopy(const AsyncCopyChainOps &asyncOps, tt::LoadOp loadOp,
+void scheduleAsyncCopy(const AsyncCopyChainOps &asyncOps, Operation *loadOp,
                        tt::CoarseSchedule &schedule,
                        const ChainedDotClusters &clusters) {
   auto [loadStage, loadCluster] = schedule[loadOp];
@@ -862,13 +917,10 @@ void scheduleStreamOps(const LoadToStreamOpMap &loadToStreamOp,
                        tt::CoarseSchedule &schedule,
                        const ChainedDotClusters &clusters) {
   for (auto [l, streamOps] : loadToStreamOp) {
-    auto loadOp = dyn_cast<tt::LoadOp>(l);
-    if (!loadOp)
-      continue;
-
     if (auto asyncOps = std::get_if<AsyncCopyChainOps>(&streamOps)) {
-      scheduleAsyncCopy(*asyncOps, loadOp, schedule, clusters);
+      scheduleAsyncCopy(*asyncOps, l, schedule, clusters);
     } else if (auto sOps = std::get_if<StreamCopyChainOps>(&streamOps)) {
+      auto loadOp = cast<tt::LoadOp>(l);
       scheduleStreamCopy(*sOps, loadOp, schedule, clusters);
     }
   }
@@ -893,7 +945,8 @@ void updateSchedule(scf::ForOp &forOp, const LoadToInfoMap &loadToInfo,
   // TODO support different numBuffers
   int numBuffers = useAsyncCopy ? 2 : 1;
   auto loadToStreamOps = createStreamOps(loadToInfo, forOp, numBuffers,
-                                         useAsyncCopy, axisInfoAnalysis);
+                                         useAsyncCopy, axisInfoAnalysis,
+                                         schedule);
   scheduleStreamOps(loadToStreamOps, schedule, clusters);
 
   // Now that the original load is replaced by a sequence of new Ops. It become
@@ -943,7 +996,9 @@ static void lowerLoop(scf::ForOp forOp,
   LoadToInfoMap loadToInfo;
   for (const auto &[load, info] : loadOpToIndLevel) {
     auto [distance, use] = info;
-    if (load->hasAttrOfType<BoolAttr>(AttrBypassLDS)) {
+    if (auto matrixLoad = dyn_cast<tt::MatrixLoadOp>(load)) {
+      loadToInfo[load] = {getMlsSharedEncoding(matrixLoad), distance, use};
+    } else if (load->hasAttrOfType<BoolAttr>(AttrBypassLDS)) {
       load->removeAttr(AttrBypassLDS);
       loadToInfo[load] = {nullptr, distance, use};
     } else {

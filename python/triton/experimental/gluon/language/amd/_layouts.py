@@ -1,6 +1,8 @@
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from enum import IntEnum
 from typing import List, Optional
 from triton.language.core import _unwrap_if_constexpr
 
@@ -8,8 +10,16 @@ from triton.experimental.gluon.language._layouts import DistributedLayout
 
 __all__ = [
     "AMDMFMALayout",
+    "MmacLayout",
     "AMDWMMALayout",
 ]
+
+
+class MmacLayout(IntEnum):
+    LEGACY = 1
+    LIT = 2
+    LTS = 3
+    LIT_LTS = 4
 
 
 @dataclass(frozen=True)
@@ -42,6 +52,33 @@ class AMDMFMALayout(DistributedLayout):
     element_bitwidth: Optional[int] = None
     tiles_per_warp: Optional[List[int]] = None
     cga_layout: List[List[int]] = field(default_factory=list)
+    mmac_layout: Optional[MmacLayout] = None
+
+    def __init__(self, version, instr_shape, transposed=False, warps_per_cta=None,
+                 element_bitwidth=None, tiles_per_warp=None, cga_layout=None,
+                 mmac_layout=None):
+        # 3.6 calls AMDMFMALayout(version, shape, MmacLayout, warps). A non-bool
+        # third positional argument is that hardware mode, not transposed.
+        raw_transposed = _unwrap_if_constexpr(transposed)
+        if not isinstance(raw_transposed, bool):
+            if mmac_layout is not None:
+                raise TypeError(
+                    "mmac_layout was given both positionally and by keyword")
+            mmac_layout = raw_transposed
+            raw_transposed = False
+        if warps_per_cta is None:
+            raise TypeError(
+                "AMDMFMALayout() missing required argument: 'warps_per_cta'")
+        object.__setattr__(self, "version", version)
+        object.__setattr__(self, "instr_shape", instr_shape)
+        object.__setattr__(self, "transposed", raw_transposed)
+        object.__setattr__(self, "warps_per_cta", warps_per_cta)
+        object.__setattr__(self, "element_bitwidth", element_bitwidth)
+        object.__setattr__(self, "tiles_per_warp", tiles_per_warp)
+        object.__setattr__(self, "cga_layout",
+                           [] if cga_layout is None else cga_layout)
+        object.__setattr__(self, "mmac_layout", mmac_layout)
+        self.__post_init__()
 
     def __post_init__(self):
         super().__setattr__("version", _unwrap_if_constexpr(self.version))
@@ -51,6 +88,10 @@ class AMDMFMALayout(DistributedLayout):
         super().__setattr__("element_bitwidth", _unwrap_if_constexpr(self.element_bitwidth))
         super().__setattr__("tiles_per_warp", _unwrap_if_constexpr(self.tiles_per_warp))
         super().__setattr__("cga_layout", _unwrap_if_constexpr(self.cga_layout))
+        mode = _unwrap_if_constexpr(self.mmac_layout)
+        if isinstance(mode, bool):
+            raise TypeError("mmac_layout requires a MmacLayout mode, not a boolean")
+        super().__setattr__("mmac_layout", None if mode is None else MmacLayout(mode))
 
         if self.element_bitwidth is None:
             super().__setattr__("element_bitwidth", 32)
@@ -61,7 +102,19 @@ class AMDMFMALayout(DistributedLayout):
 
     def _to_ir(self, builder):
         # HCU: Arch-based mapping (isTransposed + mmacLayout) is done in C++ get_amd_mfma_layout.
+        # An explicit mmac_layout selects the hardware mode directly, matching Triton 3.6.
         arch_name = getattr(builder.options, "arch", "")
+        if self.mmac_layout is not None:
+            return builder.get_hcu_mmac_layout(
+                self.version,
+                self.warps_per_cta,
+                self.instr_shape,
+                int(self.mmac_layout),
+                self.cga_layout,
+                self.tiles_per_warp,
+                self.element_bitwidth,
+                arch_name,
+            )
         return builder.get_amd_mfma_layout(
             self.version,
             self.warps_per_cta,
@@ -102,6 +155,7 @@ class AMDMFMALayout(DistributedLayout):
             self.element_bitwidth if self.element_bitwidth else None,
             tuple(self.tiles_per_warp) if self.tiles_per_warp else None,
             tuple(tuple(vec) for vec in self.cga_layout),
+            self.mmac_layout,
         ))
 
     @property

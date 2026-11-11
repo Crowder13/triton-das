@@ -24,11 +24,6 @@ def get_min_dot_size(target: GPUTarget):
     return lambda lhs_type, rhs_type: (1, 1, 1)
 
 
-def is_pingpong_schedule_enabled(arch, use_async_copy):
-    return (arch == "gfx942" or (arch == "gfx950" and use_async_copy is True)
-            ) if knobs.amd.use_block_pingpong is None else knobs.amd.use_block_pingpong
-
-
 def is_async_copy_enabled(arch):
     # Align with amd backend: knobs may be None; pass APIs need a concrete bool.
     return (arch in ["gfx950", "gfx1250"]) if knobs.amd.use_async_copy is None else knobs.amd.use_async_copy
@@ -74,6 +69,10 @@ class HIPOptions:
     mmac_layout_force: int = -1
 
     async_copy_use_single_buffer: bool = True
+    use_async_copy: bool = False
+    # HCU BufferLoad BlockPingpong is opt-in, matching 3.6. Explicit False
+    # keeps the AMD pipeline off the pingpong schedule.
+    use_block_pingpong: bool = False
 
     # The following option provides hints to the AMDGPU backend regarding instruction scheduling
     # for all `tt.dot` operations in a kernel. The "none" variant preserves the default
@@ -193,6 +192,9 @@ class HIPBackend(BaseBackend):
         if "optimize_epilogue" not in opts:
             args["optimize_epilogue"] = knobs.amd.optimize_epilogue
 
+        if opts.get("use_async_copy") is None:
+            args["use_async_copy"] = is_async_copy_enabled(args["arch"])
+
         # dtk triton compatibility: consume legacy compiler.py options and ignore.
         opts.pop("num_ldmatrixes", None)
         opts.pop("enable_mmacfuse", None)
@@ -217,6 +219,10 @@ class HIPBackend(BaseBackend):
 
         if "buffer_cache_swizzle" not in opts:
             args["buffer_cache_swizzle"] = knobs.amd.buffer_cache_swizzle
+
+        if ("use_block_pingpong" not in opts
+                and knobs.amd.use_block_pingpong is not None):
+            args["use_block_pingpong"] = knobs.amd.use_block_pingpong
 
         if "wasp_partition_warps" in opts:
             args["wasp_partition_warps"] = opts["wasp_partition_warps"]
@@ -548,7 +554,7 @@ class HIPBackend(BaseBackend):
 
         global_prefetch = knobs.amd.global_prefetch
         local_prefetch = knobs.amd.local_prefetch
-        use_async_copy = is_async_copy_enabled(options.arch)
+        use_async_copy = options.use_async_copy
 
         # The `local-prefetch` scheduling variant requires turning on buffer ops.
         if options.schedule_hint == "local-prefetch":
@@ -559,7 +565,7 @@ class HIPBackend(BaseBackend):
             hcu.passes.ttgpuir.add_mls_stream_pipeline(pm, options.num_stages, global_prefetch, async_copy_single_buffer)
 
         use_block_pingpong = (
-            is_pingpong_schedule_enabled(options.arch, use_async_copy)
+            options.use_block_pingpong
             and not metadata.get("wasp_enabled", False)
         )
         if not metadata.get("wasp_enabled", False):
@@ -624,7 +630,7 @@ class HIPBackend(BaseBackend):
         passes.common.add_cse(pm)
         passes.common.add_symbol_dce(pm)
         if 1:#use_async_copy:
-            amd.passes.ttgpuir.add_update_async_wait_count(pm, options.arch)
+            hcu.passes.ttgpuir.add_update_async_wait_count(pm, options.arch)
         pm.run(mod, 'make_ttgir')
         metadata["tensordesc_meta"] = mod.get_tensordesc_metadata()
         return mod
@@ -659,7 +665,7 @@ class HIPBackend(BaseBackend):
         # TritonGPU -> LLVM-IR (MLIR)
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
-        amd.passes.ttgpuir.add_update_async_wait_count(pm, options.arch)
+        hcu.passes.ttgpuir.add_update_async_wait_count(pm, options.arch)
         # custom_lds_size is an experimental parameter that defines amount of LDS available
         # for one thread block. Measured in bytes.
         #

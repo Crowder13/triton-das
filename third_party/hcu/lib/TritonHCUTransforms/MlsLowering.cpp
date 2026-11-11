@@ -84,7 +84,7 @@ public:
     auto matrixLoadToLocalOp = tta::MatrixLoadToLocalOp::create(
         rewriter, loc, matrixOp.getBase(), matrixOp.getShape(), matrixOp.getStrides(),
         matrixOp.getTensorShape(), matrixOp.getIndices(), matrixOp.getBoundaryCheck(), matrixOp.getCache(),
-        matrixOp.getEvict(), matrixOp.getIsVolatile(), localAllocOp);
+        matrixOp.getEvict(), matrixOp.getIsVolatile(), localAllocOp, Value());
     matrixLoadToLocalOp->setAttr(tta::MlsEncodingAttr::getMnemonic(), mlsAttr);
 
     auto commitOp = ttg::AsyncCommitGroupOp::create(rewriter, loc,
@@ -124,7 +124,9 @@ public:
     auto value = storeOp.getValue();
     auto valueTy = cast<RankedTensorType>(value.getType());
     auto mfmaEnc = dyn_cast<ttg::AMDMfmaEncodingAttr>(valueTy.getEncoding());
-    if (!valueTy.getElementType().isF16() || !mfmaEnc ||
+    if (!(valueTy.getElementType().isF16() ||
+          valueTy.getElementType().isBF16()) ||
+        !mfmaEnc ||
         mfmaEnc.getElementBitWidth() != 32 ||
         mfmaEnc.getMmacLayout() != ttg::MmacLayout::TRANSPOSE ||
         mlsAttr.getInterleaveKind() !=

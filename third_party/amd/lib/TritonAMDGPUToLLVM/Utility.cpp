@@ -824,12 +824,36 @@ Type scaleDotElemTypeToMLIRType(MLIRContext *ctx, triton::ScaleDotElemType t) {
 
 bool canCoalesceWriteIntoSharedMemory(MLIRContext *ctx,
                                       const LinearLayout &srcToSharedLayout,
-                                      unsigned threadsPerWarp) {
+                                      unsigned threadsPerWarp,
+                                      unsigned redundantLaneMask) {
   auto kReg = StringAttr::get(ctx, "register");
   StringAttr kLane = StringAttr::get(ctx, "lane");
   auto kOffset = StringAttr::get(ctx, "offset");
 
   auto contig = srcToSharedLayout.getNumConsecutiveInOut();
+
+  // Sub-wave copies leave high lane bits unused. EXEC disables those lanes, so
+  // a zero basis there is still a coalesced write of the active lanes.
+  if (redundantLaneMask != 0) {
+    for (int inLane : llvm::seq(srcToSharedLayout.getInDimSizeLog2(kLane))) {
+      auto basis = srcToSharedLayout.getBasis(kLane, inLane)[0];
+      if (basis == 0 && (redundantLaneMask & (1u << inLane)))
+        continue;
+      unsigned expected = contig * (1u << inLane);
+      if (basis != expected)
+        return false;
+    }
+    assert(llvm::isPowerOf2_32(threadsPerWarp));
+    assert(llvm::isPowerOf2_32(contig));
+    unsigned mask = (threadsPerWarp * contig) - 1;
+    StringAttr kWarp = StringAttr::get(ctx, "warp");
+    for (int inWarp : llvm::seq(srcToSharedLayout.getInDimSizeLog2(kWarp))) {
+      auto basis = srcToSharedLayout.getBasis(kWarp, inWarp)[0];
+      if ((basis & mask) != 0)
+        return false;
+    }
+    return true;
+  }
 
   // Create a coalesced/identity layout and see if it divides srcToShared
   auto coalescedLayout =
@@ -857,7 +881,8 @@ bool canLoadDirectToLDS(const triton::AMD::TargetInfo &targetInfo,
                         RankedTensorType srcTy, Attribute dstEnc,
                         ArrayRef<int64_t> dstAllocShape, unsigned &vectorSize,
                         DirectToLdsVecInfo vecInfo,
-                        std::string *failureReason) {
+                        std::string *failureReason,
+                        unsigned redundantLaneMask) {
   auto setReason = [&](std::string reason) {
     if (failureReason)
       *failureReason = std::move(reason);
@@ -963,7 +988,8 @@ bool canLoadDirectToLDS(const triton::AMD::TargetInfo &targetInfo,
   }
 
   if (!canCoalesceWriteIntoSharedMemory(srcTy.getContext(), srcToSharedLayout,
-                                        targetInfo.getWarpSize())) {
+                                        targetInfo.getWarpSize(),
+                                        redundantLaneMask)) {
     LDBG("Does not write coalesced into LDS");
     setReason("the resulting writes into shared memory are not coalesced for a "
               "vectorization of " +

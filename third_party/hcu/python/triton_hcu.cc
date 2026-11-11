@@ -45,6 +45,9 @@ void init_triton_hcu_passes_ttgpuir(py::module_ &m) {
                      mlir::createTritonHCUMlsEncodingInsertion);
   ADD_PASS_WRAPPER_0("add_mls_lowering_pass",
                      mlir::createTritonHCUMlsLowering);
+  ADD_PASS_OPTION_WRAPPER_1("add_update_async_wait_count",
+                            mlir::createTritonHCUUpdateAsyncWaitCount,
+                            const std::string &);
   // HCU wrapper around AMD ConvertToBufferOps — passes extra HCU-specific options.
   ADD_PASS_OPTION_WRAPPER_5("add_convert_to_buffer_ops",
                             mlir::createTritonAMDGPUConvertToBufferOps,
