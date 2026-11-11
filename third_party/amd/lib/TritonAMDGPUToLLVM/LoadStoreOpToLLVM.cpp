@@ -7,6 +7,8 @@
 #include "PatternTritonGPUOpToLLVM.h"
 #include "TDMUtility.h"
 #include "TargetInfo.h"
+#include "TritonHCU/BufferLdsEncoding.h"
+#include "TritonHCU/BufferLdsM0.h"
 #include "Utility.h"
 #include "mlir/Conversion/LLVMCommon/TypeConverter.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
@@ -865,9 +867,24 @@ struct BufferLoadToLocalOpConversion
     // If the op has a contiguity hint use it to increase the vector size.
     vec = std::max(vec, op.getContiguity());
 
-    if (failed(checkCanLoadDirectToLDS(op, ptrType, dstEnc,
-                                       dstTy.getAllocShape(), vec, vecInfo)))
+    auto sharedEncoding = dyn_cast<HCUBufferLdsSharedEncodingAttr>(dstEnc);
+    if (sharedEncoding) {
+      // A contiguity hint may increase vec after mask elements were unpacked.
+      // Re-apply the mask bound before validating the HCU placement contract.
+      if (llMask)
+        vec = std::min<unsigned>(vec, getMaskAlignment(mask));
+      auto arch = targetInfo.getArch();
+      auto validatedVec = triton::HCU::getValidatedBufferLdsCopyWidth(
+          op, ptrType, dstTy, vec, !otherElems.empty(),
+          std::string_view(arch.data(), arch.size()));
+      if (failed(validatedVec))
+        return failure();
+      vec = *validatedVec;
+    } else if (failed(checkCanLoadDirectToLDS(op, ptrType, dstEnc,
+                                              dstTy.getAllocShape(), vec,
+                                              vecInfo))) {
       return failure();
+    }
 
     // For swizzled layouts we need to use the non swizzled layout to compute
     // the LDS addresses since we gather into LDS
@@ -906,10 +923,24 @@ struct BufferLoadToLocalOpConversion
     auto freeVarMasks = getFreeVariableMasks(ptrType);
     Value threadPred = emitRedundantThreadPredicateNonNull(
         freeVarMasks, rewriter, loc, targetInfo);
-    bool isThreadPredWarpUniform =
-        isRedundantThreadPredWarpUniform(freeVarMasks, rewriter.getContext());
 
     auto laneId = getLaneId(rewriter, loc);
+    Value wrapWaveId;
+    if (sharedEncoding) {
+      // M0 wrap is wave-uniform. readfirstlane is convergent, so hoist it to
+      // the function or WASP partition entry instead of leaving it in the loop.
+      OpBuilder::InsertionGuard guard(rewriter);
+      Region *scope = rewriter.getInsertionBlock()->getParent();
+      while (!isa<LLVM::LLVMFuncOp, WarpSpecializeOp, WarpSpecializePartitionsOp>(
+          scope->getParentOp()))
+        scope = scope->getParentOp()->getParentRegion();
+      rewriter.setInsertionPointToStart(&scope->front());
+      auto scopedWarpId = getLaneAndWarpId(rewriter, loc).second;
+      wrapWaveId = LLVM::createLLVMIntrinsicCallOp(
+                       rewriter, loc, "llvm.amdgcn.readfirstlane", {i32_ty},
+                       {scopedWarpId})
+                       .getResult(0);
+    }
     auto emitBufferLoadLds = [&](RewriterBase &rewriter, Location loc,
                                  ArrayRef<Value> loadVals, Value shmemAddr,
                                  int startIdx, VectorType vecTy,
@@ -926,42 +957,33 @@ struct BufferLoadToLocalOpConversion
         applySwizzling(rewriter, loc, offsetElem, maybeSwizzledMaskElem, laneId,
                        swizzleLaneOffset);
 
-      // Buffer-load-to-local supports zero-fill for per-lane masks by adjusting
-      // the src offset to be OOB. Redundant-thread predication still needs a
-      // branch when there are other values, otherwise inactive threads
-      // zero-fill values loaded by active lanes from another warp.
-      // Optimization: for warp-uniform thread predicates and no other values we
-      // can avoid the branch by selecting an out-of-range *shared* address. The
-      // HW will drop the load before fetching the data from global memory so we
-      // will not overwrite values. This LDS address is scalar for the whole
-      // instruction, so it can only mask threads uniformly across the warp.
-      if (isThreadPredWarpUniform && !hasOther) {
-        Value predicatedAddress =
-            selectLdsAddressForPredicate(b, threadPred, shmemAddr);
-        auto bufferLoadToLds = bufferEmitter.emitLoadToLds(
-            vecTy, vecBytesVal, rsrcDesc, offsetElem, predicatedAddress,
-            maybeSwizzledMaskElem, cacheMod);
-        if (targetInfo.requiresAliasInfoForAsyncOps())
-          AMD::addAsyncCopyAliasScope(bufferLoadToLds);
-      } else {
-        Value pred =
-            hasOther ? b.and_(threadPred, maybeSwizzledMaskElem) : threadPred;
-        auto [loadBlock, afterLoadBlock] = emitBranch(rewriter, loc, pred);
+      // 3.6 always branches. An out-of-range shared address is one scalar for
+      // the whole instruction and cannot represent a per-lane mask; inactive
+      // lanes must not issue the async LDS load.
+      Value cond =
+          hasOther ? b.and_(threadPred, maybeSwizzledMaskElem) : threadPred;
+      auto [loadBlock, afterLoadBlock] = emitBranch(rewriter, loc, cond);
 
-        auto bufferLoadToLds = bufferEmitter.emitLoadToLds(
-            vecTy, vecBytesVal, rsrcDesc, offsetElem, shmemAddr,
-            hasOther ? b.true_val() : maybeSwizzledMaskElem, cacheMod);
-        if (targetInfo.requiresAliasInfoForAsyncOps())
-          AMD::addAsyncCopyAliasScope(bufferLoadToLds);
-
-        rewriter.setInsertionPointToStart(afterLoadBlock);
-
-        if (hasOther) {
-          emitOtherStore(rewriter, loc, this->getTypeConverter(), vecTy,
-                         maskElem, otherElems, shmemAddr, laneId,
-                         requiresSrcPtrSwizzling, swizzleLaneOffset);
-        }
+      Value intrinsicLdsAddress = shmemAddr;
+      if (sharedEncoding) {
+        // Encode the per-wave M0 rotation. Ordinary LDS stores keep shmemAddr.
+        intrinsicLdsAddress = triton::HCU::encodeBufferLdsWaveM0(
+            rewriter, loc, shmemAddr, wrapWaveId, sharedEncoding,
+            targetInfo.getArch());
       }
+      auto bufferLoadToLds = bufferEmitter.emitLoadToLds(
+          vecTy, vecBytesVal, rsrcDesc, offsetElem, intrinsicLdsAddress,
+          hasOther ? b.true_val() : maybeSwizzledMaskElem, cacheMod);
+      if (targetInfo.requiresAliasInfoForAsyncOps())
+        AMD::addAsyncCopyAliasScope(bufferLoadToLds);
+
+      if (hasOther) {
+        emitOtherStore(rewriter, loc, this->getTypeConverter(), vecTy, maskElem,
+                       otherElems, shmemAddr, laneId, requiresSrcPtrSwizzling,
+                       swizzleLaneOffset);
+      }
+
+      rewriter.setInsertionPointToStart(afterLoadBlock);
 
       return {};
     };
@@ -996,6 +1018,11 @@ struct AsyncCopyGlobalToLocalOpConversion
   LogicalResult
   matchAndRewrite(triton::gpu::AsyncCopyGlobalToLocalOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
+    if (isa<HCUBufferLdsSharedEncodingAttr>(
+            op.getResult().getType().getEncoding()))
+      return rewriter.notifyMatchFailure(
+          op, "generic async-copy cannot write the HCU bank-conflict-aware "
+              "LDS placement; expected amdg.buffer_load_to_local");
     auto cacheModifier = LLVM::AMD::getCacheModifier(op.getCachePolicyAttr());
     if (failed(cacheModifier)) {
       op.emitOpError("target cache policy is not supported on AMD targets");

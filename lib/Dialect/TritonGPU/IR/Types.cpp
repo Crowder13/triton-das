@@ -1,3 +1,4 @@
+// Modified by Hygon Information Technology Co., Ltd., 2026.
 #include "triton/Dialect/TritonGPU/IR/Types.h"
 #include "mlir/IR/DialectImplementation.h" // required by `Types.cpp.inc`
 #include "triton/Dialect/Triton/IR/Utility.h"
@@ -204,6 +205,26 @@ LogicalResult MemDescType::verify(function_ref<InFlightDiagnostic()> emitError,
     auto bitwidth = elementType.getIntOrFloatBitWidth();
     if (bitwidth != 8) {
       return emitError() << "bitwidth must be 8";
+    }
+  }
+
+  if (auto enc = dyn_cast<HCUBufferLdsSharedEncodingAttr>(encoding)) {
+    const auto backingTileShape = enc.getBackingTileShape();
+    const bool hasSupportedElementType =
+        elementType.isF16() || elementType.isBF16() ||
+        isa<Float8E4M3FNType, Float8E5M2Type>(elementType);
+    const bool hasMatchingElementWidth =
+        elementType.getIntOrFloatBitWidth() == enc.getElementBytes() * 8;
+    if (!hasSupportedElementType || !hasMatchingElementWidth ||
+        allocShape.take_back(2) != ArrayRef<int64_t>(backingTileShape))
+      return emitError() << "HCU buffer-to-LDS encoding requires its complete "
+                            "fp16/bf16/fp8 backing tile";
+    auto viewShape = shape.take_back(2);
+    for (auto [view, backing] : llvm::zip(viewShape, backingTileShape)) {
+      if (view <= 0 || view > backing || backing % view)
+        return emitError()
+               << "HCU buffer-to-LDS view must be a power-of-two tile of "
+                  "the complete backing tile";
     }
   }
 

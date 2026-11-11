@@ -13,6 +13,7 @@
 
 #include "mlir/Pass/Pass.h"
 #include "mlir/Analysis/TopologicalSortUtils.h"
+#include "TritonHCU/BufferLdsEncoding.h"
 #include "TritonHCU/MlsGroup.h"
 #include "TritonHCU/WaspSplitPlan.h"
 #include "mlir/Transforms/Passes.h"
@@ -1460,6 +1461,49 @@ static void mapOpIdentity(Operation *op, IRMapping &mappings,
   }
 }
 
+static Attribute getProducerSlicedEncoding(MemDescType type,
+                                           ArrayRef<int64_t> shape,
+                                           Operation *op) {
+  auto encoding = dyn_cast<HCUBufferLdsSharedEncodingAttr>(type.getEncoding());
+  if (!encoding)
+    return type.getEncoding();
+  auto topology = hcuMls::getWaspTopologyFromModule(op);
+  if (!topology || !topology->producerSliced())
+    return type.getEncoding();
+
+  auto configAttr = op->getAttrOfType<DenseI32ArrayAttr>(
+      hcuMls::kBufferLdsProducerConfigAttrName);
+  auto target =
+      op->getParentOfType<ModuleOp>()->getAttrOfType<StringAttr>("ttg.target");
+  auto config = hcuMls::decodeBufferLdsConfig(configAttr);
+  if (!config || !target || !target.getValue().starts_with("hip:")) {
+    op->emitError("missing or invalid BufferLds producer configuration");
+    return type.getEncoding();
+  }
+  StringRef arch = target.getValue().drop_front(4);
+  auto profile = hcuMls::getBufferLdsTargetProfile(
+      std::string_view(arch.data(), arch.size()));
+  if (!profile) {
+    op->emitError("missing BufferLds target profile for producer slice");
+    return type.getEncoding();
+  }
+
+  unsigned contiguousDim = encoding.getContiguousDim();
+  auto tileShape = shape.take_back(2);
+  uint64_t actualRows = tileShape[1 - contiguousDim];
+  uint64_t actualRowBytes =
+      tileShape[contiguousDim] * encoding.getElementBytes();
+  if (config->rows != actualRows || config->rowBytes != actualRowBytes ||
+      config->waves != topology->getPartitionWarps(0) ||
+      !hcuMls::isBufferLdsConfigEncodable(*config, *profile)) {
+    op->emitError(
+        "preselected BufferLds configuration does not match producer slice");
+    return type.getEncoding();
+  }
+  return hcuMls::bufferLdsSharedEncoding(
+      type.getContext(), *config, encoding.getElementBytes(), contiguousDim);
+}
+
 static Operation *sliceOp(Operation *op, int offset, IRMapping &mappings,
                           IRMapping &reverseMappings,
                           DataPartitionScheme &partitionScheme) {
@@ -1559,6 +1603,21 @@ static Operation *sliceOp(Operation *op, int offset, IRMapping &mappings,
           auto newType = TensorDescType::get(shape, type.getElementType(),
                                              type.getSharedLayout());
           newV.setType(newType);
+        }
+      }
+      if (!needRetype && partitionScheme.producerSliced) {
+        if (auto oldType = dyn_cast<MemDescType>(v.getType())) {
+          if (isa<HCUBufferLdsSharedEncodingAttr>(oldType.getEncoding())) {
+            auto currentType = cast<MemDescType>(newV.getType());
+            SmallVector<int64_t> allocShape(currentType.getAllocShape().begin(),
+                                            currentType.getAllocShape().end());
+            Attribute encoding =
+                getProducerSlicedEncoding(oldType, allocShape, op);
+            newV.setType(MemDescType::get(
+                currentType.getShape(), currentType.getElementType(), encoding,
+                currentType.getMemorySpace(), currentType.getMutableMemory(),
+                allocShape));
+          }
         }
       }
       mappings.map(v, newV);

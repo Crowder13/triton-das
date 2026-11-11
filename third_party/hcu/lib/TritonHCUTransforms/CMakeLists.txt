@@ -19,6 +19,10 @@ target_include_directories(TritonHCUWaspSupport PRIVATE ${TRITON_HCU1_INCLUDE_DI
 
 add_triton_library(TritonHCUTransforms
   AccelerateHCUMatmul.cpp
+  BufferLdsEncoding.cpp
+  SelectBufferLdsConfig.cpp
+  ConvertBufferLdsCopies.cpp
+  ScheduleBufferToLds.cpp
   ConsumerPingpong.cpp
   PrepareWaspSplitPlan.cpp
   MlsEncodingInsertion.cpp

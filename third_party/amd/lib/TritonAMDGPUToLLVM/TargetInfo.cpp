@@ -1,3 +1,4 @@
+// Modified by Hygon Information Technology Co., Ltd., 2026.
 #include "TargetInfo.h"
 #include "Dialect/TritonAMDGPU/IR/Dialect.h"
 #include "TritonAMDGPUToLLVM/TargetUtils.h"
@@ -810,6 +811,14 @@ bool TargetInfo::requiresAliasInfoForAsyncOps() const {
 }
 
 bool TargetInfo::supportsDirectToLdsLoadBitWidth(int bitWidth) const {
+  // HCU buffer-to-LDS instructions accept dword, dwordx2 and dwordx4
+  // transfers. Keep this target capability here instead of teaching the
+  // common load/store lowering about a planned-copy encoding.
+  if (llvm::is_contained({StringRef("gfx936"), StringRef("gfx938"),
+                          StringRef("gfx92a"), StringRef("gfx946"),
+                          StringRef("gfx948")},
+                         StringRef(getArch())))
+    return llvm::is_contained({128, 64, 32}, bitWidth);
   return targetFeatures.supportsDirectToLdsLoadBitWidth(bitWidth);
 }
 

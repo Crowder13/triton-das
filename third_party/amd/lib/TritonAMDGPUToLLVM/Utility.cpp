@@ -961,7 +961,7 @@ bool canLoadDirectToLDS(const triton::AMD::TargetInfo &targetInfo,
   // The reg->shared layout can only write `contig` consecutive elements
   // coalesced into LDS. A load narrower than `contig` would leave gaps between
   // lanes and produce strided writes, so we cannot lower it here.
-  if (vectorSize < contig) {
+  if (vectorSize < static_cast<unsigned>(contig)) {
     LDBG("Load vectorization (" << vectorSize << ") smaller than contiguity ("
                                 << contig << ") resulting in strided writes");
     setReason(
@@ -972,12 +972,32 @@ bool canLoadDirectToLDS(const triton::AMD::TargetInfo &targetInfo,
         "shared encoding so the two agree.");
     return false;
   }
-  // If the requested load is wider than what the layout can write coalesced,
-  // reduce it so that each load instruction writes exactly one coalesced chunk.
-  // The lowering then emits multiple (narrower) direct-to-LDS loads.
-  vectorSize = contig;
+  // Match 3.6: HCU direct-to-LDS keeps the original vector width. A wider
+  // load is not split into narrower transactions.
+  bool hcuDirectToLdsArch = llvm::is_contained(
+      {llvm::StringRef("gfx936"), llvm::StringRef("gfx938"),
+       llvm::StringRef("gfx92a"), llvm::StringRef("gfx946"),
+       llvm::StringRef("gfx948")},
+      targetInfo.getArch());
+  if (hcuDirectToLdsArch && vectorSize != static_cast<unsigned>(contig)) {
+    LDBG("Load vectorization ("
+         << vectorSize << ") and contiguity (" << contig
+         << ") do not match resulting in strided writes");
+    setReason("the global load vectorization (" + std::to_string(vectorSize) +
+              ") does not match the shared memory contiguity (" +
+              std::to_string(contig) +
+              "), which would require strided LDS writes. Adjust the blocked "
+              "or shared encoding so the two agree.");
+    return false;
+  }
+  if (!hcuDirectToLdsArch) {
+    // If the requested load is wider than what the layout can write coalesced,
+    // reduce it so that each load instruction writes exactly one coalesced
+    // chunk. The lowering then emits multiple (narrower) direct-to-LDS loads.
+    vectorSize = contig;
+  }
 
-  // The reduced width must still be a supported direct-to-LDS load width.
+  // The width must still be a supported direct-to-LDS load width.
   if (!targetInfo.supportsDirectToLdsLoadBitWidth(vectorSize * elemBitWidth)) {
     LDBG("coalesced load width (" << vectorSize
                                   << ") is not a supported direct-to-LDS load");

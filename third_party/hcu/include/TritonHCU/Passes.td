@@ -1,6 +1,65 @@
 // HCU-specific pass declarations
 include "mlir/Pass/PassBase.td"
 
+def TritonHCUConvertBufferLdsCopies : Pass<"tritonhcu-convert-buffer-lds-copies", "mlir::ModuleOp"> {
+  let summary = "Convert eligible HCU buffer loads into buffer-to-LDS copies";
+  let description = [{
+    Replace a buffer load followed by a local allocation or store with a
+    target-validated buffer-to-LDS copy. The pass preserves the selected
+    bank-conflict-aware LDS placement. Synchronization is deliberately left
+    to a subsequent synchronization or pipeline scheduling pass.
+  }];
+  let dependentDialects = ["mlir::triton::amdgpu::TritonAMDGPUDialect"];
+}
+
+def TritonHCUSynchronizeBufferLdsCopies : Pass<"tritonhcu-synchronize-buffer-lds-copies", "mlir::ModuleOp"> {
+  let summary = "Synchronize standalone BufferLds copies before their consumers";
+  let description = [{
+    Commit and wait for each wrapped buffer-to-LDS copy immediately after
+    submission. Add a workgroup barrier outside warp-specialized partitions.
+    Use this conservative path when no pipeline scheduler owns publication
+    and slot reuse. Run after copy conversion, instead of BufferLds scheduling.
+  }];
+  let dependentDialects = ["mlir::triton::amdgpu::TritonAMDGPUDialect"];
+}
+
+def TritonHCUScheduleBufferToLds : Pass<"tritonhcu-schedule-buffer-to-lds", "mlir::ModuleOp"> {
+  let summary = "Schedule BufferLds publication and reuse for BlockPingpong";
+  let options = [
+    Option<"ldsPrefetchDistance", "lds-prefetch-distance", "unsigned", "1",
+           "Number of prefetched A/B fragments">
+  ];
+  let dependentDialects = ["mlir::triton::amdgpu::TritonAMDGPUDialect"];
+}
+
+def TritonHCUSelectBufferLdsConfig : Pass<"tritonhcu-select-buffer-lds-config", "mlir::ModuleOp"> {
+  let summary = "Select bank-conflict-aware HCU buffer-to-LDS configurations";
+  let description = [{
+    After matmul acceleration has selected the final dot-operand layout, try to
+    replace eligible ordinary load-to-dot conversions with an explicit HCU
+    buffer-to-LDS allocation and local load. Unsupported operands are left
+    unchanged for ordinary register staging.
+  }];
+  let dependentDialects = ["mlir::triton::gpu::TritonGPUDialect"];
+}
+
+def TritonHCUPrepareBlockPingpongLayout
+    : Pass<"tritonhcu-prepare-block-pingpong-layout", "mlir::ModuleOp"> {
+  let summary = "Balance BufferLds consumer fragments for BlockPingpong";
+  let options = [
+    Option<"globalPrefetchDistance", "global-prefetch-distance", "unsigned", "4",
+           "Number of resident BufferLds generations">,
+    Option<"ldsPrefetchDistance", "lds-prefetch-distance", "unsigned", "1",
+           "Number of prefetched A/B fragments">
+  ];
+  let description = [{
+    Prepare eligible MMAC consumer layouts for the G4/R1 BufferLds pipeline.
+    Run after matmul acceleration and before BufferLds configuration selection,
+    so producer placement is selected against the balanced consumer layout.
+    Unsupported consumers and other prefetch distances are left unchanged.
+  }];
+  let dependentDialects = ["mlir::triton::gpu::TritonGPUDialect"];
+}
 
 def TritonHCUAccelerateMatmul : Pass<"tritonhcu-accelerate-matmul", "mlir::ModuleOp"> {
   let summary = "accelerate matmul for HCU";

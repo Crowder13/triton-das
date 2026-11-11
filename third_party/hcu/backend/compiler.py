@@ -4,7 +4,7 @@ from triton import knobs
 from triton.runtime.errors import HSACOError
 from dataclasses import dataclass
 from . import wasp
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 from types import ModuleType
 import hashlib
 import shutil
@@ -27,6 +27,22 @@ def get_min_dot_size(target: GPUTarget):
 def is_async_copy_enabled(arch):
     # Align with amd backend: knobs may be None; pass APIs need a concrete bool.
     return (arch in ["gfx950", "gfx1250"]) if knobs.amd.use_async_copy is None else knobs.amd.use_async_copy
+
+
+def supports_buffer_lds(arch):
+    return arch in ("gfx92a", "gfx936", "gfx938", "gfx946", "gfx948")
+
+
+def _validate_prefetch_distances(global_distance, lds_distance):
+    if type(lds_distance) is not int or not 1 <= lds_distance <= 7:
+        raise ValueError("planned prefetch requires LDS distance in 1..7")
+    if global_distance is None:
+        return
+    if type(global_distance) is not int or not 2 <= global_distance <= 8:
+        raise ValueError("planned prefetch requires global distance in 2..8")
+    if lds_distance >= global_distance:
+        raise ValueError(
+            "planned prefetch requires LDS distance < global distance")
 
 
 def is_in_thread_transpose_enabled(arch):
@@ -60,7 +76,10 @@ class HIPOptions:
     instrumentation_mode: str = ""
     # Accepted from knobs/runtime (3.9 jit always passes this); HCU pass wiring TBD.
     fpsan_homomorphic_casts: bool = False
-    optimize_epilogue: bool = True
+    # 3.6 defaults this off. parse_options still applies OPTIMIZE_EPILOGUE.
+    optimize_epilogue: bool = False
+    # Accepted so 3.6 call sites keep compiling. The warmup pass is not wired.
+    utc_warmup: bool = False
     # 0: mfma
     # 1: mmac legacy
     # 2: mmac interleave
@@ -73,6 +92,10 @@ class HIPOptions:
     # HCU BufferLoad BlockPingpong is opt-in, matching 3.6. Explicit False
     # keeps the AMD pipeline off the pingpong schedule.
     use_block_pingpong: bool = False
+    # BufferLds global depth counts resident BK tiles. None keeps the
+    # scheduler default. Local depth counts prefetched A/B fragments.
+    block_pingpong_async_global_prefetch: Optional[int] = None
+    block_pingpong_async_local_prefetch: int = 1
 
     # The following option provides hints to the AMDGPU backend regarding instruction scheduling
     # for all `tt.dot` operations in a kernel. The "none" variant preserves the default
@@ -223,6 +246,14 @@ class HIPBackend(BaseBackend):
         if ("use_block_pingpong" not in opts
                 and knobs.amd.use_block_pingpong is not None):
             args["use_block_pingpong"] = knobs.amd.use_block_pingpong
+
+        global_distance = args.get(
+            "block_pingpong_async_global_prefetch",
+            HIPOptions.block_pingpong_async_global_prefetch)
+        lds_distance = args.get(
+            "block_pingpong_async_local_prefetch",
+            HIPOptions.block_pingpong_async_local_prefetch)
+        _validate_prefetch_distances(global_distance, lds_distance)
 
         if "wasp_partition_warps" in opts:
             args["wasp_partition_warps"] = opts["wasp_partition_warps"]
@@ -534,6 +565,19 @@ class HIPBackend(BaseBackend):
                                                  options.matrix_instr_nonkdim,
                                                  options.kpack,
                                                  options.mmac_layout_force)
+        # Bank-conflict-aware buffer-to-LDS replaces eligible ordinary
+        # load-to-dot conversions after the final dot-operand encoding is
+        # known. Unsupported operands stay on register staging.
+        try_buffer_lds = (
+            options.use_async_copy and supports_buffer_lds(options.arch)
+            and options.num_ctas == 1 and knobs.amd.use_buffer_ops)
+        if try_buffer_lds:
+            if (options.use_block_pingpong
+                    and not metadata.get("wasp_enabled", False)):
+                hcu.passes.ttgpuir.add_prepare_block_pingpong_layout(
+                    pm, options.block_pingpong_async_global_prefetch,
+                    options.block_pingpong_async_local_prefetch)
+            hcu.passes.ttgpuir.add_select_buffer_lds_config(pm)
         passes.ttgpuir.add_remove_layout_conversions(pm)
         # Triton 3.8 upstream AMD always runs add_optimize_epilogue; HCU keeps it
         # configurable via knobs.amd.optimize_epilogue / OPTIMIZE_EPILOGUE.
@@ -555,6 +599,16 @@ class HIPBackend(BaseBackend):
         global_prefetch = knobs.amd.global_prefetch
         local_prefetch = knobs.amd.local_prefetch
         use_async_copy = options.use_async_copy
+        # Selection has already run. Inspect it before scheduling so a
+        # BufferLds tile does not also enter the generic async pipeline.
+        if use_async_copy:
+            pm.run(mod, 'make_ttgir_layout')
+            uses_buffer_lds = hcu.has_buffer_lds_encoding(mod)
+            pm = ir.pass_manager(mod.context)
+            pm.enable_debug()
+        else:
+            uses_buffer_lds = False
+        metadata["uses_bank_conflict_aware_lds_placement"] = uses_buffer_lds
 
         # The `local-prefetch` scheduling variant requires turning on buffer ops.
         if options.schedule_hint == "local-prefetch":
@@ -578,8 +632,10 @@ class HIPBackend(BaseBackend):
             #         pm, options.num_stages, global_prefetch, local_prefetch, use_async_copy, use_block_pingpong
             #     )
             # else:
-            amd.passes.ttgpuir.add_pipeline(pm, use_async_copy, use_block_pingpong)
-        if use_async_copy:
+            pipeline_async = use_async_copy and not uses_buffer_lds
+            pipeline_pingpong = use_block_pingpong and not uses_buffer_lds
+            amd.passes.ttgpuir.add_pipeline(pm, pipeline_async, pipeline_pingpong)
+        if use_async_copy and not uses_buffer_lds:
             amd.passes.ttgpuir.add_coalesce_async_copy(pm, options.arch)
         passes.common.add_canonicalizer(pm)
         # Triton 3.8: insert_instruction_sched_hints removed from amd bindings.
@@ -596,7 +652,7 @@ class HIPBackend(BaseBackend):
             passes.ttgpuir.add_remove_layout_conversions(pm)
         if not metadata.get("wasp_enabled", False):
             amd.passes.ttgpuir.add_move_up_prologue_loads(pm)
-        if use_block_pingpong and options.num_stages > 1:
+        if use_block_pingpong and options.num_stages > 1 and not uses_buffer_lds:
             amd.passes.ttgpuir.add_block_pingpong(pm, options.num_stages)
 
         if metadata.get("wasp_enabled", False):
@@ -624,6 +680,11 @@ class HIPBackend(BaseBackend):
                 knobs.amd.buffer_ops_use_range_analysis,
                 options.buffer_cache_swizzle,
             )
+            if uses_buffer_lds:
+                hcu.passes.ttgpuir.add_convert_buffer_lds_copies(pm)
+                hcu.passes.ttgpuir.add_synchronize_buffer_lds_copies(pm)
+                if use_block_pingpong:
+                    hcu.passes.ttgpuir.add_schedule_buffer_to_lds(pm)
 
         amd.passes.ttgpuir.add_fold_true_cmpi(pm)
         amd.passes.ttgpuir.add_prepare_if_combining(pm)
@@ -667,14 +728,6 @@ class HIPBackend(BaseBackend):
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
         hcu.passes.ttgpuir.add_update_async_wait_count(pm, options.arch)
-        # custom_lds_size is an experimental parameter that defines amount of LDS available
-        # for one thread block. Measured in bytes.
-        #
-        # If custom_lds_size = 0, pass will consider all LDS is available for one threads block,
-        # LDS size is determined by provided arch name.
-        custom_lds_size = 0
-        # Triton 3.8: add_optimize_lds_usage removed from amd bindings.
-        # amd.passes.ttgpuir.add_optimize_lds_usage(pm, options.arch, custom_lds_size)
         passes.convert.add_scf_to_cf(pm)
         passes.gluon.add_inliner(pm)
         passes.convert.add_index_to_llvmir(pm)

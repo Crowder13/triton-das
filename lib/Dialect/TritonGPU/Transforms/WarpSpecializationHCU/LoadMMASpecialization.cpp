@@ -1,3 +1,4 @@
+// Modified by Hygon Information Technology Co., Ltd., 2026.
 #include "mlir/Dialect/UB/IR/UBOps.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Dominance.h"
@@ -17,6 +18,7 @@
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "Dialect/TritonAMDGPU/IR/Dialect.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
+#include "TritonHCU/BufferLdsEncoding.h"
 #include "TritonHCU/WaspSplitPlan.h"
 
 using namespace mlir;
@@ -402,8 +404,13 @@ void PipelinedLoadGroup::allocateAref(scf::ForOp &loop, int numStages,
 
   // Create buffers for each the loads.
   for (PipelinedLoad &load : loads) {
-    loadBuffers.push_back(createAlloc(loop, load.type, load.loadOp->getLoc(),
-                                      load.sharedEnc, numStages));
+    Value buffer = createAlloc(loop, load.type, load.loadOp->getLoc(),
+                               load.sharedEnc, numStages);
+    if (Attribute config =
+            load.loadOp->getAttr(hcu::kBufferLdsProducerConfigAttrName))
+      buffer.getDefiningOp()->setAttr(hcu::kBufferLdsProducerConfigAttrName,
+                                      config);
+    loadBuffers.push_back(buffer);
   }
 
   // Determine how many distinct consumers of the result there are.
@@ -552,6 +559,10 @@ LogicalResult PipelinedLoadGroup::lowerLoads(WarpSchedule &schedule,
   for (auto [load, buffer] : llvm::zip(loads, loadBuffers)) {
     b.setInsertionPoint(load.loadOp);
     Value view = createSingleBufferView(b, buffer, index);
+    if (Attribute config = buffer.getDefiningOp()->getAttr(
+            hcu::kBufferLdsProducerConfigAttrName))
+      view.getDefiningOp()->setAttr(hcu::kBufferLdsProducerConfigAttrName,
+                                    config);
     if (load.isMls) {
       auto mlsOp = cast<tta::MatrixLoadToLocalOp>(load.loadOp);
       mlsOp.getDestMutable().assign(view);

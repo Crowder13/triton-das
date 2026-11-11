@@ -1,4 +1,5 @@
 #include "TritonHCU/Passes.h"
+#include "TritonHCU/BufferLdsPipeline.h"
 #include "TritonHCU/WaitCntHCUUtility.h"
 #include "TritonHCU/WaspSplitPlan.h"
 #include "TritonAMDGPUToLLVM/Passes.h"
@@ -56,6 +57,10 @@ void populateHCUDotOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
 void populateDsReadMToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                    RewritePatternSet &patterns,
                                    PatternBenefit benefit);
+void populateBufferLdsLocalLoadPatterns(LLVMTypeConverter &typeConverter,
+                                        RewritePatternSet &patterns,
+                                        const AMD::TargetInfo &targetInfo,
+                                        PatternBenefit benefit);
 } // namespace mlir::triton::HCU
 
 namespace mlir::triton::AMD {
@@ -169,6 +174,26 @@ public:
 
     auto types = SmallVector<Type>(numDwords, IntegerType::get(ctx, 32));
     return LLVM::LLVMStructType::getLiteral(ctx, types);
+  }
+};
+
+// A publication barrier whose LDS drain was already proven redundant by the
+// BufferLds scheduler must lower to a bare execution barrier. The default
+// ttg.barrier conversion emits a local memory fence, which the AMDGPU memory
+// legalizer turns into `s_waitcnt lgkmcnt(0)`; keeping that here would serialize
+// every ring generation. DeferredPublicationConversion only claims the barrier
+// when ScheduleBufferToLds marked it, so unproved publications stay conservative.
+struct DeferredPublicationConversion
+    : ConvertOpToLLVMPattern<triton::gpu::BarrierOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(triton::gpu::BarrierOp op, OpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (!op->hasAttr(triton::HCU::kDropPublicationLgkmcnt))
+      return failure();
+    rewriter.replaceOpWithNewOp<ROCDL::SBarrierOp>(op);
+    return success();
   }
 };
 
@@ -303,6 +328,7 @@ struct ConvertTritonHCUToLLVM
                                            AMDBenefit);
     AMD::populateMaskedOpsToLLVMPatterns(patterns, targetInfo);
     AMD::populateBarrierOpToLLVMPatterns(typeConverter, patterns, AMDBenefit);
+    patterns.add<DeferredPublicationConversion>(typeConverter, HCUBenefit + 1);
     AMD::populateTensorPtrOpsToLLVMPatterns(typeConverter, patterns,
                                             AMDBenefit);
     int MLSBenefit = AMDBenefit + 10;
@@ -322,6 +348,8 @@ struct ConvertTritonHCUToLLVM
 
     HCU::populateDsReadMToLLVMPatterns(typeConverter, patterns,
                                         MLSBenefit + 1);
+    HCU::populateBufferLdsLocalLoadPatterns(typeConverter, patterns, targetInfo,
+                                            MLSBenefit + 1);
     AMD::populateMemoryOpToLLVMPatterns(typeConverter, patterns, targetInfo,
                                         AMDBenefit);
     mlir::triton::populateMemoryOpToLLVMPatterns(

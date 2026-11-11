@@ -4,6 +4,7 @@
 #include "TritonAMDGPUTransforms/Passes.h"
 #include "TritonHCU/WaitCntHCUUtility.h"
 #include "TritonHCU/Passes.h"
+#include "TritonHCU/BufferLdsEncoding.h"
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Target/LLVMIR/Dialect/ROCDL/ROCDLToLLVMIRTranslation.h"
@@ -15,7 +16,9 @@
 #include "llvm/TargetParser/TargetParser.h"
 #include "llvm/TargetParser/AMDGPUTargetParser.h"
 #include <nanobind/nanobind.h>
+#include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
+#include <optional>
 
 namespace py = nanobind;
 
@@ -28,6 +31,28 @@ void init_triton_hcu_passes_ttgpuir(py::module_ &m) {
   ADD_PASS_OPTION_WRAPPER_4("add_accelerate_matmul",
                             mlir::createTritonHCUAccelerateMatmul,
                             const std::string, int, int, int);
+  ADD_PASS_WRAPPER_0("add_select_buffer_lds_config",
+                     mlir::createTritonHCUSelectBufferLdsConfig);
+  m.def("add_prepare_block_pingpong_layout",
+        [](mlir::PassManager &pm, std::optional<unsigned> globalDistance,
+           unsigned ldsDistance) {
+          mlir::TritonHCUPrepareBlockPingpongLayoutOptions options;
+          if (globalDistance)
+            options.globalPrefetchDistance = *globalDistance;
+          options.ldsPrefetchDistance = ldsDistance;
+          pm.addPass(mlir::createTritonHCUPrepareBlockPingpongLayout(options));
+        },
+        py::arg("pm"), py::arg("global_prefetch_distance") = py::none(),
+        py::arg("lds_prefetch_distance") = 1);
+  ADD_PASS_WRAPPER_0("add_convert_buffer_lds_copies",
+                     mlir::createTritonHCUConvertBufferLdsCopies);
+  ADD_PASS_WRAPPER_0("add_synchronize_buffer_lds_copies",
+                     mlir::createTritonHCUSynchronizeBufferLdsCopies);
+  m.def("add_schedule_buffer_to_lds",
+        [](mlir::PassManager &pm, unsigned ldsDistance) {
+          pm.addPass(mlir::createTritonHCUScheduleBufferToLds({ldsDistance}));
+        },
+        py::arg("pm"), py::arg("lds_prefetch_distance") = 1);
   ADD_PASS_OPTION_WRAPPER_1("add_prepare_wasp_split_plan",
                             mlir::createTritonHCUPrepareWaspSplitPlan, int);
   ADD_PASS_OPTION_WRAPPER_1(
@@ -62,6 +87,9 @@ void init_triton_hcu_passes_ttgpuir(py::module_ &m) {
 
 void init_triton_hcu(py::module_ &m) {
   m.doc() = "Python bindings to the HCU Triton backend";
+  m.def("has_buffer_lds_encoding", [](mlir::ModuleOp mod) {
+    return mlir::triton::HCU::hasBufferLdsEncoding(mod);
+  });
   auto passes = m.def_submodule("passes");
   // Keep an lvalue: nanobind init takes module_ &, not a temporary.
   auto ttgpuir = passes.def_submodule("ttgpuir");

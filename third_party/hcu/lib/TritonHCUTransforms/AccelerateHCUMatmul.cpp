@@ -1,4 +1,5 @@
 #include "TritonAMDGPUToLLVM/TargetUtils.h"
+#include "TritonHCU/BufferLdsConfig.h"
 #include "TritonAMDGPUTransforms/MfmaGroup.h"
 #include "TritonHCU/DsReadMLayout.h"
 #include "TritonHCU/MlsGroup.h"
@@ -1338,9 +1339,12 @@ public:
       if (dsReadMStagingPlan) {
         Attribute stagingEncoding;
         if (dsReadMStagingPlan->panelMajor) {
+          auto arch = getAMDArch(dotOp->getParentOfType<ModuleOp>());
+          auto profile = arch ? getBufferLdsTargetProfile(*arch) : std::nullopt;
           stagingEncoding = getDsReadMPanelEncoding(
               ctx, dsReadMStagingPlan->blockK, dsReadMStagingPlan->blockN,
-              dsReadMStagingPlan->elementBitWidth);
+              dsReadMStagingPlan->elementBitWidth,
+              profile ? profile->lds.banks : 32);
         } else {
           stagingEncoding = getDsReadMFlatEncoding(
               ctx, *dsReadMSpec, dsReadMStagingPlan->blockN, CGALayout);

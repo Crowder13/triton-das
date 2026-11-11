@@ -129,7 +129,7 @@ bool supportsHCUISAFeature(llvm::StringRef arch, HCUISAFeature feature) {
 }
 
 // Buffer cache swizzle: kongming (gfx926), zhongda (gfx928), bmz (gfx936),
-// nmz (gfx938), yueying (gfx92a). All use 14-bit stride (64*2^n bytes).
+// nmz (gfx938), yueying (gfx92a), gfx946. All use 14-bit stride (64*2^n bytes).
 bool supportsBufferCacheSwizzle(llvm::StringRef arch) {
   static constexpr llvm::StringRef kCacheSwizzleArchs[] = {
       "gfx926", // kongming
@@ -137,6 +137,7 @@ bool supportsBufferCacheSwizzle(llvm::StringRef arch) {
       "gfx936", // bmz
       "gfx938", // nmz
       "gfx92a", // yueying
+      "gfx946", // matches isHcuBufferArch()
   };
   for (llvm::StringRef supported : kCacheSwizzleArchs)
     if (arch == supported)

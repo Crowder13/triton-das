@@ -1,3 +1,4 @@
+// Modified by Hygon Information Technology Co., Ltd., 2026.
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/Support/DebugStringHelper.h"
@@ -610,6 +611,15 @@ static LogicalResult inferMemDescReshapeOpEncoding(ArrayRef<int64_t> srcShape,
                                                    ArrayRef<int64_t> dstShape,
                                                    Attribute &dstEnc) {
   auto *ctx = srcEnc.getContext();
+  if (isa<HCUBufferLdsSharedEncodingAttr>(srcEnc)) {
+    // This encoding is a physical producer/consumer placement contract for
+    // one complete tile, rather than a shape-independent logical layout.
+    // Preserve it only for an identity reshape.
+    if (srcShape != dstShape)
+      return failure();
+    dstEnc = srcEnc;
+    return success();
+  }
   // TODO Delete this once SharedLinearEncodingAttr is more widely supported.
   if (auto mmaEncoding = dyn_cast<NVMMASharedEncodingAttr>(srcEnc)) {
     if (getNumCTAs(mmaEncoding) == 1) {
@@ -1689,6 +1699,10 @@ void BarrierOp::print(OpAsmPrinter &p) {
   } else {
     p << ' ' << stringifyAddrSpace(getAddrSpace());
   }
+  // Keep any extra attributes, e.g. the HCU publication hints that tell the
+  // lowering whether an LDS drain is provably redundant. Without this the
+  // marker is silently dropped on every print/parse round trip.
+  p.printOptionalAttrDict((*this)->getAttrs(), {"addrSpace"});
 }
 
 ParseResult BarrierOp::parse(OpAsmParser &parser, OperationState &result) {
@@ -1721,6 +1735,9 @@ ParseResult BarrierOp::parse(OpAsmParser &parser, OperationState &result) {
 
   result.addAttribute("addrSpace",
                       AddrSpaceAttr::get(parser.getContext(), addrSpaceRet));
+
+  if (parser.parseOptionalAttrDict(result.attributes))
+    return failure();
 
   return success();
 }
