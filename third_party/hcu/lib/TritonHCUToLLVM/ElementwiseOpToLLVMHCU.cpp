@@ -1,3 +1,4 @@
+#include "TritonHCUToLLVM/PackedConversion.h"
 #include "Dialect/TritonAMDGPU/IR/Dialect.h"
 #include "TritonAMDGPUToLLVM/GCNAsmFormat.h"
 #include "TritonAMDGPUToLLVM/TargetUtils.h"
@@ -13,6 +14,8 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 
 using namespace mlir;
+using mlir::triton::HCU::convertFp32PairToPacked;
+using mlir::triton::HCU::supportsPackedFp32Downcast;
 using mlir::triton::GCNBuilder;
 
 using mlir::triton::gpu::appendOrGetExternFuncOp;
@@ -2193,6 +2196,12 @@ struct FpToFpOpConversion
     auto dstElementType = getElementTypeOrSelf(op.getResult());
 
     auto roundingMode = op.getRounding();
+    if (srcElementType.isF32() &&
+        (dstElementType.isF16() || dstElementType.isBF16()) &&
+        roundingMode == RoundingMode::RTNE &&
+        supportsPackedFp32Downcast(gpuKind) && operands.size() >= 2)
+      return convertFp32PairToPacked(loc, rewriter, dstElementType,
+                                    operands[0][0], operands[1][0]);
     if (srcElementType.isF32() && dstElementType.isF16()) {
       assert(roundingMode.has_value() &&
              "rounding mode must be specified for fp32->fp16 conversion");
@@ -2602,6 +2611,11 @@ struct TruncFOpConversion
                                    Type elemTy, MultipleOperandsRange operands,
                                    Location loc) const {
     auto outElemTy = getElementTypeOrSelf(op.getOut());
+    if (getElementTypeOrSelf(op.getIn()).isF32() &&
+        (outElemTy.isF16() || outElemTy.isBF16()) &&
+        supportsPackedFp32Downcast(gpuKind) && operands.size() >= 2)
+      return convertFp32PairToPacked(loc, rewriter, outElemTy, operands[0][0],
+                                    operands[1][0]);
   #if 0 // TODO: AMD code, need full check
     auto inElemTy = getElementTypeOrSelf(op.getIn());
     if (inElemTy.isF32() && (outElemTy.isBF16() || outElemTy.isF16())) {

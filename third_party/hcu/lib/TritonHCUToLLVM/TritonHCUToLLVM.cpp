@@ -47,6 +47,7 @@ using namespace mlir;
 // ElementwiseOpToLLVMHCU.cpp and DotOpToLLVMHCU.cpp.
 namespace mlir::triton::HCU {
 void registerHCUM0Translation(DialectRegistry &registry);
+void fuseMatrixStoreDowncasts(ModuleOp mod, const AMD::TargetInfo &targetInfo);
 void addLocalBarrierForScaleMemory(ModuleAllocation *allocation);
 void populateFp4ToFpToLLVMPatterns(LLVMTypeConverter &converter,
                                   RewritePatternSet &patterns,
@@ -238,6 +239,9 @@ struct ConvertTritonHCUToLLVM
       mod.emitError("unsupported target: '") << this->arch.getValue() << "'";
       return signalPassFailure();
     }
+
+    // Preserve FP32 inputs until matrix-store packing chooses conversion pairs.
+    HCU::fuseMatrixStoreDowncasts(mod, targetInfo);
 
     mlir::LowerToLLVMOptions option(context);
     option.overrideIndexBitwidth(32);
