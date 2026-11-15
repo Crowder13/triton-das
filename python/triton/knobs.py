@@ -527,6 +527,9 @@ class amd_knobs(base_knobs):
     buffer_ops_analyze_small_tensor_range: env_bool = env_bool("AMDGCN_ANALYZE_SMALL_TENSOR_RANGE", False)
     # HCU-only: upstream 3.8 AMD convert_to_buffer_ops does not expose these knobs.
     emit_buffer_ops_offset_assert: env_bool = env_bool("TRITON_AMDGPU_EMIT_BUFFER_OPS_OFFSET_ASSERT", False)
+    # Default: verifyNonNegativeExpr fallback. Opt into the
+    # RangeAnalysis / 4GB byte-range check with TRITON_BUFFER_OPS_USE_RANGE_ANALYSIS=1.
+    buffer_ops_use_range_analysis: env_bool = env_bool("TRITON_BUFFER_OPS_USE_RANGE_ANALYSIS", False)
     buffer_cache_swizzle: env_bool = env_bool("TRITON_BUFFER_CACHE_SWIZZLE", False)
     # HCU ds_read_m for N-major B; default on. C++ also treats unset as enabled
     # (getBoolEnv cannot express default-true). Assigning this knob setenv's the var.

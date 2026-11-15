@@ -1,6 +1,6 @@
-// RUN: triton-opt %s -split-input-file --tritonamdgpu-convert-buffer-ops="gfx-arch=gfx942 analyze-small-tensor-ofst=true"| FileCheck %s --check-prefixes=COMMON,GFX942-ONLY,CDNA
-// RUN: triton-opt %s -split-input-file --tritonamdgpu-convert-buffer-ops="gfx-arch=gfx950 analyze-small-tensor-ofst=true"| FileCheck %s --check-prefixes=COMMON,GFX950-PLUS,CDNA
-// RUN: triton-opt %s -split-input-file --tritonamdgpu-convert-buffer-ops="gfx-arch=gfx1250 analyze-small-tensor-ofst=true"| FileCheck %s --check-prefixes=COMMON,GFX950-PLUS
+// RUN: triton-opt %s -split-input-file --tritonamdgpu-convert-buffer-ops="gfx-arch=gfx942 analyze-small-tensor-ofst=true use-range-analysis=true"| FileCheck %s --check-prefixes=COMMON,GFX942-ONLY,CDNA
+// RUN: triton-opt %s -split-input-file --tritonamdgpu-convert-buffer-ops="gfx-arch=gfx950 analyze-small-tensor-ofst=true use-range-analysis=true"| FileCheck %s --check-prefixes=COMMON,GFX950-PLUS,CDNA
+// RUN: triton-opt %s -split-input-file --tritonamdgpu-convert-buffer-ops="gfx-arch=gfx1250 analyze-small-tensor-ofst=true use-range-analysis=true"| FileCheck %s --check-prefixes=COMMON,GFX950-PLUS
 
 #blocked0 = #ttg.blocked<{sizePerThread = [8], threadsPerWarp = [32], warpsPerCTA = [1], order = [0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
@@ -600,14 +600,16 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
 
     // Note:
     // elmtIdx = %6 = %4 + %5, value-range(%4) = [0,7], value-range(%5) = [0, umax]
-    // %5 = max([0,8] + arg3, [8,16) + arg2), to make %6 * sizeof(bf16) <= 2G - 2byte
-    // arg3 ∈ [0, 1G-1-8-7 = 1073741808), arg2 ∈  [-8, 1G-1-15-8=1073741800]
+    // %5 = max([0,8) + arg3, [8,16) + arg2). Calibrated against the HCU
+    // (4GiB - 9) descriptor byte-offset limit so that %6.max is the last
+    // element index still in range, leaving exactly one index of headroom.
+    // arg3 in [0, 2147483628), arg2 in [0, 2147483620) => %6.max = 2147483642
     %cmp1 = arith.cmpi sge, %arg2, %c0_i32 : i32
     llvm.intr.assume %cmp1 : i1
     %cmp2 = arith.cmpi sge, %arg3, %c0_i32 : i32
     llvm.intr.assume %cmp2 : i1
-    %arg_up2 = arith.constant 1073741800 : i32
-    %arg_up3 = arith.constant 1073741808 : i32
+    %arg_up2 = arith.constant 2147483620 : i32
+    %arg_up3 = arith.constant 2147483628 : i32
     %cmp3 = arith.cmpi slt, %arg2, %arg_up2 : i32
     %cmp4 = arith.cmpi slt, %arg3, %arg_up3 : i32
     llvm.intr.assume %cmp3 : i1
@@ -660,16 +662,17 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
 
     // Note:
     // elmtIdx = %6 = %4 + %5, value-range(%4) = [0,7], value-range(%5) = [0, umax]
-    // %5 = max([0,8] + arg3, [8,16) + arg2), to make %6 * sizeof(bf16) <= 2G - 2byte
-    // arg3 ∈ [0, 1G-1-8-7 = 1073741808), arg2 ∈  [-8, 1G-1-15-8=1073741800]
+    // %5 = max([0,8) + arg3, [8,16) + arg2), same shape as traverse_if_2nd_v2
+    // but one element index past the (4GiB - 9) byte-offset limit.
+    // arg3 in [0, 2147483628), arg2 in [0, 2147483621) => %6.max = 2147483643
     %cmp1 = arith.cmpi sge, %arg2, %c0_i32 : i32
     llvm.intr.assume %cmp1 : i1
     %cmp2 = arith.cmpi sge, %arg3, %c0_i32 : i32
     llvm.intr.assume %cmp2 : i1
     // the only difference between traverse_if_2nd_v3 and traverse_if_2nd_v2
     // is arg_up2. In v3 the upper bound is bumped by 1.
-    %arg_up2 = arith.constant 1073741801 : i32
-    %arg_up3 = arith.constant 1073741808 : i32
+    %arg_up2 = arith.constant 2147483621 : i32
+    %arg_up3 = arith.constant 2147483628 : i32
     %cmp3 = arith.cmpi slt, %arg2, %arg_up2 : i32
     %cmp4 = arith.cmpi slt, %arg3, %arg_up3 : i32
     llvm.intr.assume %cmp3 : i1

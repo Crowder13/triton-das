@@ -2,7 +2,7 @@
 // RUN: triton-opt %s -split-input-file --tritonamdgpu-convert-buffer-ops="buffer-cache-swizzle=true" | FileCheck %s --check-prefixes=WIDE
 // RUN: triton-opt %s -split-input-file --tritonamdgpu-convert-buffer-ops="analyze-small-tensor-ofst=true" | FileCheck %s --check-prefixes=OPT_OUT
 
-#blocked1 = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [64], warpsPerCTA = [1], order = [0], CTAsPerCGA = [1], CTASplitNum = [1], CTAOrder = [0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [64], warpsPerCTA = [1], order = [0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "hip:gfx938", "ttg.threads-per-warp" = 64 : i32} {
   tt.func @auto_narrow_default_8k(%arg0: !tt.ptr<f16> {tt.divisibility = 16 : i32, tt.pointer_range = 32 : i32})
       -> tensor<64xf16, #blocked1> {
@@ -10,9 +10,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.targ
     %1 = tt.splat %arg0 : !tt.ptr<f16> -> tensor<64x!tt.ptr<f16>, #blocked1>
     %2 = tt.addptr %1, %0 : tensor<64x!tt.ptr<f16>, #blocked1>, tensor<64xi32, #blocked1>
     // AUTO-LABEL: auto_narrow_default_8k
-    // AUTO: amdgpu.buffer_load %{{.*}}[%{{.*}}] stride = %c8192_i32 : i32
+    // AUTO: amdg.buffer_load %{{.*}}[%{{.*}}] stride = %c8192_i32
     // OPT_OUT-LABEL: auto_narrow_default_8k
-    // OPT_OUT: amdgpu.buffer_load %{{.*}}[%{{.*}}] : tensor
+    // OPT_OUT: amdg.buffer_load %{{.*}}[%{{.*}}] : !tt.ptr
     // OPT_OUT-NOT: stride =
     %3 = tt.load %2 : tensor<64x!tt.ptr<f16>, #blocked1>
     tt.return %3 : tensor<64xf16, #blocked1>
@@ -21,7 +21,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.targ
 
 // -----
 
-#blocked0 = #ttg.blocked<{sizePerThread = [4], threadsPerWarp = [64], warpsPerCTA = [1], order = [0], CTAsPerCGA = [1], CTASplitNum = [1], CTAOrder = [0]}>
+#blocked0 = #ttg.blocked<{sizePerThread = [4], threadsPerWarp = [64], warpsPerCTA = [1], order = [0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "hip:gfx938", "ttg.threads-per-warp" = 64 : i32} {
   tt.func @auto_wide_1d(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32, tt.pointer_range = 32 : i32}) -> tensor<256xf32, #blocked0> {
     %c256_i32 = arith.constant 256 : i32
@@ -34,7 +34,11 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.targ
     %6 = tt.addptr %5, %4 : tensor<256x!tt.ptr<f32>, #blocked0>, tensor<256xi32, #blocked0>
     // AUTO-LABEL: auto_wide_1d
     // WIDE-LABEL: auto_wide_1d
-    // WIDE: amdgpu.buffer_load %{{.*}}[%{{.*}}] : tensor<256xf32, #blocked>
+    // Wide contiguous access: the swizzle heuristic bails out, so the row
+    // pitch is not folded into the descriptor. Keep the -NOT between the
+    // label and the load so it only covers this function.
+    // WIDE-NOT: stride =
+    // WIDE: amdg.buffer_load %{{.*}}[%{{.*}}] {{.*}}: !tt.ptr<f32> -> tensor<256xf32, #blocked>
     %7 = tt.load %6 : tensor<256x!tt.ptr<f32>, #blocked0>
     tt.return %7 : tensor<256xf32, #blocked0>
   }
@@ -42,7 +46,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.targ
 
 // -----
 
-#blocked_wide = #ttg.blocked<{sizePerThread = [4], threadsPerWarp = [64], warpsPerCTA = [4], order = [0], CTAsPerCGA = [1], CTASplitNum = [1], CTAOrder = [0]}>
+#blocked_wide = #ttg.blocked<{sizePerThread = [4], threadsPerWarp = [64], warpsPerCTA = [4], order = [0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx938", "ttg.threads-per-warp" = 64 : i32} {
   tt.func @auto_non_uniform_wide_layout(%arg0: !tt.ptr<f16> {tt.divisibility = 16 : i32, tt.pointer_range = 32 : i32})
       -> tensor<1024xf16, #blocked_wide> {
@@ -65,7 +69,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %ptr = tt.splat %arg0 : !tt.ptr<f16> -> tensor<1024x!tt.ptr<f16>, #blocked_wide>
     %addptr = tt.addptr %ptr, %offset : tensor<1024x!tt.ptr<f16>, #blocked_wide>, tensor<1024xi32, #blocked_wide>
     // AUTO-LABEL: auto_non_uniform_wide_layout
-    // AUTO: amdgpu.buffer_load %{{.*}}[%{{.*}}] stride = %c8192_i32 : i32
+    // AUTO: amdg.buffer_load %{{.*}}[%{{.*}}] stride = %c8192_i32
     %load = tt.load %addptr : tensor<1024x!tt.ptr<f16>, #blocked_wide>
     tt.return %load : tensor<1024xf16, #blocked_wide>
   }
@@ -73,7 +77,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 // -----
 
-#blocked1 = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [64], warpsPerCTA = [1], order = [0], CTAsPerCGA = [1], CTASplitNum = [1], CTAOrder = [0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [64], warpsPerCTA = [1], order = [0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "hip:gfx942", "ttg.threads-per-warp" = 64 : i32} {
   tt.func @auto_gfx942_unsupported(%arg0: !tt.ptr<f16> {tt.divisibility = 16 : i32, tt.pointer_range = 32 : i32})
       -> tensor<64xf16, #blocked1> {
@@ -81,7 +85,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.targ
     %1 = tt.splat %arg0 : !tt.ptr<f16> -> tensor<64x!tt.ptr<f16>, #blocked1>
     %2 = tt.addptr %1, %0 : tensor<64x!tt.ptr<f16>, #blocked1>, tensor<64xi32, #blocked1>
     // GFX942-LABEL: auto_gfx942_unsupported
-    // GFX942: amdgpu.buffer_load %{{.*}}[%{{.*}}] : tensor
+    // GFX942: amdg.buffer_load %{{.*}}[%{{.*}}] : !tt.ptr
     // GFX942-NOT: stride =
     %3 = tt.load %2 : tensor<64x!tt.ptr<f16>, #blocked1>
     tt.return %3 : tensor<64xf16, #blocked1>

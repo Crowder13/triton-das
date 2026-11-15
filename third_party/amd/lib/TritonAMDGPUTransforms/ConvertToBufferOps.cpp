@@ -6,6 +6,7 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/MLIRContext.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
@@ -79,12 +80,44 @@ void collectAssumptionsForFuncArgPtr(ModuleOp mod, DenseMap<Value, SetVector<Ope
   });
 }
 
+/// If `value` is a `ttg.warp_specialize` partition block argument, return the
+/// matching explicit capture; otherwise return `value` unchanged. Walk through
+/// nested captures until a non-partition value is reached.
+static Value resolveThroughWarpSpecializeCaptures(Value value) {
+  while (auto blockArg = dyn_cast<BlockArgument>(value)) {
+    Region *region = blockArg.getOwner()->getParent();
+    auto wsOp = region->getParentOfType<ttg::WarpSpecializeOp>();
+    if (!wsOp)
+      break;
+
+    bool isPartitionEntry = false;
+    for (Region *part : wsOp.getPartitionRegions()) {
+      if (blockArg.getOwner() == &part->front()) {
+        isPartitionEntry = true;
+        break;
+      }
+    }
+    if (!isPartitionEntry)
+      break;
+
+    unsigned idx = blockArg.getArgNumber();
+    ValueRange captures = wsOp.getPartitionOp().getExplicitCaptures();
+    if (idx >= captures.size())
+      break;
+    LDBG("WS capture unwrap: partition arg #" << idx << " -> " << captures[idx]);
+    value = captures[idx];
+  }
+  return value;
+}
+
 bool isFuncArgPtrWithNonNegativeAssumption(mlir::Value value,
   const DenseMap<Value, SetVector<Operation *>> &assumptions) {
 
   while (value.getDefiningOp() && isa<triton::AddPtrOp>(value.getDefiningOp())) {
     value = value.getDefiningOp<triton::AddPtrOp>().getPtr();
   }
+
+  value = resolveThroughWarpSpecializeCaptures(value);
 
   if (value.getDefiningOp() || !isa<mlir::BlockArgument>(value))
     return false;
@@ -197,7 +230,156 @@ bool isByteOffsetWithin4GB(triton::AddPtrOp addPtrOp,
   return byteOfst <= szLimit4GB;
 }
 
+bool verifyNonNegativeByAssumption(
+    Value expr,
+    const DenseMap<Value, SetVector<Operation *>> &assumptions) {
+  for (const auto &[assumeVal, ops] : assumptions) {
+    for (Operation *op : ops) {
+      if (auto cmpOp = dyn_cast<arith::CmpIOp>(op)) {
+        bool isGreaterThan =
+            (cmpOp.getPredicate() == arith::CmpIPredicate::sge ||
+             cmpOp.getPredicate() == arith::CmpIPredicate::sgt);
+        APInt cst;
+        if (isGreaterThan && (cmpOp.getLhs() == expr) &&
+            matchPattern(cmpOp.getRhs(), m_ConstantInt(&cst))) {
+          return cst.isNonNegative();
+        }
+      }
+    }
+    if (auto blockArg = dyn_cast<BlockArgument>(assumeVal)) {
+      if (blockArg.getOwner()->isEntryBlock() &&
+          isa<tt::PointerType>(blockArg.getType())) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Lightweight non-negativity proof used as the default convert-to-buffer-ops
+// fallback. RangeAnalysis
+// cannot prove the shapes that appear most often on the JIT path (joined
+// if/select offsets, remsi/maxsi masks), so those kernels would silently fall
+// back to generic copies and never reach buffer-to-LDS.
+bool verifyNonNegativeExpr(
+    Value expr, const DenseMap<Value, SetVector<Operation *>> &assumptions) {
+  if (verifyNonNegativeByAssumption(expr, assumptions)) {
+    LDBG("Non negative by assumption");
+    return true;
+  }
+
+  if (auto blockArg = dyn_cast<BlockArgument>(expr)) {
+    Block *block = blockArg.getOwner();
+
+    if (auto forOp = dyn_cast<scf::ForOp>(block->getParentOp())) {
+      if (forOp.getInductionVar() == expr) {
+        LDBG("matched forOp loop args");
+        Value lowerBound = forOp.getLowerBound();
+        Value upperBound = forOp.getUpperBound();
+        Value step = forOp.getStep();
+
+        bool lowerBoundNonNeg = verifyNonNegativeExpr(lowerBound, assumptions);
+        bool upperBoundNonNeg = verifyNonNegativeExpr(upperBound, assumptions);
+        bool stepNonNeg = verifyNonNegativeExpr(step, assumptions);
+        LDBG("forOp lowerBoundNonNeg:" << lowerBoundNonNeg);
+        LDBG("forOp upperBoundNonNeg:" << upperBoundNonNeg);
+        LDBG("forOp stepNonNeg:" << stepNonNeg);
+        if (stepNonNeg) {
+          return lowerBoundNonNeg;
+        }
+        return lowerBoundNonNeg && upperBoundNonNeg;
+      }
+    }
+  }
+
+  Operation *op = expr.getDefiningOp();
+  if (!op)
+    return false;
+
+  return llvm::TypeSwitch<Operation *, bool>(op)
+      .Case<triton::BroadcastOp>([&](auto broadcastOp) {
+        return verifyNonNegativeExpr(broadcastOp.getSrc(), assumptions);
+      })
+      .Case<triton::ExpandDimsOp>([&](auto expandOp) {
+        return verifyNonNegativeExpr(expandOp.getSrc(), assumptions);
+      })
+      .Case<triton::SplatOp>([&](auto splatOp) {
+        return verifyNonNegativeExpr(splatOp.getSrc(), assumptions);
+      })
+      .Case<triton::MakeRangeOp>([&](auto makeRangeOp) {
+        return makeRangeOp.getStart() >= 0 && makeRangeOp.getEnd() >= 0;
+      })
+      .Case<arith::ConstantIntOp>(
+          [&](auto constIntOp) { return constIntOp.value() >= 0; })
+      .Case<arith::ConstantOp>([&](arith::ConstantOp constOp) {
+        Value val = constOp.getResult();
+        DenseIntElementsAttr constVal;
+        if (matchPattern(val, m_Constant(&constVal)) && constVal.isSplat())
+          return constVal.getSplatValue<APInt>().isNonNegative();
+        return false;
+      })
+      .Case<triton::GetProgramIdOp>([&](auto pidOp) { return true; })
+      .Case<arith::MaxSIOp>([&](auto maxOp) {
+        bool nnLhs = verifyNonNegativeExpr(maxOp.getLhs(), assumptions);
+        bool nnRhs = verifyNonNegativeExpr(maxOp.getRhs(), assumptions);
+        return nnLhs || nnRhs;
+      })
+      .Case<arith::RemSIOp>([&](auto remsiOp) {
+        return verifyNonNegativeExpr(remsiOp.getLhs(), assumptions);
+      })
+      .Case<arith::TruncIOp, arith::ExtSIOp>([&](Operation *unaryOp) {
+        return verifyNonNegativeExpr(unaryOp->getOperand(0), assumptions);
+      })
+      .Case<arith::AddIOp, arith::MinSIOp, arith::MulIOp, arith::DivSIOp>(
+          [&](Operation *binOp) {
+            bool nnLhs =
+                verifyNonNegativeExpr(binOp->getOperand(0), assumptions);
+            bool nnRhs =
+                verifyNonNegativeExpr(binOp->getOperand(1), assumptions);
+            return nnLhs && nnRhs;
+          })
+      // Joined offsets from TTGIR `tl.where` / Python `if` (scf.if). Both arms
+      // must be non-negative - same soundness as requiring all phi
+      // predecessors.
+      .Case<arith::SelectOp>([&](arith::SelectOp selectOp) {
+        return verifyNonNegativeExpr(selectOp.getTrueValue(), assumptions) &&
+               verifyNonNegativeExpr(selectOp.getFalseValue(), assumptions);
+      })
+      .Case<scf::IfOp>([&](scf::IfOp ifOp) {
+        // Walk the result index of `expr` through then/else yields.
+        auto result = dyn_cast<OpResult>(expr);
+        if (!result)
+          return false;
+        unsigned resIdx = result.getResultNumber();
+        auto thenYield = ifOp.thenYield();
+        if (!thenYield || resIdx >= thenYield.getNumOperands())
+          return false;
+        if (!verifyNonNegativeExpr(thenYield.getOperand(resIdx), assumptions))
+          return false;
+        // If without else: only then region defines the result.
+        if (ifOp.getElseRegion().empty())
+          return true;
+        auto elseYield = ifOp.elseYield();
+        if (!elseYield || resIdx >= elseYield.getNumOperands())
+          return false;
+        return verifyNonNegativeExpr(elseYield.getOperand(resIdx), assumptions);
+      })
+      .Default([&](Operation *op) {
+        if (auto attr =
+                op->template getAttrOfType<mlir::BoolAttr>("non-negative")) {
+          if (attr.getValue())
+            return true;
+        }
+        return false;
+      });
+}
+
 bool isFuncArgWith32bitPtrRange(mlir::Value value) {
+  // WASP/WDRA capture kernel pointer args into ttg.warp_specialize partitions.
+  // Those partition block args do not carry tt.pointer_range; look through the
+  // capture list back to the original func arg.
+  value = resolveThroughWarpSpecializeCaptures(value);
+
   if (value.getDefiningOp())
     return false;
 
@@ -223,7 +405,7 @@ bool isFuncArgWith32bitPtrRange(mlir::Value value) {
 bool canUseBufferOps(Value ptr,
                      const DenseMap<Value, SetVector<Operation *>> &assumptions,
                      std::shared_ptr<DataFlowSolver> solver,
-                     bool analyzeSmallTensorOfst) {
+                     bool analyzeSmallTensorOfst, bool useRangeAnalysis) {
   // 1. Check if the pointer is uniform: i.e., if it comes from a uniform
   // pointer(splatted) and non-uniform offset addition.
   LDBG("Buffer op checks for: " << ptr);
@@ -247,14 +429,21 @@ bool canUseBufferOps(Value ptr,
     return false;
 
   // 3. Determine if buffer op conversion is safe via pointer_range attribute
-  // or range analysis.
+  // or an offset-range proof.
   bool isSafe = false;
   if (!analyzeSmallTensorOfst &&
       isFuncArgWith32bitPtrRange(maybeSplatOp.getSrc())) {
     LDBG("base-ptr has tt.pointer_range=32 attribute");
     isSafe = true;
-  } else {
+  } else if (useRangeAnalysis || ofstBit != 32) {
+    // A 64-bit offset is truncated to i32 before emission, so structural
+    // non-negativity alone cannot keep the buffer index in range; those still
+    // need the byte-range proof.
+    if (!solver)
+      return false;
     isSafe = isByteOffsetWithin4GB(addPtrOp, std::move(solver));
+  } else {
+    isSafe = verifyNonNegativeExpr(offset, assumptions);
   }
 
   // Note: seeem unnecessary to check this here. current reserve this feature and need remove in future ?
@@ -600,11 +789,12 @@ struct ConvertTritonAtomicCASOpToBufferAtomicCAS
       DenseMap<Value, SetVector<Operation *>> &assumptions,
       ModuleAxisInfoAnalysis &axisAnalysisPass,
       std::shared_ptr<DataFlowSolver> solver, bool analyzeSmallTensorOfst_,
-      bool emitBufferOpsOffsetAssert_)
+      bool useRangeAnalysis_, bool emitBufferOpsOffsetAssert_)
       : mlir::OpRewritePattern<triton::AtomicCASOp>(context),
         assumptions(assumptions), axisAnalysisPass(axisAnalysisPass),
         solver(std::move(solver)),
         analyzeSmallTensorOfst(analyzeSmallTensorOfst_),
+        useRangeAnalysis(useRangeAnalysis_),
         emitBufferOpsOffsetAssert(emitBufferOpsOffsetAssert_) {}
 
   mlir::LogicalResult
@@ -615,7 +805,8 @@ struct ConvertTritonAtomicCASOpToBufferAtomicCAS
     auto sem = op.getSem();
     auto scope = op.getScope();
 
-    if (!canUseBufferOps(ptr, assumptions, solver, analyzeSmallTensorOfst)) {
+    if (!canUseBufferOps(ptr, assumptions, solver, analyzeSmallTensorOfst,
+                       useRangeAnalysis)) {
       return rewriter.notifyMatchFailure(op, "canUseBufferOps check failed");
     }
 
@@ -690,6 +881,7 @@ private:
   ModuleAxisInfoAnalysis &axisAnalysisPass;
   std::shared_ptr<DataFlowSolver> solver;
   bool analyzeSmallTensorOfst;
+  bool useRangeAnalysis;
   bool emitBufferOpsOffsetAssert;
 };
 
@@ -703,11 +895,12 @@ struct ConvertTritonAtomicRMWOpToBufferAtomicRMW
       ModuleAxisInfoAnalysis &axisAnalysisPass,
       std::shared_ptr<DataFlowSolver> solver,
       const TargetFeatures &targetFeatures, bool analyzeSmallTensorOfst_,
-      bool emitBufferOpsOffsetAssert_)
+      bool useRangeAnalysis_, bool emitBufferOpsOffsetAssert_)
       : mlir::OpRewritePattern<triton::AtomicRMWOp>(context),
         assumptions(assumptions), axisAnalysisPass(axisAnalysisPass),
         solver(std::move(solver)), targetFeatures(targetFeatures),
         analyzeSmallTensorOfst(analyzeSmallTensorOfst_),
+        useRangeAnalysis(useRangeAnalysis_),
         emitBufferOpsOffsetAssert(emitBufferOpsOffsetAssert_) {}
 
   mlir::LogicalResult
@@ -721,7 +914,8 @@ struct ConvertTritonAtomicRMWOpToBufferAtomicRMW
 
     // In addition to the `canUserBufferOps` check, we should ensure that
     // 1. Perform the canUserBufferOps check
-    if (!canUseBufferOps(ptr, assumptions, solver, analyzeSmallTensorOfst)) {
+    if (!canUseBufferOps(ptr, assumptions, solver, analyzeSmallTensorOfst,
+                       useRangeAnalysis)) {
       return rewriter.notifyMatchFailure(op, "canUseBufferOps check failed");
     }
 
@@ -864,6 +1058,7 @@ private:
   std::shared_ptr<DataFlowSolver> solver;
   TargetFeatures targetFeatures;
   bool analyzeSmallTensorOfst;
+  bool useRangeAnalysis;
   bool emitBufferOpsOffsetAssert;
 };
 
@@ -878,12 +1073,15 @@ struct ConvertTritonLoadToBufferLoad : public mlir::OpRewritePattern<SourceOp> {
       DenseMap<Value, SetVector<Operation *>> &assumptions,
       ModuleAxisInfoAnalysis &axisAnalysisPass,
       std::shared_ptr<DataFlowSolver> solver, bool analyzeSmallTensorOfst_,
-      bool emitBufferOpsOffsetAssert_, bool bufferCacheSwizzleEnabled_)
+      bool useRangeAnalysis_, bool emitBufferOpsOffsetAssert_,
+      bool bufferCacheSwizzleEnabled_, bool archSupportsCacheSwizzle_)
       : mlir::OpRewritePattern<SourceOp>(context), assumptions(assumptions),
         axisAnalysisPass(axisAnalysisPass), solver(std::move(solver)),
         analyzeSmallTensorOfst(analyzeSmallTensorOfst_),
+        useRangeAnalysis(useRangeAnalysis_),
         emitBufferOpsOffsetAssert(emitBufferOpsOffsetAssert_),
-        bufferCacheSwizzleEnabled(bufferCacheSwizzleEnabled_) {}
+        bufferCacheSwizzleEnabled(bufferCacheSwizzleEnabled_),
+        archSupportsCacheSwizzle(archSupportsCacheSwizzle_) {}
 
   mlir::LogicalResult
   matchAndRewrite(SourceOp op, PatternRewriter &rewriter) const override {
@@ -895,7 +1093,8 @@ struct ConvertTritonLoadToBufferLoad : public mlir::OpRewritePattern<SourceOp> {
       return rewriter.notifyMatchFailure(op, "Failed to convert LoadOp");
     }
 
-    if (canUseBufferOps(ptr, assumptions, solver, analyzeSmallTensorOfst)) {
+    if (canUseBufferOps(ptr, assumptions, solver, analyzeSmallTensorOfst,
+                       useRangeAnalysis)) {
       auto addPtrOp = ptr.getDefiningOp<triton::AddPtrOp>();
       Value tensorPtr = addPtrOp.getPtr();
       Value tensorOffset =
@@ -912,10 +1111,17 @@ struct ConvertTritonLoadToBufferLoad : public mlir::OpRewritePattern<SourceOp> {
         getBlockStride(op->getLoc(), tensorOffset, rewriter), rewriter,
         op->getLoc(), op);
       if constexpr (std::is_same_v<SourceOp, triton::LoadOp>) {
-        auto ptrTensorTy = cast<RankedTensorType>(ptr.getType());
-        blockStride = resolveCacheSwizzleStride(
-            op->getLoc(), ptrTensorTy, tensorOffset, rewriter,
-            bufferCacheSwizzleEnabled);
+        // On targets where the buffer descriptor stride field is repurposed to
+        // carry the cache-swizzle config, only emit it when the swizzle
+        // heuristic produced a usable value; the real row pitch would be
+        // misinterpreted as a swizzle mode. Everywhere else the stride field
+        // keeps its upstream meaning, so preserve it.
+        if (archSupportsCacheSwizzle) {
+          auto ptrTensorTy = cast<RankedTensorType>(ptr.getType());
+          blockStride = resolveCacheSwizzleStride(
+              op->getLoc(), ptrTensorTy, tensorOffset, rewriter,
+              bufferCacheSwizzleEnabled);
+        }
       }
 
       if (emitBufferOpsOffsetAssert) {
@@ -982,8 +1188,10 @@ private:
   ModuleAxisInfoAnalysis &axisAnalysisPass;
   std::shared_ptr<DataFlowSolver> solver;
   bool analyzeSmallTensorOfst;
+  bool useRangeAnalysis;
   bool emitBufferOpsOffsetAssert;
   bool bufferCacheSwizzleEnabled;
+  bool archSupportsCacheSwizzle;
 };
 
 struct ConvertTritonStoreToBufferStore
@@ -995,11 +1203,13 @@ struct ConvertTritonStoreToBufferStore
       DenseMap<Value, SetVector<Operation *>> &assumptions,
       ModuleAxisInfoAnalysis &axisAnalysisPass,
       std::shared_ptr<DataFlowSolver> solver, bool analyzeSmallTensorOfst_,
-      bool emitBufferOpsOffsetAssert_, bool bufferCacheSwizzleEnabled_)
+      bool useRangeAnalysis_, bool emitBufferOpsOffsetAssert_,
+      bool bufferCacheSwizzleEnabled_)
       : mlir::OpRewritePattern<triton::StoreOp>(context),
         assumptions(assumptions), axisAnalysisPass(axisAnalysisPass),
         solver(std::move(solver)),
         analyzeSmallTensorOfst(analyzeSmallTensorOfst_),
+        useRangeAnalysis(useRangeAnalysis_),
         emitBufferOpsOffsetAssert(emitBufferOpsOffsetAssert_),
         bufferCacheSwizzleEnabled(bufferCacheSwizzleEnabled_) {}
 
@@ -1009,7 +1219,8 @@ struct ConvertTritonStoreToBufferStore
     LDBG("Try to convert: " << op);
     Value ptr = op.getPtr();
 
-    if (canUseBufferOps(ptr, assumptions, solver, analyzeSmallTensorOfst)) {
+    if (canUseBufferOps(ptr, assumptions, solver, analyzeSmallTensorOfst,
+                       useRangeAnalysis)) {
       auto addPtrOp = ptr.getDefiningOp<triton::AddPtrOp>();
       Value tensorPtr = addPtrOp.getPtr();
       Value tensorOffset =
@@ -1045,6 +1256,7 @@ private:
   ModuleAxisInfoAnalysis &axisAnalysisPass;
   std::shared_ptr<DataFlowSolver> solver;
   bool analyzeSmallTensorOfst;
+  bool useRangeAnalysis;
   bool emitBufferOpsOffsetAssert;
   bool bufferCacheSwizzleEnabled;
 };
@@ -1062,43 +1274,77 @@ struct TritonAMDGPUConvertToBufferOpsPass
     ModuleOp mod = getOperation();
     TargetFeatures targetFeatures{llvm::StringRef(gfxArch)};
 
-    // Collect assumptions in the function
+    // Collect assumptions in the function (cheap; used by the assume /
+    // non-negative fallback path)
     DenseMap<Value, SetVector<Operation *>> assumptions =
         AMD::TritonIntegerRangeAnalysis::collectAssumptions(getOperation());
     collectAssumptionsForFuncArgPtr(mod, assumptions);
-    std::shared_ptr<DataFlowSolver> solver = createDataFlowSolver();
 
-    AMD::TritonIntegerRangeAnalysis *rangeAnalysis =
-        solver->load<AMD::TritonIntegerRangeAnalysis>(
-            assumptions, &getAnalysis<DominanceInfo>());
-    AMD::initializeFuncOps(mod, rangeAnalysis);
-    if (failed(solver->initializeAndRun(getOperation())))
-      return signalPassFailure();
+    // The data-flow solver is only needed for the byte-range proof: either
+    // RangeAnalysis was requested, or the module still has 64-bit offsets that
+    // are truncated to i32 before emission.
+    bool needsRangeAnalysis = this->useRangeAnalysis;
+    if (!needsRangeAnalysis) {
+      mod.walk([&](triton::AddPtrOp addPtrOp) {
+        auto offTy =
+            dyn_cast<RankedTensorType>(addPtrOp.getOffset().getType());
+        if (offTy && offTy.getElementTypeBitWidth() == 64)
+          needsRangeAnalysis = true;
+      });
+    }
+
+    std::shared_ptr<DataFlowSolver> solver;
+    if (needsRangeAnalysis) {
+      solver = createDataFlowSolver();
+      AMD::TritonIntegerRangeAnalysis *rangeAnalysis =
+          solver->load<AMD::TritonIntegerRangeAnalysis>(
+              assumptions, &getAnalysis<DominanceInfo>());
+      AMD::initializeFuncOps(mod, rangeAnalysis);
+      if (failed(solver->initializeAndRun(getOperation())))
+        return signalPassFailure();
+    }
 
     AMD::ModuleAxisInfoAnalysis axisInfoAnalysis(mod);
+    // Resolve the target arch: the explicit pass option wins, otherwise fall
+    // back to the `ttg.target` module attribute. 3.6 did the same via
+    // getAMDArch(mod); without the fallback the cache-swizzle heuristics are
+    // dead for any caller that only sets the module attribute (e.g. lit tests).
+    std::optional<llvm::StringRef> moduleArch = getAMDArch(mod);
+    llvm::StringRef resolvedArch =
+        !gfxArch.empty() ? llvm::StringRef(gfxArch)
+                         : (moduleArch ? *moduleArch : llvm::StringRef());
+    const bool archSupportsCacheSwizzle =
+        AMD::supportsBufferCacheSwizzle(resolvedArch);
     const bool bufferCacheSwizzleEnabled =
-        this->bufferCacheSwizzle &&
-        AMD::supportsBufferCacheSwizzle(llvm::StringRef(gfxArch));
-    patterns.add<ConvertTritonLoadToBufferLoad<tt::LoadOp>,
-                 ConvertTritonStoreToBufferStore>(
+        this->bufferCacheSwizzle && archSupportsCacheSwizzle;
+    patterns.add<ConvertTritonLoadToBufferLoad<tt::LoadOp>>(
         context, assumptions, axisInfoAnalysis, solver,
-        this->analyzeSmallTensorOfst, this->emitBufferOpsOffsetAssert,
-        bufferCacheSwizzleEnabled);
+        this->analyzeSmallTensorOfst, this->useRangeAnalysis,
+        this->emitBufferOpsOffsetAssert, bufferCacheSwizzleEnabled,
+        archSupportsCacheSwizzle);
+    patterns.add<ConvertTritonStoreToBufferStore>(
+        context, assumptions, axisInfoAnalysis, solver,
+        this->analyzeSmallTensorOfst, this->useRangeAnalysis,
+        this->emitBufferOpsOffsetAssert, bufferCacheSwizzleEnabled);
     if (targetFeatures.supportsBufferLoadToLocal()) {
       patterns
           .add<ConvertTritonLoadToBufferLoad<ttg::AsyncCopyGlobalToLocalOp>>(
               context, assumptions, axisInfoAnalysis, solver,
-              this->analyzeSmallTensorOfst, this->emitBufferOpsOffsetAssert,
-              /*bufferCacheSwizzleEnabled=*/false);
+              this->analyzeSmallTensorOfst, this->useRangeAnalysis,
+              this->emitBufferOpsOffsetAssert,
+              /*bufferCacheSwizzleEnabled=*/false,
+              /*archSupportsCacheSwizzle=*/false);
     }
 
     if (this->allowBufferAtomics && targetFeatures.supportsBufferAtomicRMW())
       patterns.add<ConvertTritonAtomicRMWOpToBufferAtomicRMW>(
           context, assumptions, axisInfoAnalysis, solver, targetFeatures,
-          this->analyzeSmallTensorOfst, this->emitBufferOpsOffsetAssert);
+          this->analyzeSmallTensorOfst, this->useRangeAnalysis,
+          this->emitBufferOpsOffsetAssert);
     patterns.add<ConvertTritonAtomicCASOpToBufferAtomicCAS>(
         context, assumptions, axisInfoAnalysis, solver,
-        this->analyzeSmallTensorOfst, this->emitBufferOpsOffsetAssert);
+        this->analyzeSmallTensorOfst, this->useRangeAnalysis,
+        this->emitBufferOpsOffsetAssert);
 
     if (applyPatternsGreedily(mod, std::move(patterns)).failed())
       signalPassFailure();
