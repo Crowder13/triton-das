@@ -625,6 +625,11 @@ public:
   void runOnOperation() override {
     MLIRContext *context = &getContext();
     ModuleOp mod = getOperation();
+    if (mod->hasAttr(HCU::kWaspPartitionWarpsAttrName) &&
+        !HCU::getWaspTopologyFromModule(mod)) {
+      mod.emitError("invalid hcu.wasp_partition_warps attribute");
+      return signalPassFailure();
+    }
     auto arch = getAMDArch(mod);
     assert(arch.has_value() && "expected arch");
     auto features = mlir::triton::HCU::deduceHCUISAFeature(*arch);
@@ -632,7 +637,30 @@ public:
     mlir::RewritePatternSet patterns(context);
     patterns.add<MlsEncodingInsertion, MlsStoreEncodingInsertion>(
         context, mlsVersion);
-    if (mlir::applyPatternsGreedily(mod, std::move(patterns)).failed())
+    if (mlir::applyPatternsGreedily(mod, std::move(patterns)).failed()) {
+      signalPassFailure();
+      return;
+    }
+
+    bool invalid16BitMatrixStore = false;
+    mod.walk([&](triton::MatrixStoreOp storeOp) {
+      if (storeOp->hasAttr(
+              triton::amdgpu::MlsStoreEncodingAttr::getMnemonic()))
+        return;
+      auto valueType = dyn_cast<RankedTensorType>(storeOp.getValue().getType());
+      if (!valueType ||
+          !(valueType.getElementType().isF16() ||
+            valueType.getElementType().isBF16()) ||
+          !requiresBInterleave2(storeOp) ||
+          hasInterleavableBOperand(storeOp))
+        return;
+      storeOp.emitError()
+          << "FP16/BF16 matrix_store from MMAC layout 3 requires a B operand "
+             "supporting N-direction Interleave2 (N-major, or FP16/BF16 K-major "
+             "with 64x64 MLS tiles); use tt.store for unsupported layouts";
+      invalid16BitMatrixStore = true;
+    });
+    if (invalid16BitMatrixStore)
       signalPassFailure();
   }
 };

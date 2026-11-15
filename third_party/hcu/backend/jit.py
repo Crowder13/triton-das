@@ -46,13 +46,24 @@ def get_string_hash(s):
     return hashlib.sha256(s.encode("utf-8")).hexdigest()
 
 
+def get_dict_hash(kwargs):
+    s = "|"
+    for k, v in sorted(kwargs.items()):
+        s += f"{k}={v}|"
+    return get_string_hash(s)
+
+
 def get_saved_kernel_cache_hash(fn):
     device_key = get_gpu_label()
     runtime_key = get_runtime_label()
     triton_key = get_triton_label()
     code_key = get_weak_fn_hash(fn)
     env_vars = get_cache_invalidating_env_vars()
-    key = f"{triton_key}-{code_key}-{runtime_key}-{device_key}-{str(sorted(env_vars.items()))}"
+    # The weak fn hash only covers the source, so kernels that differ only in
+    # their jit() options (do_not_specialize / debug / noinline / ...) would
+    # otherwise share one saved-kernel file and reuse each other's kernels.
+    params_key = get_dict_hash(fn._init_kwargs)
+    key = f"{triton_key}-{code_key}-{runtime_key}-{device_key}-{str(sorted(env_vars.items()))}-{params_key}"
     return get_string_hash(key)[:12]
 
 
@@ -263,6 +274,17 @@ class FastJITFunction(_JITFunction):
                         do_not_specialize_on_alignment=do_not_specialize_on_alignment, debug=debug,
                         noinline=noinline, repr=repr, launch_metadata=launch_metadata)
         self.key = key
+        # Keep the jit() options that change code generation so they can enter
+        # the saved-kernel cache key (see get_saved_kernel_cache_hash).
+        self._init_kwargs = dict(
+            version=version,
+            do_not_specialize=do_not_specialize,
+            do_not_specialize_on_alignment=do_not_specialize_on_alignment,
+            debug=debug,
+            noinline=noinline,
+            repr=repr,
+            launch_metadata=launch_metadata,
+        )
         cache_hash = get_saved_kernel_cache_hash(self)
         self.saved_cache_key = f"{fn.__name__}-{cache_hash}"[:245] # under 255 char limits
 

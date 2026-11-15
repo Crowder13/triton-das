@@ -61,6 +61,12 @@ def get_cdna_version():
         return -1
 
 
+def get_mmac_layout():
+    if _get_arch() in ("gfx928", "gfx936", "gfx938", "gfx92a", "gfx946", "gfx948"):
+        return gl.amd.MmacLayout.LIT
+    return None
+
+
 def get_occupancy():
     return 2
 
@@ -151,6 +157,7 @@ def paged_attention_decode_v2_gluon_large_block_dot_kernel(
     VALUE_TRANSPOSED: gl.constexpr,  # [num_blocks, num_kv_heads, kv_block_size // x, head_size, x]
     IS_CAUSAL: gl.constexpr,
     CDNA_VERSION: gl.constexpr,
+    MMAC_LAYOUT: gl.constexpr = None,
 ):
     """
     Gluon-based paged attention decode kernel with FP8 support for large blocks.
@@ -275,6 +282,7 @@ def paged_attention_decode_v2_gluon_large_block_dot_kernel(
         version=CDNA_VERSION,
         instr_shape=QK_PV_MFMA_INSTR_SHAPE,
         transposed=True,
+        mmac_layout=MMAC_LAYOUT,
         warps_per_cta=[1, 4],
     )
     qk_lhs_layout: gl.constexpr = gl.DotOperandLayout(
@@ -361,6 +369,7 @@ def paged_attention_decode_v2_gluon_large_block_dot_kernel(
         version=CDNA_VERSION,
         instr_shape=QK_PV_MFMA_INSTR_SHAPE,
         transposed=True,
+        mmac_layout=MMAC_LAYOUT,
         warps_per_cta=[1, 4],
     )
     pv_lhs_layout: gl.constexpr = gl.DotOperandLayout(
@@ -862,6 +871,7 @@ def paged_attention_decode_sliding_window(
     FP8_MAX_VALUE: gl.constexpr,
     SLIDING_WINDOW: gl.constexpr = 0,
     CDNA_VERSION: gl.constexpr = 3,
+    MMAC_LAYOUT: gl.constexpr = None,
     ONE_SHOT: gl.constexpr = False,
 ):
     """
@@ -997,6 +1007,7 @@ def paged_attention_decode_sliding_window(
         version=CDNA_VERSION,
         instr_shape=QK_PV_MFMA_INSTR_SHAPE,
         transposed=True,
+        mmac_layout=MMAC_LAYOUT,
         warps_per_cta=[1, 4],
     )
     qk_lhs_operand_layout: gl.constexpr = gl.DotOperandLayout(
@@ -1111,6 +1122,7 @@ def paged_attention_decode_sliding_window(
         version=CDNA_VERSION,
         instr_shape=QK_PV_MFMA_INSTR_SHAPE,
         transposed=True,
+        mmac_layout=MMAC_LAYOUT,
         warps_per_cta=[1, 4],
     )
     pv_lhs_operand_layout: gl.constexpr = gl.DotOperandLayout(
@@ -1746,6 +1758,7 @@ def paged_attention_decode_v2_gluon_dot_kernel(
     VALUE_TRANSPOSED: gl.constexpr,  # [num_blocks, num_kv_heads, kv_block_size // x, head_size, x]
     IS_CAUSAL: gl.constexpr,
     CDNA_VERSION: gl.constexpr = 3,
+    MMAC_LAYOUT: gl.constexpr = None,
 ):
     """
     Paged Attention Decode Kernel with FP8/BF16 support for AMD GPUs.
@@ -1890,6 +1903,7 @@ def paged_attention_decode_v2_gluon_dot_kernel(
         version=CDNA_VERSION,
         instr_shape=QK_PV_MFMA_INSTR_SHAPE,
         transposed=True,
+        mmac_layout=MMAC_LAYOUT,
         warps_per_cta=[1, 4],
     )
     qk_lhs_operand_layout: gl.constexpr = gl.DotOperandLayout(
@@ -2004,6 +2018,7 @@ def paged_attention_decode_v2_gluon_dot_kernel(
         version=CDNA_VERSION,
         instr_shape=QK_PV_MFMA_INSTR_SHAPE,
         transposed=True,
+        mmac_layout=MMAC_LAYOUT,
         warps_per_cta=[1, 4],
     )
     pv_lhs_operand_layout: gl.constexpr = gl.DotOperandLayout(
@@ -3089,6 +3104,7 @@ def _paged_attention_decode_v2_with_dot_kernel_reshape_wrapper(
                 FP8_MAX_VALUE=FP8_MAX_VALUE,
                 SLIDING_WINDOW=SLIDING_WINDOW,
                 CDNA_VERSION=CDNA_VERSION,
+                MMAC_LAYOUT=get_mmac_layout(),
                 ONE_SHOT=num_splits <= 1,
                 waves_per_eu=waves_per_eu,
                 num_stages=1,
@@ -3154,6 +3170,7 @@ def _paged_attention_decode_v2_with_dot_kernel_reshape_wrapper(
         VALUE_TRANSPOSED=VALUE_TRANSPOSED,
         IS_CAUSAL=IS_CAUSAL,
         CDNA_VERSION=CDNA_VERSION,
+        MMAC_LAYOUT=get_mmac_layout(),
         waves_per_eu=waves_per_eu,
         num_stages=1,
     )

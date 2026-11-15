@@ -186,7 +186,16 @@ def configure_partitions(mod, metadata, options):
     if not metadata["wasp_wdra"]:
         return
     explicit = _has_attr(mod, "hcu.wasp_explicit_partitions")
-    source_regs = _explicit_partition_regs(mod) if explicit else None
+    source_regs = None
+    if explicit:
+        # OptimizePartitionWarps rewrites requestedRegisters with its own quota
+        # estimate, so the source declaration only survives up to that pass.
+        # configure_wasp already validated the raw declaration during make_ttgir
+        # and recorded it; reuse it instead of comparing against the estimate.
+        if metadata.get("wasp_partition_regs_source") == "warp_specialize":
+            source_regs = tuple(metadata["wasp_partition_regs_requested"])
+        else:
+            source_regs = _explicit_partition_regs(mod)
     _configure_partition_regs(mod, metadata, options, source_regs)
 
 

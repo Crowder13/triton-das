@@ -1461,15 +1461,22 @@ static void mapOpIdentity(Operation *op, IRMapping &mappings,
   }
 }
 
-static Attribute getProducerSlicedEncoding(MemDescType type,
-                                           ArrayRef<int64_t> shape,
-                                           Operation *op) {
+// A BufferLds tile is a complete physical placement contract: its encoding
+// fixes the exact row/byte geometry that the producer waves fill in one LDS
+// tile. A producer partition therefore cannot keep the original encoding and
+// simply shrink the view (that would describe a partial backing tile); the
+// private tile geometry and the encoding both have to come from that
+// producer's own copy configuration. Returns the unchanged type when this
+// producer fills the whole tile, and failure when no configuration describes
+// the view so the caller can leave the (valid) full tile alone.
+static FailureOr<MemDescType> getProducerSlicedBufferLdsType(MemDescType type,
+                                                             Operation *op) {
   auto encoding = dyn_cast<HCUBufferLdsSharedEncodingAttr>(type.getEncoding());
   if (!encoding)
-    return type.getEncoding();
+    return failure();
   auto topology = hcuMls::getWaspTopologyFromModule(op);
   if (!topology || !topology->producerSliced())
-    return type.getEncoding();
+    return failure();
 
   auto configAttr = op->getAttrOfType<DenseI32ArrayAttr>(
       hcuMls::kBufferLdsProducerConfigAttrName);
@@ -1478,30 +1485,69 @@ static Attribute getProducerSlicedEncoding(MemDescType type,
   auto config = hcuMls::decodeBufferLdsConfig(configAttr);
   if (!config || !target || !target.getValue().starts_with("hip:")) {
     op->emitError("missing or invalid BufferLds producer configuration");
-    return type.getEncoding();
+    return failure();
   }
   StringRef arch = target.getValue().drop_front(4);
   auto profile = hcuMls::getBufferLdsTargetProfile(
       std::string_view(arch.data(), arch.size()));
   if (!profile) {
     op->emitError("missing BufferLds target profile for producer slice");
-    return type.getEncoding();
+    return failure();
   }
 
+  unsigned elementBytes = encoding.getElementBytes();
   unsigned contiguousDim = encoding.getContiguousDim();
-  auto tileShape = shape.take_back(2);
-  uint64_t actualRows = tileShape[1 - contiguousDim];
-  uint64_t actualRowBytes =
-      tileShape[contiguousDim] * encoding.getElementBytes();
-  if (config->rows != actualRows || config->rowBytes != actualRowBytes ||
+  if (config->rowBytes % elementBytes) {
+    op->emitError("BufferLds producer row bytes are not element aligned");
+    return failure();
+  }
+  uint64_t producerRows = config->rows;
+  uint64_t producerColumns = config->rowBytes / elementBytes;
+  auto shape = llvm::to_vector(type.getShape());
+  if (shape.size() < 2) {
+    op->emitError("BufferLds producer slice requires a rank-2 tile");
+    return failure();
+  }
+  uint64_t fullRows = shape[shape.size() - 2 + (1 - contiguousDim)];
+  uint64_t fullColumns = shape[shape.size() - 2 + contiguousDim];
+  if (!producerRows || !producerColumns || fullRows % producerRows ||
+      fullColumns % producerColumns ||
       config->waves != topology->getPartitionWarps(0) ||
       !hcuMls::isBufferLdsConfigEncodable(*config, *profile)) {
-    op->emitError(
-        "preselected BufferLds configuration does not match producer slice");
-    return type.getEncoding();
+    op->emitError() << "preselected BufferLds configuration does not match "
+                       "producer slice: tile "
+                    << fullRows << "x" << fullColumns * elementBytes
+                    << " bytes versus config rows=" << config->rows
+                    << " rowBytes=" << config->rowBytes
+                    << " waves=" << config->waves << " producer waves="
+                    << topology->getPartitionWarps(0);
+    return failure();
   }
-  return hcuMls::bufferLdsSharedEncoding(
-      type.getContext(), *config, encoding.getElementBytes(), contiguousDim);
+  if (producerRows == fullRows && producerColumns == fullColumns &&
+      config->waves == encoding.getWaves() &&
+      config->copyBytesPerLane == encoding.getCopyBytesPerLane() &&
+      config->rowsPerChunk == encoding.getRowsPerChunk() &&
+      config->wrapCount == encoding.getWrapCount() &&
+      config->wrapStepBytes == encoding.getWrapStepBytes() &&
+      (config->wavesPerRowGroup ? config->wavesPerRowGroup : config->waves) ==
+          (encoding.getWavesPerRowGroup() ? encoding.getWavesPerRowGroup()
+                                          : encoding.getWaves()))
+    return type;
+  shape[shape.size() - 2 + (1 - contiguousDim)] = producerRows;
+  shape[shape.size() - 2 + contiguousDim] = producerColumns;
+  auto allocShape = llvm::to_vector(type.getAllocShape());
+  if (allocShape.size() >= 2) {
+    allocShape[allocShape.size() - 2 + (1 - contiguousDim)] = producerRows;
+    allocShape[allocShape.size() - 2 + contiguousDim] = producerColumns;
+  }
+  auto slicedEncoding = hcuMls::bufferLdsSharedEncoding(
+      type.getContext(), *config, elementBytes, contiguousDim);
+  return allocShape.empty()
+             ? MemDescType::get(shape, type.getElementType(), slicedEncoding,
+                                type.getMemorySpace(), type.getMutableMemory())
+             : MemDescType::get(shape, type.getElementType(), slicedEncoding,
+                                type.getMemorySpace(), type.getMutableMemory(),
+                                allocShape);
 }
 
 static Operation *sliceOp(Operation *op, int offset, IRMapping &mappings,
@@ -1608,15 +1654,10 @@ static Operation *sliceOp(Operation *op, int offset, IRMapping &mappings,
       if (!needRetype && partitionScheme.producerSliced) {
         if (auto oldType = dyn_cast<MemDescType>(v.getType())) {
           if (isa<HCUBufferLdsSharedEncodingAttr>(oldType.getEncoding())) {
-            auto currentType = cast<MemDescType>(newV.getType());
-            SmallVector<int64_t> allocShape(currentType.getAllocShape().begin(),
-                                            currentType.getAllocShape().end());
-            Attribute encoding =
-                getProducerSlicedEncoding(oldType, allocShape, op);
-            newV.setType(MemDescType::get(
-                currentType.getShape(), currentType.getElementType(), encoding,
-                currentType.getMemorySpace(), currentType.getMutableMemory(),
-                allocShape));
+            FailureOr<MemDescType> slicedType =
+                getProducerSlicedBufferLdsType(oldType, op);
+            if (succeeded(slicedType))
+              newV.setType(*slicedType);
           }
         }
       }
@@ -1683,8 +1724,46 @@ static Operation *sliceOp(Operation *op, int offset, IRMapping &mappings,
         !isa<HCUMlsSharedEncodingAttr>(
             cast<MemDescType>(allocOp.getType()).getEncoding())) {
       auto partAttr = op->getAttr("ttg.partition");
+      auto identity = [&]() {
+        mappings.map(op, op);
+        reverseMappings.map(op, op);
+        for (Value value : op->getResults()) {
+          mappings.map(value, value);
+          reverseMappings.map(value, value);
+        }
+        return op;
+      };
+      // A BufferLds tile is a complete physical placement contract: every
+      // producer owns a private tile whose geometry and encoding come from its
+      // own copy configuration. Derive that type once and share it between the
+      // in-place producer and the clones. Other swizzled allocs keep the
+      // generic whole-tile partition below.
+      auto memTy = cast<MemDescType>(allocOp.getType());
+      if (isa<HCUBufferLdsSharedEncodingAttr>(memTy.getEncoding())) {
+        FailureOr<MemDescType> slicedType =
+            getProducerSlicedBufferLdsType(memTy, op);
+        if (failed(slicedType))
+          return identity();
+        if (offset == 0) {
+          op->getResult(0).setType(*slicedType);
+          hcu::setAsyncTaskIds(op, sliceTaskIds);
+          if (partAttr)
+            op->setAttr("ttg.partition", partAttr);
+          return identity();
+        }
+        builder.setInsertionPoint(op);
+        newOp = builder.clone(*op);
+        newOp->getResult(0).setType(*slicedType);
+        hcu::setAsyncTaskIds(newOp, sliceTaskIds);
+        if (partAttr)
+          newOp->setAttr("ttg.partition", partAttr);
+        mappings.map(op, newOp);
+        reverseMappings.map(newOp, op);
+        mappings.map(op->getResult(0), newOp->getResult(0));
+        reverseMappings.map(newOp->getResult(0), op->getResult(0));
+        return newOp;
+      }
       if (dim != DataPartitionScheme::noOpPartitionDim && offset == 0) {
-        auto memTy = allocOp.getType();
         SmallVector<int64_t> shape(memTy.getShape().begin(),
                                    memTy.getShape().end());
         assert(dim < shape.size() && "swizzled alloc partition dim OOB");
@@ -1702,17 +1781,11 @@ static Operation *sliceOp(Operation *op, int offset, IRMapping &mappings,
                                     shape, memTy.getElementType(),
                                     memTy.getEncoding(), memTy.getMemorySpace(),
                                     memTy.getMutableMemory(), allocShape);
-        allocOp.getResult().setType(slicedType);
+        op->getResult(0).setType(slicedType);
         hcu::setAsyncTaskIds(op, sliceTaskIds);
         if (partAttr)
           op->setAttr("ttg.partition", partAttr);
-        mappings.map(op, op);
-        reverseMappings.map(op, op);
-        for (Value value : op->getResults()) {
-          mappings.map(value, value);
-          reverseMappings.map(value, value);
-        }
-        return op;
+        return identity();
       }
       if (dim != DataPartitionScheme::noOpPartitionDim && offset > 0) {
         builder.setInsertionPoint(op);
@@ -1726,13 +1799,7 @@ static Operation *sliceOp(Operation *op, int offset, IRMapping &mappings,
         reverseMappings.map(newOp->getResult(0), op->getResult(0));
         return newOp;
       }
-      mappings.map(op, op);
-      reverseMappings.map(op, op);
-      for (Value value : op->getResults()) {
-        mappings.map(value, value);
-        reverseMappings.map(value, value);
-      }
-      return op;
+      return identity();
     }
     if (!allocOp.getSrc() && partitionScheme.producerSliced &&
         isa<HCUMlsSharedEncodingAttr>(

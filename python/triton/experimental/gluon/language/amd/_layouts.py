@@ -22,6 +22,9 @@ class MmacLayout(IntEnum):
     LIT_LTS = 4
 
 
+_HCU_ARCHS = frozenset({"gfx928", "gfx936", "gfx938", "gfx92a", "gfx946", "gfx948"})
+
+
 @dataclass(frozen=True)
 class AMDMFMALayout(DistributedLayout):
     """
@@ -37,6 +40,8 @@ class AMDMFMALayout(DistributedLayout):
         tiles_per_warp (Optional[List[int]]): The tile layout within a warp.
             Defaults to a unit tile layout, i.e., a single tile on all dimensions.
         cga_layout (Optional[List[List[int]]]): Bases describing CTA tiling.
+        mmac_layout (Optional[MmacLayout]): Required hardware mode for HCU
+            targets, matching the explicit-mode API in Triton 3.6.
 
     Current supported versions:
 
@@ -91,6 +96,9 @@ class AMDMFMALayout(DistributedLayout):
         mode = _unwrap_if_constexpr(self.mmac_layout)
         if isinstance(mode, bool):
             raise TypeError("mmac_layout requires a MmacLayout mode, not a boolean")
+        if mode is not None:
+            # An explicit HCU mode completely describes the hardware layout.
+            super().__setattr__("transposed", False)
         super().__setattr__("mmac_layout", None if mode is None else MmacLayout(mode))
 
         if self.element_bitwidth is None:
@@ -101,8 +109,6 @@ class AMDMFMALayout(DistributedLayout):
         self.verify()
 
     def _to_ir(self, builder):
-        # HCU: Arch-based mapping (isTransposed + mmacLayout) is done in C++ get_amd_mfma_layout.
-        # An explicit mmac_layout selects the hardware mode directly, matching Triton 3.6.
         arch_name = getattr(builder.options, "arch", "")
         if self.mmac_layout is not None:
             return builder.get_hcu_mmac_layout(
@@ -115,6 +121,8 @@ class AMDMFMALayout(DistributedLayout):
                 self.element_bitwidth,
                 arch_name,
             )
+        if arch_name in _HCU_ARCHS:
+            raise TypeError("HCU AMDMFMALayout requires an explicit mmac_layout")
         return builder.get_amd_mfma_layout(
             self.version,
             self.warps_per_cta,
@@ -134,7 +142,8 @@ class AMDMFMALayout(DistributedLayout):
             return "_".join(map(str, x))
 
         cga_layout = stringify(["~".join(map(str, vec)) for vec in self.cga_layout] if self.cga_layout else None)
-        return f"MFMA_{self.version}_{stringify(self.instr_shape)}_{self.transposed}_{stringify(self.warps_per_cta)}_{self.element_bitwidth}_{stringify(self.tiles_per_warp)}_{cga_layout}_MFMA"
+        mode = self.transposed if self.mmac_layout is None else int(self.mmac_layout)
+        return f"MFMA_{self.version}_{stringify(self.instr_shape)}_{mode}_{stringify(self.warps_per_cta)}_{self.element_bitwidth}_{stringify(self.tiles_per_warp)}_{cga_layout}_MFMA"
 
     def verify(self):
         assert self.version >= 1 and self.version <= 4, "version must be in the [1, 4] range"

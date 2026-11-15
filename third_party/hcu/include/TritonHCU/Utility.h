@@ -4,6 +4,7 @@
 #include "mlir/Support/LogicalResult.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Attributes.h"
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/StringRef.h"
 
 #include <utility>
@@ -12,8 +13,15 @@ namespace mlir::triton::HCU {
 
 gpu::MmacLayout getMmacLayoutDefault(llvm::StringRef archGen);
 
-gpu::MmacLayout
-getMfmaMappedMmacLayout(bool logicalIsTransposed, bool supportMmacLayout);
+// Resolves the MmacLayout recorded in the mfma encoding attribute created by
+// the accelerate-matmul pass. `forcedOrDefault` is the --mmac-layout-force
+// mode; the MFMA value is a sentinel meaning "not forced", in which case the
+// default mapping is used. The result is clamped to a physically realizable
+// mode for the given instruction shape (see the implementation).
+gpu::MmacLayout resolveMmacLayout(gpu::MmacLayout forcedOrDefault,
+                                  bool logicalIsTransposed,
+                                  bool supportMmacLayout,
+                                  llvm::ArrayRef<unsigned> instrShape);
 
 FailureOr<std::pair<DotOpInterface, unsigned>>
 getDotOpIdxFromMatrixLoad(triton::MatrixLoadOp matrixOp);

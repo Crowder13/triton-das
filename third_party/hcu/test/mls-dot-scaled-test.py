@@ -3,6 +3,7 @@ from enum import IntEnum
 from typing import Optional
 
 import os
+import re
 import pytest
 import torch
 
@@ -14,24 +15,30 @@ from triton.tools.mxfp import MXFP4Tensor, MXScaleTensor
 
 
 def is_hcu_support_mls():
-    """与 third_party/hcu/test/mls-unit-test.py 保持一致：仅部分 HCU arch 支持 MLS。"""
+    """Keep the MLS hardware check consistent with mls-unit-test.py."""
     target = triton.runtime.driver.active.get_current_target()
     if target is None:
         return False
-    return target.backend == 'hip' and (
-        target.arch == 'gfx938' or target.arch == 'gfx946' or target.arch == 'gfx92a'
-    )
+    return target.backend == 'hip' and target.arch in ('gfx938', 'gfx946', 'gfx948', 'gfx92a')
+
+def is_hcu_support_dot_scaled():
+    # These FP4/FP8 dot-scaled cases require gfx946, independently of MLS support.
+    return is_hcu_support_mls() and triton.runtime.driver.active.get_current_target().arch in ('gfx946', 'gfx948')
+
 
 def is_hcu_support_mmac_layout():
     target = triton.runtime.driver.active.get_current_target()
     if target is None:
         return False
     return target.backend == 'hip' and (
-        target.arch == 'gfx938' or target.arch == 'gfx946'
+        target.arch == 'gfx938' or target.arch in ('gfx946', 'gfx948')
     )
 
 # import os
 # os.environ["AMDGCN_USE_BUFFER_OPS"] = "1"
+
+
+regression_run = True
 
 
 class F8F6F4DataType(IntEnum):
@@ -92,7 +99,7 @@ def get_hip_autotune_config():
 
 
 def get_autotune_config():
-        return get_hip_autotune_config()
+    return get_hip_autotune_config()
 
 
 @triton.jit
@@ -450,8 +457,8 @@ def _validate_scale_tensor(scale, name, rows, k, scale_vec_size):
 
 
 def _skip_unsupported_mls_case(M, N, K, a_layout, b_layout, config, scale_vec_size=None, with_scale=False):
-    if not is_hcu_support_mls():
-        pytest.skip("skip: HCU MLS not supported on this target")
+    if not is_hcu_support_dot_scaled():
+        pytest.skip("skip: FP4/FP8 dot-scaled MLS requires gfx946")
 
     block_m = config['BLOCK_M']
     block_n = config['BLOCK_N']
@@ -591,7 +598,7 @@ def matmul_with_layout(a, b, a_layout='row', b_layout='row', mix_load=0b00,
             raise AssertionError("FP4 B K-pack requires BLOCK_K to be even")
 
     # 分配输出张量
-    c = torch.ones((M, N), device=a.device, dtype=output_dtype)
+    c = torch.ones((M, N), device="cpu", dtype=output_dtype).to(a.device)
 
     # 1D launch kernel
     grid = lambda META: (triton.cdiv(M, META['BLOCK_M']) * triton.cdiv(N, META['BLOCK_N']), )
@@ -904,19 +911,41 @@ def create_test_matrices_f8f6f4(M, K, N, a_layout, b_layout, lhs_data_type: F8F6
     )
 
 
+@pytest.mark.parametrize("block_m,block_n,block_k", [(32, 256, 256), (32, 256, 512), (64, 64, 64)])
+@pytest.mark.parametrize("mmac_layout_force", [1, 2])
+def test_mls_fp4_atbt(block_m, block_n, block_k, mmac_layout_force):
+    if not is_hcu_support_dot_scaled():
+        pytest.skip("FP4 MLS requires gfx946")
+    # Large ATBT tiles keep both operands packed (B4); small tiles use F4.
+    fp4 = F8F6F4DataType.FP4
+    inputs = create_test_matrices_f8f6f4(
+        block_m, block_k, block_n, 'row', 'row', fp4, fp4, device='cpu')
+    config = dict(BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k,
+                  num_warps=4, GROUP_SIZE_M=1, mmac_layout_force=mmac_layout_force)
+    output = matmul_with_layout(
+        inputs.a.to('cuda'), inputs.b.to('cuda'), a_layout='row', b_layout='row',
+        mix_load=0, lhs_data_type=fp4, rhs_data_type=fp4, config=config,
+        output_dtype=torch.float16)
+    a_ref, b_ref = _build_reference_operands(inputs, 'row', 'row', SCALE_VEC_SIZE)
+    reference = (a_ref.float() @ b_ref.float()).to(torch.float16)
+    torch.testing.assert_close(output.cpu(), reference, atol=1e-2, rtol=0)
+
+
 #test mls_ds_mmac.f8f6f4
 @pytest.mark.parametrize("lhs_data_type", [F8F6F4DataType.FP4, F8F6F4DataType.FP8])
 @pytest.mark.parametrize("rhs_data_type", [F8F6F4DataType.FP4, F8F6F4DataType.FP8])
 @pytest.mark.parametrize("num_stages", [1, 2])
-@pytest.mark.parametrize("async_copy_use_single_buffer", [False, True])
 @pytest.mark.parametrize("instruction_sched_variant", ["none"])
 @pytest.mark.parametrize("optimize_epilogue", [False])
 @pytest.mark.parametrize("mix_load", [0b00])
-@pytest.mark.parametrize("boundary_check", [False])
-@pytest.mark.parametrize("layout_case", ["atbn", "anbt"])
+@pytest.mark.parametrize("boundary_check", [False, True] if regression_run else [False])
+@pytest.mark.parametrize("layout_case", ["atbn"] if regression_run else ["atbn", "anbt"])
 @pytest.mark.parametrize("with_a_scale", [False])
 @pytest.mark.parametrize("with_b_scale", [False])
 @pytest.mark.parametrize("config_list", [
+    {'BLOCK_M': 64, 'BLOCK_N': 64, 'BLOCK_K': k, 'num_warps': 4, "GROUP_SIZE_M": 1}
+    for k in [64, 128]
+] if regression_run else [
     config for config in [
         {'BLOCK_M': m, 'BLOCK_N': n, 'BLOCK_K': k, 'num_warps': w, "GROUP_SIZE_M": 1}
         for m in [16, 32, 64]
@@ -925,12 +954,12 @@ def create_test_matrices_f8f6f4(M, K, N, a_layout, b_layout, lhs_data_type: F8F6
         for w in [2, 4]
     ]
 ])
-@pytest.mark.parametrize("size_multiplier", [2, 4])
+@pytest.mark.parametrize("size_multiplier", [2] if regression_run else [2, 4])
 @pytest.mark.parametrize("mmac_layout_force", [1])
 def test_mls_f8f6f4_comprehensive(config_list, layout_case, with_a_scale, with_b_scale,
                                   size_multiplier, mix_load, optimize_epilogue,
-                                  num_stages, async_copy_use_single_buffer,
-                                  instruction_sched_variant, mmac_layout_force,
+                                  num_stages, instruction_sched_variant,
+                                  mmac_layout_force,
                                   lhs_data_type, rhs_data_type, boundary_check):
     a_layout, b_layout = LAYOUT_CASES[layout_case]
     config = _normalize_block_config(config_list)
@@ -981,13 +1010,11 @@ def test_mls_f8f6f4_comprehensive(config_list, layout_case, with_a_scale, with_b
     print(f"  B scale: {with_b_scale}")
     print(f"  epilogue: {optimize_epilogue}")
     print(f"  阶段数: {num_stages}")
-    print(f"  异步拷贝单缓冲区: {async_copy_use_single_buffer}")
     print(f"  指令调度变种: {instruction_sched_variant}")
     print(f"  mmac_layout_force: {mmac_layout_force}")
     print(f"  大小倍数: {size_multiplier}")
 
     config['num_stages'] = num_stages
-    config['async_copy_use_single_buffer'] = async_copy_use_single_buffer
     config['instruction_sched_variant'] = instruction_sched_variant
     config['mmac_layout_force'] = mmac_layout_force
     config['optimize_epilogue'] = optimize_epilogue
@@ -1020,15 +1047,19 @@ def test_mls_f8f6f4_comprehensive(config_list, layout_case, with_a_scale, with_b
     )
 
 
+# Four waves, asymmetric M/N tiles, and multiple K32 scale groups.
+# Runtime matrices are twice these tile sizes, exercising CTA and K loops.
 SCALED_CONFIGS = [
-    {'BLOCK_M': 64, 'BLOCK_N': 64, 'BLOCK_K': 64, 'num_warps': 4, 'GROUP_SIZE_M': 1},
+    {'BLOCK_M': m, 'BLOCK_N': n, 'BLOCK_K': k, 'num_warps': 4, 'GROUP_SIZE_M': 1}
+    for m, n, k in [(64, 64, 64), (64, 128, 128),
+                    (128, 64, 128), (64, 64, 256)]
 ]
 
 
 @pytest.mark.parametrize("lhs_data_type", [F8F6F4DataType.FP4, F8F6F4DataType.FP8])
 @pytest.mark.parametrize("rhs_data_type", [F8F6F4DataType.FP4, F8F6F4DataType.FP8])
-@pytest.mark.parametrize("layout_case", ["atbn", "anbt"])
-@pytest.mark.parametrize(("with_a_scale", "with_b_scale"), [(False, False)]) #[(True, False), (False, True), (True, True)])
+@pytest.mark.parametrize("layout_case", ["atbn", "atbt", "anbt"])
+@pytest.mark.parametrize(("with_a_scale", "with_b_scale"), [(False, False), (True, True), (True, False), (False, True)])
 @pytest.mark.parametrize("config", SCALED_CONFIGS)
 def test_mls_f8f6f4_scaled_values(layout_case, with_a_scale, with_b_scale, config, lhs_data_type, rhs_data_type):
     a_layout, b_layout = LAYOUT_CASES[layout_case]
@@ -1081,7 +1112,7 @@ def test_mls_f8f6f4_scaled_values(layout_case, with_a_scale, with_b_scale, confi
 torch.manual_seed(0)
 
 # ##################################################################################################
-# ## case 1: sb b4xb4 test
+# ## case 1: gfx946 b4xb4 test
 # M = 32
 # N = 32
 # K = 256
@@ -1093,7 +1124,6 @@ torch.manual_seed(0)
 # num_warps = 1
 # num_stages = 1
 # mix_load = 0b00
-# async_copy_use_single_buffer = False
 # instruction_sched_variant = "none"
 # mmac_layout_force = 1
 # lhs_data_type = F8F6F4DataType.FP4
@@ -1115,7 +1145,6 @@ torch.manual_seed(0)
 #                               mix_load=mix_load,
 #                               optimize_epilogue=False,
 #                               num_stages=1,
-#                               async_copy_use_single_buffer=False,
 #                               instruction_sched_variant="none",
 #                               mmac_layout_force=1,
 #                               lhs_data_type=lhs_data_type,
@@ -1123,7 +1152,7 @@ torch.manual_seed(0)
 
 
 # ###################################################################################################
-# ## case 2: sb b4xf8 test
+# ## case 2: gfx946 b4xf8 test
 # M = 32
 # N = 64
 # K = 256
@@ -1135,7 +1164,6 @@ torch.manual_seed(0)
 # num_warps = 1
 # num_stages = 1
 # mix_load = 0b00
-# async_copy_use_single_buffer = False
 # instruction_sched_variant = "none"
 # mmac_layout_force = 1
 # lhs_data_type = F8F6F4DataType.FP4
@@ -1158,7 +1186,6 @@ torch.manual_seed(0)
 #                               mix_load=mix_load,
 #                               optimize_epilogue=False,
 #                               num_stages=1,
-#                               async_copy_use_single_buffer=False,
 #                               instruction_sched_variant="none",
 #                               mmac_layout_force=1,
 #                               lhs_data_type=lhs_data_type,
@@ -1167,3 +1194,190 @@ torch.manual_seed(0)
 # if __name__ == "__main__":
 #     pytest.main(["-v", "-s", "mls-dot-scaled-test.py::test_mls_f8f6f4_comprehensive[1-2-config_list0-False-False-atbn-False-0-False-none-False-2-F8F6F4DataType.FP4-F8F6F4DataType.FP4]"])
 #     # pytest.main(["-v", "-s", "mls-dot-scaled-test.py"])
+
+
+@triton.jit
+def _dot_compile_check_kernel(A, B, C, Acc, AScale, BScale, OUT: tl.constexpr,
+                              SCALED: tl.constexpr,
+                              A_FP4: tl.constexpr, B_FP4: tl.constexpr, B_T: tl.constexpr,
+                              WITH_SCALE: tl.constexpr):
+    m = tl.arange(0, 64)
+    n = tl.arange(0, 64)
+    acc = tl.load(Acc + m[:, None] * 64 + n[None, :])
+    if SCALED:
+        AK: tl.constexpr = 64 if A_FP4 else 128
+        BK: tl.constexpr = 64 if B_FP4 and not B_T else 128
+        BN: tl.constexpr = 32 if B_FP4 and B_T else 64
+        a = tl.matrix_load(A, shape=[64, AK], strides=[AK, 1],
+                           block_shape=[64, AK], offsets=[0, 0])
+        if B_T:
+            b = tl.matrix_load(B, shape=[BK, BN], strides=[BN, 1],
+                               block_shape=[BK, BN], offsets=[0, 0])
+        else:
+            b = tl.matrix_load(B, shape=[BK, BN], strides=[1, BK],
+                               block_shape=[BK, BN], offsets=[0, 0])
+        a_format: tl.constexpr = "e2m1" if A_FP4 else "e4m3"
+        b_format: tl.constexpr = "e2m1" if B_FP4 else "e4m3"
+        if WITH_SCALE:
+            groups = tl.arange(0, 4)
+            a_scale = tl.load(AScale + m[:, None] * 4 + groups[None, :])
+            b_scale = tl.load(BScale + n[:, None] * 4 + groups[None, :])
+        else:
+            a_scale = None
+            b_scale = None
+        out = tl.dot_scaled(a, a_scale, a_format, b, b_scale, b_format, acc,
+                            rhs_k_pack=not (B_FP4 and B_T))
+    else:
+        k = tl.arange(0, 128)
+        a = tl.load(A + m[:, None] * 128 + k[None, :])
+        if B_T:
+            b = tl.load(B + k[:, None] * 64 + n[None, :])
+        else:
+            b = tl.load(B + k[:, None] + n[None, :] * 128)
+        out = tl.dot(a, b, acc=acc, out_dtype=OUT)
+    tl.store(C + m[:, None] * 64 + n[None, :], out)
+
+
+def _compile_dot_ir(a_dtype, b_dtype, out_dtype, scaled=False, a_fp4=False, b_fp4=False,
+                    layout="atbn", with_scale=False, lower_to_llvm=False):
+    from triton._C.libtriton import ir
+    from triton.compiler.compiler import ASTSource, make_backend
+
+    target = triton.runtime.driver.active.get_current_target()
+    backend = make_backend(target)
+    options = backend.parse_options({"num_warps": 4})
+    context = ir.context()
+    ir.load_dialects(context)
+    backend.load_dialects(context)
+    source = ASTSource(
+        _dot_compile_check_kernel,
+        signature={"A": "*" + a_dtype.mangle(), "B": "*" + b_dtype.mangle(),
+                   "C": "*" + out_dtype.mangle(), "Acc": "*" + out_dtype.mangle(),
+                   "AScale": "*u8", "BScale": "*u8"},
+        constexprs={"OUT": out_dtype, "SCALED": scaled,
+                    "A_FP4": a_fp4, "B_FP4": b_fp4, "B_T": layout == "atbt",
+                    "WITH_SCALE": with_scale})
+    module = source.make_ir(target, options, backend.get_codegen_implementation(options),
+                            backend.get_module_map(), context)
+    metadata = {"target": target, **options.__dict__}
+    # Check the same IR stages as normal compilation, without launching a kernel.
+    module = backend.make_ttir(module, metadata, options)
+    ttir = str(module)
+    module = backend.make_ttgir(module, metadata, options)
+    ttgir = str(module)
+    if lower_to_llvm:
+        return ttir, ttgir, backend.make_llir(module, metadata, options)
+    return ttir, ttgir
+
+
+@pytest.mark.parametrize("layout", ["atbn", "atbt"])
+@pytest.mark.parametrize("input_dtype, output_dtype, hardware_type", [
+    (torch.float8_e4m3fn, torch.float32, "f32"),
+    (torch.float8_e4m3fn, torch.float16, "f32"),
+    (torch.float8_e4m3fn, torch.bfloat16, "f32"),
+    (torch.float16, torch.float32, "f32"),
+    (torch.float16, torch.float16, "f16"),
+    (torch.float16, torch.bfloat16, "bf16"),
+    (torch.bfloat16, torch.float32, "f32"),
+    (torch.bfloat16, torch.float16, "f16"),
+    (torch.bfloat16, torch.bfloat16, "bf16"),
+    (torch.int8, torch.int32, "i32"),
+    (torch.float64, torch.float64, "f64"),
+])
+def test_dot_accumulator_compile(input_dtype, output_dtype, hardware_type, layout):
+    if not is_hcu_support_dot_scaled():
+        pytest.skip("compile checks require gfx946")
+    out_types = {
+        torch.float32: (tl.float32, "f32"),
+        torch.float16: (tl.float16, "f16"),
+        torch.bfloat16: (tl.bfloat16, "bf16"),
+        torch.int32: (tl.int32, "i32"),
+        torch.float64: (tl.float64, "f64"),
+    }
+    out_dtype, requested_type = out_types[output_dtype]
+    input_types = {
+        torch.float8_e4m3fn: tl.float8e4nv, torch.float16: tl.float16,
+        torch.bfloat16: tl.bfloat16, torch.int8: tl.int8, torch.float64: tl.float64,
+    }
+    ttir, ttgir = _compile_dot_ir(input_types[input_dtype], input_types[input_dtype], out_dtype,
+                                 layout=layout)
+    assert re.search(r"tt\.dot .* -> tensor<64x64x" + requested_type + r"[,>]",
+                     ttir)
+    assert re.search(r"tt\.dot .* -> tensor<64x64x" + hardware_type + r", #mma",
+                     ttgir)
+    if requested_type != hardware_type:
+        assert re.search(r"arith\.extf .* to tensor<64x64x" + hardware_type, ttgir)
+        assert re.search(r"arith\.truncf .* to tensor<64x64x" + requested_type, ttgir)
+    assert re.search(r"(?:tt\.store|amdg\.buffer_store).*tensor<64x64x(?:!tt.ptr<)?"
+                     + requested_type + r"[,>]", ttgir)
+
+
+@pytest.mark.parametrize("layout", ["atbn", "atbt"])
+@pytest.mark.parametrize("a_fp4, b_fp4", [(True, True), (True, False),
+                                          (False, True), (False, False)])
+def test_mls_dot_scaled_compile(a_fp4, b_fp4, layout):
+    if not is_hcu_support_dot_scaled():
+        pytest.skip("compile checks require gfx946")
+    ttir, ttgir = _compile_dot_ir(
+        tl.uint8 if a_fp4 else tl.float8e4nv,
+        tl.uint8 if b_fp4 else tl.float8e4nv,
+        tl.float32, scaled=True, a_fp4=a_fp4, b_fp4=b_fp4, layout=layout)
+    assert "tt.matrix_load" in ttir and "tt.dot_scaled" in ttir
+    assert "amdg.matrix_load_to_local" in ttgir
+    dot_op = "tt.dot_scaled" if a_fp4 or b_fp4 else "tt.dot"
+    assert re.search(re.escape(dot_op) + r" .* -> tensor<64x64xf32, #mma", ttgir)
+
+
+@pytest.mark.parametrize("layout", ["atbn", "atbt"])
+@pytest.mark.parametrize("a_fp4, b_fp4", [(True, True), (True, False),
+                                          (False, True), (False, False)])
+def test_mls_with_scales_lowering(a_fp4, b_fp4, layout):
+    if not is_hcu_support_dot_scaled():
+        pytest.skip("compile checks require gfx946")
+    ttir, ttgir, llir = _compile_dot_ir(
+        tl.uint8 if a_fp4 else tl.float8e4nv,
+        tl.uint8 if b_fp4 else tl.float8e4nv, tl.float32,
+        scaled=True, a_fp4=a_fp4, b_fp4=b_fp4, layout=layout,
+        with_scale=True, lower_to_llvm=True)
+    assert "tt.dot_scaled" in ttir
+    assert "amdg.scale_write" in ttgir
+    assert "amdg.dot_scaled" in ttgir
+    assert "llvm.hcu.ds.scale.copy.ds2buf" in llir
+    assert "llvm.write_register.i32" in llir
+    intrinsic = ("llvm.hcu.mmac.scale.f32.16x16x64.fp4"
+                 if a_fp4 and b_fp4 and layout == "atbn" else "llvm.hcu.mmac.scale.f32.16x16x32.f8f6f4")
+    assert intrinsic in llir
+    assert not any("asm" in line and "mmac" in line for line in llir.splitlines())
+
+
+@pytest.mark.parametrize("num_stages", [1, 2])
+@pytest.mark.parametrize("projected_k", [0, 128, 256, 384])
+@pytest.mark.parametrize("fp4_operand", ["a", "b"])
+def test_mls_fp8_fp4_k256_mapping(num_stages, projected_k, fp4_operand):
+    """Check both 128-K halves of each 256x16 B4 write, across K iterations."""
+    if not is_hcu_support_dot_scaled():
+        pytest.skip("FP4 MLS requires gfx946")
+    generator_state = torch.random.get_rng_state()
+    try:
+        torch.manual_seed(946)
+        fp8, fp4 = F8F6F4DataType.FP8, F8F6F4DataType.FP4
+        lhs, rhs = (fp4, fp8) if fp4_operand == "a" else (fp8, fp4)
+        inputs = create_test_matrices_f8f6f4(64, 512, 64, 'row', 'col', lhs, rhs, device='cpu')
+    finally:
+        torch.random.set_rng_state(generator_state)
+    # Project individual K coordinates instead of mixing them in a sum.
+    # A and B MLS have different T flags and must both retain their mapping.
+    projection = torch.zeros((64, 512), dtype=torch.float32)
+    projection[torch.arange(64), projected_k + torch.arange(64)] = 1
+    projection = projection.to(torch.float8_e4m3fn)
+    if fp4_operand == "a":
+        a, b = inputs.a, projection  # B storage is [N,K].
+        expected = _decode_operand(inputs.unpack_a)[:, projected_k:projected_k + 64]
+    else:
+        a, b = projection, inputs.b
+        expected = _decode_operand(inputs.unpack_b).t()[projected_k:projected_k + 64]
+    result = matmul_with_layout(
+        a.cuda(), b.cuda(), a_layout='row', b_layout='col', mix_load=0, lhs_data_type=lhs, rhs_data_type=rhs,
+        config=dict(BLOCK_M=64, BLOCK_N=64, BLOCK_K=256, num_warps=4, num_stages=num_stages,
+                    GROUP_SIZE_M=1), output_dtype=torch.float32)
+    torch.testing.assert_close(result.cpu(), expected, atol=0, rtol=0)

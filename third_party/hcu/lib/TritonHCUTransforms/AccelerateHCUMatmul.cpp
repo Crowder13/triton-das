@@ -1234,12 +1234,9 @@ public:
         tilesPerWarp = {1, 2};
       }
     }
-    auto effectiveMmacLayout =
-        mmacLayout == MmacLayout::MFMA
-            ? getMfmaMappedMmacLayout(
-                  isTransposed,
-                  (features & HCUISAFeature::MMAC_LAYOUT) != 0)
-            : mmacLayout;
+    auto effectiveMmacLayout = resolveMmacLayout(
+        mmacLayout, isTransposed, (features & HCUISAFeature::MMAC_LAYOUT) != 0,
+        {mDim, nDim, kDim});
     ttg::AMDMfmaEncodingAttr mfmaEnc = ttg::AMDMfmaEncodingAttr::get(
         oldRetType.getContext(), /*verison=*/mfmaVersion, warpsPerTile,
         {mDim, nDim, kDim}, /*isTransposed=*/false, CGALayout,
@@ -1461,12 +1458,9 @@ public:
     // setting the M/N dimension as numWarps.
     SmallVector<unsigned, 2> mfmaWarpsPerCTA(rank, 1);
     mfmaWarpsPerCTA[aScale ? 0 : 1] = numWarps;
-    auto effectiveMmacLayout =
-        mmacLayout == MmacLayout::MFMA
-            ? getMfmaMappedMmacLayout(
-                  /*logicalIsTransposed=*/true,
-                  (features & HCUISAFeature::MMAC_LAYOUT) != 0)
-            : mmacLayout;
+    auto effectiveMmacLayout = resolveMmacLayout(
+        mmacLayout, /*logicalIsTransposed=*/true,
+        (features & HCUISAFeature::MMAC_LAYOUT) != 0, {mDim, nDim, kDim});
     auto mfmaEnc = ttg::AMDMfmaEncodingAttr::get(
         ctx, /*version=*/mfmaVersion, mfmaWarpsPerCTA, {mDim, nDim, kDim},
         /*isTransposed=*/false, cgaLayout, {},
@@ -1715,12 +1709,9 @@ public:
       shrinkMlsTilesToWarpSplit(tilesPerWarp, warpsPerTile, oldShape, mIndex,
                                 instM, mlsTiles);
     }
-    auto effectiveMmacLayout =
-        mmacLayout == MmacLayout::MFMA
-            ? getMfmaMappedMmacLayout(
-                  /*logicalIsTransposed=*/true,
-                  (hcuFeatures & HCUISAFeature::MMAC_LAYOUT) != 0)
-            : mmacLayout;
+    auto effectiveMmacLayout = resolveMmacLayout(
+        mmacLayout, /*logicalIsTransposed=*/true,
+        (hcuFeatures & HCUISAFeature::MMAC_LAYOUT) != 0, {mDim, nDim, kDim});
     mlir::Attribute mfmaEnc;
     if (llvm::any_of(tilesPerWarp, [](int x) { return x != 1; })) {
       mfmaEnc = ttg::AMDMfmaEncodingAttr::get(

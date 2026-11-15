@@ -51,6 +51,8 @@ void init_triton_hcu_passes_ttgpuir(py::module_ &m) {
                             const std::string, int, int, int);
   ADD_PASS_WRAPPER_0("add_select_buffer_lds_config",
                      mlir::createTritonHCUSelectBufferLdsConfig);
+  ADD_PASS_WRAPPER_0("add_apply_func_hints_and_clean",
+                     mlir::createTritonHCUApplyFuncHintsAndClean);
   m.def("add_prepare_block_pingpong_layout",
         [](mlir::PassManager &pm, std::optional<unsigned> globalDistance,
            unsigned ldsDistance) {

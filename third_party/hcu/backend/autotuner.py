@@ -170,7 +170,7 @@ class Hcutuner(Autotuner):
         if (hasattr(self, 'configs_timings') and self.configs_timings) or len(self.configs) == 1:
             _, key = get_config_key(self.arg_names, self.keys, *args, **kwargs)
 
-            if hasattr(self, 'configs_timings'):
+            if hasattr(self, 'configs_timings') and self.configs_timings:
                 self._configs_timings[key] = get_config_timings(self.configs_timings, self.best_config)
             else:
                 self._configs_timings[key] = [0., 0., 0.]
@@ -214,11 +214,18 @@ class Hcutuner(Autotuner):
         key_name, key = get_config_key(self.arg_names, self.keys, *args, **kwargs)
         node_key = f"{self._fn_name}-{str(key)}-{str(uuid.uuid4()).replace('-', '_')}"
         if node_key not in graph_step_cache:
+            if triton_version_float >= 3.5:
+                # CompiledKernel no longer exposes perf_ir_path; the asm files
+                # live in the kernel cache directory.
+                asm_files = [Path(p) for c, p in compiled.metadata_group.items() if not c.endswith(".json")]
+                kernel_path = os.path.basename(os.path.dirname(str(asm_files[0])))
+            else:
+                kernel_path = os.path.basename(compiled.perf_ir_path)
             graph_step_cache[node_key] = {
                 'key': key_name,
                 'config': self.best_config.all_kwargs(),
                 'timings': self._configs_timings[key],
-                'path': os.path.basename(compiled.perf_ir_path),
+                'path': kernel_path,
             }
 
     def cache_config(self, *args, **kwargs):

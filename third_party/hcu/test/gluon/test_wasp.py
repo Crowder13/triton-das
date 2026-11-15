@@ -144,7 +144,7 @@ def gemm_producer(A, B, smem_a, smem_b, M, N, K,
 def gemm_consumer(C, smem_a, smem_b, M, N, K, GROUP: gl.constexpr,
                   BM: gl.constexpr, BN: gl.constexpr, BK: gl.constexpr):
     mma: gl.constexpr = gl.amd.AMDMFMALayout(
-        version=3, instr_shape=[16, 16, 16], transposed=False,
+        version=3, instr_shape=[16, 16, 16], mmac_layout=gl.amd.MmacLayout.LIT_LTS,
         warps_per_cta=[2, 2])
     dot_a: gl.constexpr = gl.DotOperandLayout(0, mma, 4)
     dot_b: gl.constexpr = gl.DotOperandLayout(1, mma, 4)
@@ -202,7 +202,10 @@ def test_gluon_wasp_gemm(tmp_path, mode, shape):
         "wasp_wdra": mode != "off",
     }
     if mode == "explicit":
-        options["wasp_partition_regs"] = (64, 128, 132)
+        # Must repeat the source declaration verbatim: the launch-side check
+        # compares before hardware normalization. normalize_regs then pads the
+        # sum to the per-SIMD VGPR budget, so (64, 128, 128) becomes (68, 128, 128).
+        options["wasp_partition_regs"] = (64, 128, 128)
     kernel = wasp_gemm[(triton.cdiv(m, 64), triton.cdiv(n, 32))](
         a_gpu, b_gpu, c_gpu, m, n, k, 64, 32, 32, **options)
     torch.testing.assert_close(c_gpu.cpu(), golden, rtol=1e-3, atol=1e-3)
@@ -212,7 +215,8 @@ def test_gluon_wasp_gemm(tmp_path, mode, shape):
     assert "s_ebarrier_sync 14, 12" in kernel.asm["amdgcn"]
     assert ("@llvm.hcu.wdra.init" in kernel.asm["llir"]) == (mode != "off")
     if mode == "explicit":
-        assert tuple(kernel.metadata.wasp_partition_regs) == (64, 128, 132)
+        assert tuple(kernel.metadata.wasp_partition_regs_requested) == (64, 128, 128)
+        assert tuple(kernel.metadata.wasp_partition_regs) == (68, 128, 128)
     if mode != "off":
         feedback = wasp.read_partition_registers(kernel.asm["amdgcn"])
         if feedback is not None:
