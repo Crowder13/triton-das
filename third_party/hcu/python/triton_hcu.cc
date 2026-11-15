@@ -8,6 +8,8 @@
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Target/LLVMIR/Dialect/ROCDL/ROCDLToLLVMIRTranslation.h"
+#include "mlir/Transforms/Passes.h"
+#include "triton/Dialect/Triton/Transforms/Passes.h"
 #include "passes.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/IR/Constants.h"
@@ -23,6 +25,22 @@
 namespace py = nanobind;
 
 namespace {
+
+void addBlockPingpongPipeline(mlir::PassManager &pm,
+                              std::optional<unsigned> globalDistance,
+                              unsigned ldsDistance) {
+  // Schedule split-BK M0-D0-M1-D1 or whole-BK M-D, turn slot parity into a
+  // compile-time property with late 2K unrolling, then expose the two LDS slots
+  // as independent buffers.
+  mlir::TritonHCUBlockPingpongOptions options;
+  if (globalDistance)
+    options.globalPrefetchDistance = *globalDistance;
+  options.ldsPrefetchDistance = ldsDistance;
+  pm.addPass(mlir::createTritonHCUBlockPingpong(options));
+  pm.addPass(mlir::triton::createTritonLoopUnroll());
+  pm.addPass(mlir::createCanonicalizerPass());
+  pm.addPass(mlir::createTritonHCUFinalizeBlockPingpong());
+}
 
 void init_triton_hcu_passes_ttgpuir(py::module_ &m) {
   using namespace mlir::triton;
@@ -53,6 +71,24 @@ void init_triton_hcu_passes_ttgpuir(py::module_ &m) {
           pm.addPass(mlir::createTritonHCUScheduleBufferToLds({ldsDistance}));
         },
         py::arg("pm"), py::arg("lds_prefetch_distance") = 1);
+  m.def("add_prepare_block_pingpong",
+        [](mlir::PassManager &pm, std::optional<unsigned> globalDistance,
+           unsigned ldsDistance) {
+          mlir::TritonHCUPrepareBlockPingpongOptions options;
+          if (globalDistance)
+            options.globalPrefetchDistance = *globalDistance;
+          options.ldsPrefetchDistance = ldsDistance;
+          pm.addPass(mlir::createTritonHCUPrepareBlockPingpong(options));
+        },
+        py::arg("pm"), py::arg("global_prefetch_distance") = py::none(),
+        py::arg("lds_prefetch_distance") = 1);
+  m.def("add_block_pingpong", addBlockPingpongPipeline, py::arg("pm"),
+        py::arg("global_prefetch_distance") = py::none(),
+        py::arg("lds_prefetch_distance") = 1);
+  ADD_PASS_WRAPPER_0("add_pack_block_pingpong_bit8",
+                     mlir::createTritonHCUPackBlockPingpongBit8);
+  ADD_PASS_WRAPPER_0("add_pack_bit8_loop_carriers",
+                     mlir::createTritonHCUPackBit8LoopCarriers);
   ADD_PASS_OPTION_WRAPPER_1("add_prepare_wasp_split_plan",
                             mlir::createTritonHCUPrepareWaspSplitPlan, int);
   ADD_PASS_OPTION_WRAPPER_1(

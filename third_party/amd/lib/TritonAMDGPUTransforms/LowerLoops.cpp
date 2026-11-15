@@ -27,6 +27,18 @@ using mlir::triton::amdgpu::TargetFeatures;
 
 using mlir::triton::AMD::AttrBypassLDS;
 
+namespace {
+
+// HCU BlockPingpong annotates a loop between ScheduleLoops and Pipeline when
+// the generic distance heuristic would pick a different ring. Absent
+// attributes leave the generic schedule unchanged.
+constexpr llvm::StringLiteral kHCUNumBuffersAttr =
+    "ttg.pipeline.hcu_num_buffers";
+constexpr llvm::StringLiteral kHCULocalStoreStageAttr =
+    "ttg.pipeline.hcu_local_store_stage";
+
+} // namespace
+
 namespace mlir {
 struct StreamCopyChainOps {
   tt::LoadOp loadOp;
@@ -577,7 +589,8 @@ void remapClusters(tt::CoarseSchedule &schedule, const ClusterMap &clusterMap,
 LogicalResult initSchedule(int maxDist, Stages &stages, int numStages,
                            int &numBuffers, bool useAsyncCopy, bool hasTDMLoad,
                            bool hasScaledDot, bool waitAtTail,
-                           Clusters &clusters, tt::CoarseSchedule &schedule) {
+                           Clusters &clusters, tt::CoarseSchedule &schedule,
+                           scf::ForOp forOp) {
   LDBG("Init SingleDotSchedule");
   int lastStage = numStages - 1;
   stages[SCHED_GLOBAL_LOAD] = 0;
@@ -601,6 +614,13 @@ LogicalResult initSchedule(int maxDist, Stages &stages, int numStages,
   }
 
   stages[SCHED_ASYNC_WAIT] = stages[SCHED_LOCAL_LOAD];
+
+  // BlockPingpong records this between ScheduleLoops and Pipeline. The extra
+  // prefetch stays in registers, and ordinary double buffering carries N-1
+  // memdesc views. Absent the attribute, the generic same-iteration store
+  // is unchanged.
+  if (auto attr = forOp->getAttrOfType<IntegerAttr>(kHCULocalStoreStageAttr))
+    stages[SCHED_LOCAL_STORE] = attr.getInt();
 
   bool pairedGlobalLoadLocalStore = stages[SCHED_LOCAL_STORE] == 0;
   stages[SCHED_LOCAL_STORE] += maxDist;
@@ -631,6 +651,8 @@ LogicalResult initSchedule(int maxDist, Stages &stages, int numStages,
   if (useAsyncCopy || hasTDMLoad) {
     numBuffers += 1;
   }
+  if (auto attr = forOp->getAttrOfType<IntegerAttr>(kHCUNumBuffersAttr))
+    numBuffers = attr.getInt();
 
   LDBG("deduced max shared memory buffer number = " << numBuffers);
 
@@ -821,7 +843,7 @@ void updateSchedule(scf::ForOp &forOp, const LoadToInfoMap &loadToInfo,
   int numBuffers = 1;
   if (failed(initSchedule(maxDist, stages, schedule.getNumStages(), numBuffers,
                           useAsyncCopy, hasTDMLoad, hasScaledDot, waitAtTail,
-                          clusters, schedule)))
+                          clusters, schedule, forOp)))
     return;
 
   // Convert the loads into shared memory allocations and loads from them.

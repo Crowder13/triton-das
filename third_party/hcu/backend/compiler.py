@@ -618,24 +618,26 @@ class HIPBackend(BaseBackend):
         if not metadata.get("wasp_enabled", False) and not use_async_copy:
             hcu.passes.ttgpuir.add_mls_stream_pipeline(pm, options.num_stages, global_prefetch, async_copy_single_buffer)
 
+        # use_async_copy may arrive as an int (knobs/env parsing), and `0 and x`
+        # returns 0 - an int, not a bool - which the add_pipeline binding rejects.
+        enable_generic_async_pipeline = bool(use_async_copy and not uses_buffer_lds)
+        # HCU BlockPingpong owns matched loops. The generic async pipeline
+        # already owns allocations, so do not prepare those loops here.
         use_block_pingpong = (
             options.use_block_pingpong
             and not metadata.get("wasp_enabled", False)
-        )
+            and not enable_generic_async_pipeline)
+        buffer_cache_swizzle = (
+            options.buffer_cache_swizzle or use_block_pingpong)
+        if use_block_pingpong:
+            hcu.passes.ttgpuir.add_prepare_block_pingpong(
+                pm, options.block_pingpong_async_global_prefetch,
+                options.block_pingpong_async_local_prefetch)
         if not metadata.get("wasp_enabled", False):
             amd.passes.ttgpuir.add_schedule_loops(pm, options.num_stages)
-
-        if not metadata.get("wasp_enabled", False):
-            # Triton 3.8: add_stream_pipeline removed from amd bindings.
-            # if hasattr(amd.passes.ttgpuir, "add_stream_pipeline"):
-            #     amd.passes.ttgpuir.add_stream_pipeline(
-            #         pm, options.num_stages, global_prefetch, local_prefetch, use_async_copy, use_block_pingpong
-            #     )
-            # else:
-            pipeline_async = use_async_copy and not uses_buffer_lds
-            pipeline_pingpong = use_block_pingpong and not uses_buffer_lds
-            amd.passes.ttgpuir.add_pipeline(pm, pipeline_async, pipeline_pingpong)
-        if use_async_copy and not uses_buffer_lds:
+            amd.passes.ttgpuir.add_pipeline(
+                pm, enable_generic_async_pipeline, False)
+        if enable_generic_async_pipeline:
             amd.passes.ttgpuir.add_coalesce_async_copy(pm, options.arch)
         passes.common.add_canonicalizer(pm)
         # Triton 3.8: insert_instruction_sched_hints removed from amd bindings.
@@ -652,8 +654,10 @@ class HIPBackend(BaseBackend):
             passes.ttgpuir.add_remove_layout_conversions(pm)
         if not metadata.get("wasp_enabled", False):
             amd.passes.ttgpuir.add_move_up_prologue_loads(pm)
-        if use_block_pingpong and options.num_stages > 1 and not uses_buffer_lds:
-            amd.passes.ttgpuir.add_block_pingpong(pm, options.num_stages)
+        if use_block_pingpong:
+            hcu.passes.ttgpuir.add_block_pingpong(
+                pm, options.block_pingpong_async_global_prefetch,
+                options.block_pingpong_async_local_prefetch)
 
         if metadata.get("wasp_enabled", False):
             passes.ttgpuir.add_warp_specialize_hcu(
@@ -678,13 +682,16 @@ class HIPBackend(BaseBackend):
                 knobs.amd.buffer_ops_analyze_small_tensor_range,
                 knobs.amd.emit_buffer_ops_offset_assert,
                 knobs.amd.buffer_ops_use_range_analysis,
-                options.buffer_cache_swizzle,
+                buffer_cache_swizzle,
             )
             if uses_buffer_lds:
                 hcu.passes.ttgpuir.add_convert_buffer_lds_copies(pm)
                 hcu.passes.ttgpuir.add_synchronize_buffer_lds_copies(pm)
                 if use_block_pingpong:
-                    hcu.passes.ttgpuir.add_schedule_buffer_to_lds(pm)
+                    hcu.passes.ttgpuir.add_schedule_buffer_to_lds(
+                        pm, options.block_pingpong_async_local_prefetch)
+                passes.common.add_canonicalizer(pm)
+                passes.ttgpuir.add_remove_layout_conversions(pm)
 
         amd.passes.ttgpuir.add_fold_true_cmpi(pm)
         amd.passes.ttgpuir.add_prepare_if_combining(pm)
@@ -755,6 +762,9 @@ class HIPBackend(BaseBackend):
         passes.convert.add_arith_to_llvmir(pm)
         passes.common.add_canonicalizer(pm)
         passes.common.add_cse(pm)
+        if options.use_block_pingpong:
+            hcu.passes.ttgpuir.add_pack_block_pingpong_bit8(pm)
+        hcu.passes.ttgpuir.add_pack_bit8_loop_carriers(pm)
         passes.common.add_symbol_dce(pm)
 
         if metadata.get("wasp_enabled", False):

@@ -1259,6 +1259,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     // expected-remark@+2 {{unsigned : [0, 7] signed : [0, 7]}}
     // expected-remark@+1 {{non-neg}}
     %6 = tt.join %0, %0 : tensor<8xi32> -> tensor<8x2xi32>
+    // expected-remark@+2 {{unsigned : [0, 7] signed : [0, 7]}}
+    // expected-remark@+1 {{non-neg}}
+    %cat = tt.cat %6, %6 : tensor<8x2xi32> -> tensor<16x2xi32>
     // expected-remark@+2 {{unsigned : [0, 16] signed : [0, 16]}}
     // expected-remark@+1 {{non-neg}}
     %7 = arith.addi %2, %6 : tensor<8x2xi32>

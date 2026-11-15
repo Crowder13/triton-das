@@ -216,6 +216,9 @@ struct ConvertTritonHCUToLLVM
     ModuleOp mod = getOperation();
 
     AMD::TargetInfo targetInfo(this->arch.getValue());
+    // Canonicalization has exposed equal N-split loop states. Remove their
+    // duplicate register tensors once, before allocation and LLVM lowering.
+    triton::HCU::planned::cleanupNSplitPipeline(mod);
     insertSchedBarrierBetweenABLoads(getOperation());
     if (targetInfo.getISAFamily() == triton::amdgpu::ISAFamily::Unknown) {
       mod.emitError("unsupported target: '") << this->arch.getValue() << "'";

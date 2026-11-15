@@ -815,9 +815,35 @@ static bool isNSplitHalfAcc(Type type) {
 // while the 128-i32 offset tensor is never live as a whole.
 // Follow the single marked join to its store instead of selecting an
 // unrelated store by block order. The marker is private to HCU scheduling.
-static triton::amdgpu::BufferStoreOp findNSplitStore(scf::ForOp) {
-  // Triton 3.9 removed tt.cat. N-split join matching belongs to block ping-pong.
-  return {};
+static triton::amdgpu::BufferStoreOp findNSplitStore(scf::ForOp loop) {
+  triton::amdgpu::BufferStoreOp result;
+  for (Operation *op = loop->getNextNode(); op; op = op->getNextNode()) {
+    auto cat = dyn_cast<triton::CatOp>(op);
+    if (!cat || !cat->hasAttr("hcu.block_pingpong.nsplit_join"))
+      continue;
+    if (result || !cat.getResult().hasOneUse() ||
+        !isNSplitHalfAcc(cat.getLhs().getType()) ||
+        !isNSplitHalfAcc(cat.getRhs().getType()))
+      return {};
+    auto trunc = dyn_cast<arith::TruncFOp>(*cat->getUsers().begin());
+    if (!trunc || !trunc.getResult().hasOneUse())
+      return {};
+    Operation *user = *trunc->getUsers().begin();
+    if (auto cvt = dyn_cast<ttg::ConvertLayoutOp>(user)) {
+      auto srcTy = cast<RankedTensorType>(cvt.getSrc().getType());
+      auto dstTy = cast<RankedTensorType>(cvt.getType());
+      if (!cvt.getResult().hasOneUse() ||
+          !isa<ttg::AMDMfmaEncodingAttr>(srcTy.getEncoding()) ||
+          !isa<ttg::BlockedEncodingAttr>(dstTy.getEncoding()))
+        return {};
+      user = *cvt->getUsers().begin();
+    }
+    auto store = dyn_cast<triton::amdgpu::BufferStoreOp>(user);
+    if (!store || store->getBlock() != loop->getBlock())
+      return {};
+    result = store;
+  }
+  return result;
 }
 
 static unsigned splitCatMmaBufferStore(triton::amdgpu::BufferStoreOp store) {
@@ -1252,7 +1278,9 @@ static LogicalResult wrapSpecializedNSplitGroups(
     op->erase();
   bypassMmaBlockedBufferStore(store);
   unsigned splitStores = splitCatMmaBufferStore(store);
-  // Triton 3.9 removed tt.cat, so there is no nsplit_join marker to clear.
+  module.walk([](triton::CatOp cat) {
+    cat->removeAttr("hcu.block_pingpong.nsplit_join");
+  });
   LLVM_DEBUG(llvm::dbgs() << "NSPLIT folded low=" << lowFolded
                           << " high=" << highFolded << " inner=" << innerIfs
                           << " prologue=" << prefix.size()

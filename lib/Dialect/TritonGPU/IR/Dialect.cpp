@@ -261,6 +261,24 @@ bool isExpensiveView(ArrayRef<int64_t> srcShape, Attribute srcEncoding,
          getTotalElemsPerThread(dstEncoding, dstShape);
 }
 
+bool isExpensiveCat(CatOp cat, Attribute targetEncoding) {
+  // If the new elements per thread is less than the old one, we will need to
+  // do convert encoding that goes through shared memory anyway. So we
+  // consider it as expensive.
+  RankedTensorType tensorTy = cat.getType();
+  // The element-count heuristic does not prove that moving an MFMA cat
+  // through a layout conversion preserves lane ownership or register order.
+  // Keep its encoding until the register-only cat lowering can prove both.
+  if (tensorTy.getEncoding() != targetEncoding &&
+      (isa<AMDMfmaEncodingAttr>(tensorTy.getEncoding()) ||
+       isa<AMDMfmaEncodingAttr>(targetEncoding)))
+    return true;
+  auto totalElemsPerThread = getTotalElemsPerThread(tensorTy);
+  auto shape = tensorTy.getShape();
+  auto newTotalElemsPerThread = getTotalElemsPerThread(targetEncoding, shape);
+  return newTotalElemsPerThread < totalElemsPerThread;
+}
+
 /* Utility function used by get.*Order methods of SliceEncodingAttr.
  * Erase dim and decrease all values larger than dim by 1.
  * Example:    order = [0, 2, 4, 3, 1], dim = 2

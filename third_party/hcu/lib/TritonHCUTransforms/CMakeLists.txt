@@ -23,6 +23,7 @@ add_triton_library(TritonHCUTransforms
   SelectBufferLdsConfig.cpp
   ConvertBufferLdsCopies.cpp
   ScheduleBufferToLds.cpp
+  BlockPingpong.cpp
   ConsumerPingpong.cpp
   PrepareWaspSplitPlan.cpp
   MlsEncodingInsertion.cpp

@@ -125,6 +125,66 @@ struct ArithConstantSplatOpConversion
   }
 };
 
+struct CatOpConversion : public ConvertOpToLLVMPattern<CatOp> {
+  using OpAdaptor = typename CatOp::Adaptor;
+  explicit CatOpConversion(LLVMTypeConverter &typeConverter,
+                           PatternBenefit benefit = patternBenefitDefault)
+      : ConvertOpToLLVMPattern<CatOp>(typeConverter, benefit) {}
+  LogicalResult
+  matchAndRewrite(CatOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op->getLoc();
+    auto resultTy = cast<RankedTensorType>(op.getType());
+    auto typeConverter = getTypeConverter();
+    SmallVector<std::pair<bool, unsigned>> permutation;
+    if (isa<AMDMfmaEncodingAttr>(resultTy.getEncoding())) {
+      auto lhsTy = cast<RankedTensorType>(op.getLhs().getType());
+      auto rhsTy = cast<RankedTensorType>(op.getRhs().getType());
+      SmallVector<int64_t> expectedShape(lhsTy.getShape());
+      expectedShape.back() *= 2;
+      if (lhsTy.getEncoding() != resultTy.getEncoding() || rhsTy != lhsTy ||
+          resultTy.getShape() != ArrayRef<int64_t>(expectedShape))
+        return rewriter.notifyMatchFailure(op,
+                                           "unsupported MFMA concatenation");
+      auto srcLayout = toLinearLayout(lhsTy);
+      auto dstLayout = toLinearLayout(resultTy);
+      // A register permutation cannot change lane, warp or CTA ownership.
+      for (StringRef name : {"lane", "warp", "block"}) {
+        auto dim = StringAttr::get(op.getContext(), name);
+        if (srcLayout.getBases().lookup(dim) !=
+            dstLayout.getBases().lookup(dim))
+          return rewriter.notifyMatchFailure(op,
+                                             "MFMA cat requires communication");
+      }
+      auto srcOffsets = emitOffsetForLayout(lhsTy.getEncoding(), lhsTy);
+      auto dstOffsets = emitOffsetForLayout(resultTy.getEncoding(), resultTy);
+      for (auto dst : dstOffsets) {
+        bool right = dst.back() >= lhsTy.getShape().back();
+        dst.back() -= right ? lhsTy.getShape().back() : 0;
+        auto it = llvm::find(srcOffsets, dst);
+        if (it == srcOffsets.end())
+          return rewriter.notifyMatchFailure(op,
+                                             "MFMA cat is not register-local");
+        permutation.emplace_back(right, it - srcOffsets.begin());
+      }
+    }
+    // Finish matching before emitting any IR. MFMA register order interleaves
+    // N repetitions; appending the half structs would silently permute columns.
+    auto lhsVals = unpackLLElements(loc, adaptor.getLhs(), rewriter);
+    auto rhsVals = unpackLLElements(loc, adaptor.getRhs(), rewriter);
+    SmallVector<Value> retVals;
+    if (!permutation.empty()) {
+      for (auto [right, index] : permutation)
+        retVals.push_back((right ? rhsVals : lhsVals)[index]);
+    } else {
+      retVals.append(lhsVals);
+      retVals.append(rhsVals);
+    }
+    Value ret = packLLElements(loc, typeConverter, retVals, rewriter, resultTy);
+    rewriter.replaceOp(op, ret);
+    return success();
+  }
+};
 struct JoinOpConversion : public ConvertOpToLLVMPattern<JoinOp> {
   using OpAdaptor = typename JoinOp::Adaptor;
   explicit JoinOpConversion(LLVMTypeConverter &typeConverter,
@@ -564,6 +624,7 @@ void mlir::triton::populateViewOpToLLVMPatterns(
   patterns.add<SplatOpConversion>(typeConverter, benefit);
   patterns.add<UnsplatOpConversion>(typeConverter, benefit);
   patterns.add<ArithConstantSplatOpConversion>(typeConverter, benefit);
+  patterns.add<CatOpConversion>(typeConverter, benefit);
   patterns.add<JoinOpConversion>(typeConverter, benefit);
   patterns.add<SplitOpConversion>(typeConverter, benefit);
   patterns.add<MemDescTransOpConversion, MemDescReshapeOpConversion>(

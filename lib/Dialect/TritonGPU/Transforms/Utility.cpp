@@ -680,6 +680,12 @@ canUseResultEncoding(Operation *op, Attribute targetEncoding) {
     return SmallVector<OpOperand *>{};
   }
 
+  if (auto cat = dyn_cast<triton::CatOp>(op)) {
+    if (triton::gpu::isExpensiveCat(cat, targetEncoding))
+      return std::nullopt;
+    return SmallVector<OpOperand *>{};
+  }
+
   if (auto reshape = dyn_cast<triton::ReshapeOp>(op)) {
     auto reshapeDstType = reshape.getType();
     RankedTensorType newDstType =
