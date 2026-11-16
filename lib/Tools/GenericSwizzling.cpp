@@ -560,18 +560,28 @@ LinearLayout optimalSwizzling(const LinearLayout &src, const LinearLayout &dst,
                        src.getOutDims(), /*requireSurjective=*/true);
   basis1D = buildReps(ctx, src, dst, basis1D, leaveReps);
 
-  // HCU Extension: We try to reduce the number of scratch bytes by using reps
+  // Reduce the scratch tile by processing common register bases in separate
+  // rounds when preserving all vector bases would exceed the preferred size.
   auto repsAttr = StringAttr::get(ctx, "reps");
   auto scratchBytes = [&](const LinearLayout &smem) {
     auto reps = smem.getInDimSize(repsAttr);
     return smem.getTotalOutDimSize() / reps * bitwidth / 8;
   };
   if (maxPreferredScratchBytes > 0 &&
-      scratchBytes(basis1D) >= maxPreferredScratchBytes &&
-      basis1D.getInDimSize(vecAttr) * bitwidth == 128) {
-    auto reduced = moveVectorBasesToReps(ctx, src, dst, basis1D, 1);
-    if (scratchBytes(reduced) < scratchBytes(basis1D))
+      scratchBytes(basis1D) >= maxPreferredScratchBytes) {
+    // Moving one basis halves the scratch footprint. Stop when no vector
+    // basis is shared by both register layouts; lane/warp bases must stay in
+    // the tile so each round retains the required thread participation.
+    // Preserve the original 128-bit vector occupancy optimization at the
+    // preferred size, but retain narrower vectors once the tile fits.
+    while (scratchBytes(basis1D) > maxPreferredScratchBytes ||
+           (scratchBytes(basis1D) == maxPreferredScratchBytes &&
+            basis1D.getInDimSize(vecAttr) * bitwidth == 128)) {
+      auto reduced = moveVectorBasesToReps(ctx, src, dst, basis1D, 1);
+      if (scratchBytes(reduced) >= scratchBytes(basis1D))
+        break;
       basis1D = std::move(reduced);
+    }
   }
 
   return basis1D.reshapeOuts(outDims);
