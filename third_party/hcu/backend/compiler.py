@@ -501,7 +501,12 @@ class HIPBackend(BaseBackend):
             options_args.append("-mllvm=-misched-regpressure=false")
 
         if options.amdgpu_enable_max_ilp_scheduling_strategy:
-            options_args.append("-mllvm=-amdgpu-enable-max-ilp-scheduling-strategy=true")
+            # LLVM 22 selects the same GCN Max-ILP scheduler through the
+            # strategy option; the old boolean flag is no longer recognized.
+            if int(clang_major) >= 22:
+                options_args.append("-mllvm=-amdgpu-sched-strategy=max-ilp")
+            else:
+                options_args.append("-mllvm=-amdgpu-enable-max-ilp-scheduling-strategy=true")
 
         if options.arch == "gfx946" and not options.hcu_use_gfx946_sched_model_v2:
             options_args.append("-mllvm=-hcu-use-gfx946-sched-model-v2=false")
