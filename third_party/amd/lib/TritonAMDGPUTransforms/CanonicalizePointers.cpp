@@ -2228,6 +2228,7 @@ void TritonAMDGPUCanonicalizePointersPass::runOnOperation() {
       MaterializeFatPointer<triton::distributed::SymmAtOp>,
       MaterializeFatPointerVariadic<triton::distributed::ExternCallOp>,
       MaterializeFatPointer<triton::amdgpu::MatrixLoadToLocalOp>,
+      MaterializeFatPointer<triton::amdgpu::UTCWarmupOp>,
       MaterializeFatPointerVariadic<tt::CallOp>,
       MaterializeFatPointerVariadic<tt::ExternElementwiseOp>,
       MaterializeFatPointerVariadic<tt::ElementwiseInlineAsmOp>,

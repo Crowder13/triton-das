@@ -78,7 +78,7 @@ class HIPOptions:
     fpsan_homomorphic_casts: bool = False
     # 3.6 defaults this off. parse_options still applies OPTIMIZE_EPILOGUE.
     optimize_epilogue: bool = False
-    # Accepted so 3.6 call sites keep compiling. The warmup pass is not wired.
+    # Prime translations for eligible large dense GEMM operands.
     utc_warmup: bool = False
     # 0: mfma
     # 1: mmac legacy
@@ -575,6 +575,10 @@ class HIPBackend(BaseBackend):
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
         emuTF32 = False
+        # Recover the logical operand tile origins before Coalesce changes the
+        # pointer expressions and software pipelining clones payload loads.
+        if options.utc_warmup:
+            hcu.passes.ttgpuir.add_utc_warmup(pm)
         passes.ttgpuir.add_coalesce(pm)
         passes.ttgpuir.add_f32_dot_tc(pm, emuTF32)
         passes.ttgpuir.add_remove_layout_conversions(pm)

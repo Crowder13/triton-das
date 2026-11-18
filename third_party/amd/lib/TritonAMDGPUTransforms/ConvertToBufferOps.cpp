@@ -41,6 +41,7 @@ namespace mlir {
 #include "TritonAMDGPUTransforms/Passes.h.inc"
 
 namespace {
+constexpr StringLiteral kUTCWarmupIdAttr = "hcu.utc_warmup.id";
 // ========================== HCU Utility Functions ==========================
 void collectAssumptionsForFuncArgPtr(ModuleOp mod, DenseMap<Value, SetVector<Operation *>> &assumptions) {
   mod.walk([&](LLVM::AssumeOp op) {
@@ -721,6 +722,26 @@ static Value resolveCacheSwizzleStride(Location loc, RankedTensorType ptrTensorT
                                           minRowPitchBytes, rewriter);
 }
 
+// A payload load tagged by the HCU UTC warmup pass must use the target's
+// cache-swizzle stride instead of the per-shape normalized stride, matching
+// the base/offset relationship the warmup request already primed.
+static bool hasUTCWarmupRequest(Operation *op) {
+  auto warmupId = op->getAttrOfType<IntegerAttr>(kUTCWarmupIdAttr);
+  if (!warmupId)
+    return false;
+
+  ModuleOp module = op->getParentOfType<ModuleOp>();
+  bool requestExists = false;
+  module.walk([&](Operation *candidate) {
+    auto candidateId = candidate->getAttrOfType<IntegerAttr>(kUTCWarmupIdAttr);
+    if (!candidateId || candidateId.getInt() != warmupId.getInt())
+      return;
+    if (isa<triton::amdgpu::UTCWarmupOp>(candidate))
+      requestExists = true;
+  });
+  return requestExists;
+}
+
 /// Insert `tt.assert` before each `amdgpu.buffer_{load,store}` so that the
 /// buffer instruction's element offset tensor encodes a byte offset in
 /// [0, 2^32-9] for active lanes (same field lowered to raw.ptr.buffer.* and
@@ -1118,9 +1139,23 @@ struct ConvertTritonLoadToBufferLoad : public mlir::OpRewritePattern<SourceOp> {
         // keeps its upstream meaning, so preserve it.
         if (archSupportsCacheSwizzle) {
           auto ptrTensorTy = cast<RankedTensorType>(ptr.getType());
-          blockStride = resolveCacheSwizzleStride(
-              op->getLoc(), ptrTensorTy, tensorOffset, rewriter,
-              bufferCacheSwizzleEnabled);
+          if (hasUTCWarmupRequest(op)) {
+            auto targetArch =
+                getAMDArch(op->template getParentOfType<ModuleOp>());
+            if (!targetArch || !AMD::supportsBufferCacheSwizzle(*targetArch))
+              return rewriter.notifyMatchFailure(
+                  op, "UTC warmup payload requires a supported target arch");
+            int32_t targetBytes =
+                AMD::supports32KiBCacheSwizzle(*targetArch) ? 32768 : 8192;
+            blockStride = maybeTruncateStrideToI32(
+                arith::ConstantIntOp::create(rewriter, op->getLoc(),
+                                             targetBytes, 32),
+                rewriter, op->getLoc(), op);
+          } else {
+            blockStride = resolveCacheSwizzleStride(
+                op->getLoc(), ptrTensorTy, tensorOffset, rewriter,
+                bufferCacheSwizzleEnabled);
+          }
         }
       }
 

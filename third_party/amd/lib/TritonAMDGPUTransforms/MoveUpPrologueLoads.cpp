@@ -20,6 +20,7 @@
 #include "mlir/Pass/PassManager.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "third_party/amd/include/Dialect/TritonAMDGPU/IR/Dialect.h"
 #include "llvm/ADT/STLExtras.h"
 
 namespace tt = mlir::triton;
@@ -31,6 +32,18 @@ namespace mlir {
 #include "TritonAMDGPUTransforms/Passes.h.inc"
 
 namespace {
+
+// UTC warmup requests are side-effecting address-translation priming. A
+// prologue load must never be hoisted above the request that warmed its pages,
+// including requests nested in the guarded `scf.if` the HCU pass generates.
+static bool containsUTCWarmupOp(Operation *op) {
+  if (isa<triton::amdgpu::UTCWarmupOp>(op))
+    return true;
+
+  bool found = false;
+  op->walk([&](triton::amdgpu::UTCWarmupOp) { found = true; });
+  return found;
+}
 
 // Find the earliest valid insertion point for the load op in its block.
 static Block::iterator findEarlyInsertionPoint(Block *block, tt::LoadOp load) {
@@ -46,9 +59,10 @@ static Block::iterator findEarlyInsertionPoint(Block *block, tt::LoadOp load) {
       continue;
     }
 
-    // Break at atomic, barrier and loop ops.
+    // Break at atomic, barrier and loop ops, and at UTC warmup requests.
     if (isa<tt::AtomicOpInterface, tt::AtomicPollOp, gpu::BarrierOp,
-            ttg::BarrierOp, scf::ForOp, scf::WhileOp>(&op)) {
+            ttg::BarrierOp, scf::ForOp, scf::WhileOp>(&op) ||
+        containsUTCWarmupOp(&op)) {
       insertPoint = Block::iterator(&op);
     }
   }

@@ -945,6 +945,9 @@ scf::ForOp cloneLoop(OpBuilder &builder, scf::ForOp source, Value lowerBound,
       replacement = tt::LoadOp::create(
           builder, load.getLoc(), ptr, mainMask, other,
           load.getCachePolicyAttr(), load.getIsVolatile());
+      // Preserve payload annotations, including the UTC request identifier,
+      // when removing the K mask from the main loop.
+      replacement->setDiscardableAttrs(load->getDiscardableAttrDictionary());
       mapping.map(load.getResult(), replacement.getResult());
       continue;
     }

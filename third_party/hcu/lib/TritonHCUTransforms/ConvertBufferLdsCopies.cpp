@@ -79,7 +79,8 @@ static bool preservesGlobalSource(Operation *op) {
           triton::amdgpu::MemoryCounterWaitOp, ROCDL::HCUAbarrierTryWaitOp,
           ROCDL::HCUAbarrierArriveOp, ROCDL::HCUAbarrierSeqOp,
           ROCDL::HCUAbarrierInitOp, ROCDL::HCUAbarrierInvOp,
-          triton::amdgpu::BufferLoadToLocalOp>(op))
+          triton::amdgpu::BufferLoadToLocalOp,
+          triton::amdgpu::UTCWarmupOp>(op))
     return true;
   if (auto intrinsic = dyn_cast<LLVM::CallIntrinsicOp>(op))
     return intrinsic.getIntrin() == "llvm.amdgcn.readfirstlane";

@@ -105,6 +105,29 @@ Value BufferEmitter::createResourceDescriptor(Value basePtr,
           LLVM::TruncOp::create(rewriter, loc, rewriter.getI16Type(), blockStride);
       Value strideSat = LLVM::AndOp::create(rewriter, loc, stride16b, mask14b);
       stride = LLVM::OrOp::create(rewriter, loc, enableSwizzle, strideSat);
+
+      // NMZ and ShaoBo encode the UTC warmup 32 KiB stride by setting
+      // stride_hi_2_0 to 0b010, i.e. descriptor bit 121 (flags bit 25).
+      // Only an explicit constant 32 KiB request takes this path. Ordinary
+      // dynamic strides never acquire extended descriptor bits, and there is
+      // no 16 KiB software mode.
+      //
+      // Known gfx938/gfx946 32 KiB correctness restriction: a buffer
+      // instruction forms its VA as base + offset. If different
+      // (base, offset) pairs reach the same VA, cache swizzle may allocate
+      // that address in different L1 sets. Reads and writes to the alias are
+      // then not guaranteed to remain ordered: a write may update memory
+      // while a read still observes stale data from L1. This issue does not
+      // apply when changing the base also guarantees that subsequent requests
+      // cannot reach any VA accessed through the previous base.
+      if (mlir::triton::AMD::supports32KiBCacheSwizzle(targetInfo.getArch())) {
+        auto constantOp = blockStride.getDefiningOp<LLVM::ConstantOp>();
+        if (constantOp) {
+          auto attr = dyn_cast<IntegerAttr>(constantOp.getValue());
+          if (attr && attr.getInt() == 32768)
+            flags |= 1 << 25;
+        }
+      }
     }
   }
 

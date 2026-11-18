@@ -646,6 +646,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.targ
     // CHECK: %[[MAIN_UPPER:.*]] = arith.subi {{.*}} {tt.divisibility = 32 : i32}
     // CHECK: scf.for {{.*}} to %[[MAIN_UPPER]] step %{{.*}}
     // CHECK: tt.load {{.*}}, %[[TOKEN_MASK]]
+    // CHECK-SAME: hcu.utc_warmup.id = 0 : i64
+    // CHECK: tt.load
+    // CHECK-SAME: hcu.utc_warmup.id = 1 : i64
     // CHECK: tt.dot
     // CHECK: } {hcu.block_pingpong.buffer_load_stage3
     // CHECK: scf.if
@@ -669,9 +672,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.targ
           : tensor<256x32xi1, #blocked_a>
       %b_mask = tt.broadcast %b_mask_1d
           : tensor<32x1xi1, #blocked_b> -> tensor<32x256xi1, #blocked_b>
-      %a = tt.load %a_iter, %a_mask
+      %a = tt.load %a_iter, %a_mask {hcu.utc_warmup.id = 0 : i64}
           : tensor<256x32x!tt.ptr<f16>, #blocked_a>
-      %b = tt.load %b_iter, %b_mask
+      %b = tt.load %b_iter, %b_mask {hcu.utc_warmup.id = 1 : i64}
           : tensor<32x256x!tt.ptr<f16>, #blocked_b>
       %dot_a = ttg.convert_layout %a
           : tensor<256x32xf16, #blocked_a> -> tensor<256x32xf16, #dot_a>

@@ -44,6 +44,7 @@ void addBlockPingpongPipeline(mlir::PassManager &pm,
 
 void init_triton_hcu_passes_ttgpuir(py::module_ &m) {
   using namespace mlir::triton;
+  ADD_PASS_WRAPPER_0("add_utc_warmup", mlir::createTritonHCUUTCWarmup);
   // HCU-specific passes whose implementations live in
   // third_party/hcu/lib/TritonHCUTransforms/ and TritonHCUToLLVM/.
   ADD_PASS_OPTION_WRAPPER_4("add_accelerate_matmul",
