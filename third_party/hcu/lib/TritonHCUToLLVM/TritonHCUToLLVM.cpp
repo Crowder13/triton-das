@@ -105,7 +105,8 @@ static void insertSchedBarrierBetweenABLoads(ModuleOp module) {
     if (isa_and_nonnull<ROCDL::SchedBarrier>(bLoad->getPrevNode()))
       return;
     OpBuilder builder(bLoad);
-    ROCDL::SchedBarrier::create(builder, bLoad.getLoc(), /*mask=*/0);
+    ROCDL::SchedBarrier::create(builder, bLoad.getLoc(),
+                              ROCDL::SchedGroupMask::none);
   });
 }
 

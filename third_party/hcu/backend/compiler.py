@@ -128,6 +128,12 @@ class HIPOptions:
     #    - see get_options_args() to get more options.
     sched_latency: str = 'none'
 
+    # MachineScheduler options forwarded to HCU clang. Defaults retain the
+    # register-pressure-aware scheduler and the gfx946 v2 scheduling model.
+    misched_regpressure: bool = True
+    amdgpu_enable_max_ilp_scheduling_strategy: bool = False
+    hcu_use_gfx946_sched_model_v2: bool = True
+
     # Extend options for HCU, used for buffer ops with cache swizzle enable or disalbe.
     # mls ignore this and enable default due to better performance.
     buffer_cache_swizzle: bool = False
@@ -490,6 +496,15 @@ class HIPBackend(BaseBackend):
 
         if options.enable_fp_fusion:
             options_args.extend(["-mllvm=-fp-fuse=fast"])
+
+        if not options.misched_regpressure:
+            options_args.append("-mllvm=-misched-regpressure=false")
+
+        if options.amdgpu_enable_max_ilp_scheduling_strategy:
+            options_args.append("-mllvm=-amdgpu-enable-max-ilp-scheduling-strategy=true")
+
+        if options.arch == "gfx946" and not options.hcu_use_gfx946_sched_model_v2:
+            options_args.append("-mllvm=-hcu-use-gfx946-sched-model-v2=false")
 
         # TEMP: DTK aillvm rejects amdgpuX.Y-amd-amdhsa from get_target_triple();
         # use classic triple so llir->amdgcn can reach captures(none) parse errors.

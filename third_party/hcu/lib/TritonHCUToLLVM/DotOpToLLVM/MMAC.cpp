@@ -370,7 +370,7 @@ struct DotOpMFMAConversionHelper {
         computeStrides({numRepB, numRepM, numRepN, elemsPerVec});
 
     if (getSchedBarrierBeforeMmacAttr(op))
-      ROCDL::SchedBarrier::create(rewriter, loc, /*mask=*/0);
+      ROCDL::SchedBarrier::create(rewriter, loc, ROCDL::SchedGroupMask::none);
 
     Value firstMfma;
     auto vecTy = vec_ty(dstElemTy, elemsPerVec);
@@ -405,7 +405,7 @@ struct DotOpMFMAConversionHelper {
     }
 
     if (getEmptyArriveAfterMmacAttr(op))
-      ROCDL::SchedBarrier::create(rewriter, loc, /*mask=*/0);
+      ROCDL::SchedBarrier::create(rewriter, loc, ROCDL::SchedGroupMask::none);
 
     // Originally, setprio (high) is set to the high-level dot op. After dot is
     // being lowered to the series of mfma operations, it should be moved next
@@ -880,7 +880,7 @@ struct ScaledDotOpMFMAConversionHelper : DotOpMFMAConversionHelper {
       innerKBound = numVecInKBase;
 
     if (getSchedBarrierBeforeMmacAttr(op))
-      ROCDL::SchedBarrier::create(rewriter, loc, /*mask=*/0);
+      ROCDL::SchedBarrier::create(rewriter, loc, ROCDL::SchedGroupMask::none);
 
     for (outerK = 0; outerK < outerKBound; outerK++) {
       for (int b = 0; b < numRepB; ++b) {
@@ -888,9 +888,11 @@ struct ScaledDotOpMFMAConversionHelper : DotOpMFMAConversionHelper {
           for (int n = 0; n < numRepN; ++n) {
             // Insert pingpong cluster barrier when needed.
             if (is2Step && currIter++ == halfPoint) {
-              ROCDL::SchedBarrier::create(rewriter, loc, 0);
+              ROCDL::SchedBarrier::create(rewriter, loc,
+                                          ROCDL::SchedGroupMask::none);
               ROCDL::SBarrierOp::create(rewriter, loc);
-              ROCDL::SchedBarrier::create(rewriter, loc, 0);
+              ROCDL::SchedBarrier::create(rewriter, loc,
+                                          ROCDL::SchedGroupMask::none);
             }
             Value acc = tb.undef(vecTy);
             for (unsigned v = 0; v < elemsPerVec; ++v) {
@@ -953,7 +955,7 @@ struct ScaledDotOpMFMAConversionHelper : DotOpMFMAConversionHelper {
     }
 
     if (getEmptyArriveAfterMmacAttr(op))
-      ROCDL::SchedBarrier::create(rewriter, loc, /*mask=*/0);
+      ROCDL::SchedBarrier::create(rewriter, loc, ROCDL::SchedGroupMask::none);
 
     // Originally, setprio (high) is set to the high-level dot op. After dot is
     // being lowered to the series of mfma operations, it should be moved next
