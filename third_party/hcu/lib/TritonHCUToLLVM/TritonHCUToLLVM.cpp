@@ -64,6 +64,7 @@ void populateBufferLdsLocalLoadPatterns(LLVMTypeConverter &typeConverter,
 } // namespace mlir::triton::HCU
 
 namespace mlir::triton::AMD {
+void annotateMlsBps(ModuleOp mod);
 void populateMLSOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                  const TargetInfo &targetInfo,
                                  RewritePatternSet &patterns,
@@ -274,6 +275,9 @@ struct ConvertTritonHCUToLLVM
         return signalPassFailure();
     }
 
+    // Resolve seq tracking before conversion mutates the CFG. Lowerings only
+    // read their own operation's annotation.
+    AMD::annotateMlsBps(mod);
     AMD::ModuleAxisInfoAnalysis axisInfoAnalysis(mod);
 
     // Emit logics to get threadId/blockIds/linearized clusterCTAId etc. and

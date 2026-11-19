@@ -2048,8 +2048,10 @@ public:
     auto srcElTy = srcTy.getElementType();
     auto dstElTy = dstTy.getElementType();
     if (isFloat(srcElTy) && isFloat(dstElTy)) {
-      auto rmode =
-          RoundingModeAttr::get(rewriter.getContext(), RoundingMode::RTNE);
+      // Widening conversions are exact and do not require a rounding mode.
+      RoundingModeAttr rmode;
+      if (srcElTy.getIntOrFloatBitWidth() > dstElTy.getIntOrFloatBitWidth())
+        rmode = RoundingModeAttr::get(rewriter.getContext(), RoundingMode::RTNE);
       return FpToFpOp::create(rewriter, loc, dstTy, v, rmode);
     }
     if (!isFloat(srcElTy) && isFloat(dstElTy))

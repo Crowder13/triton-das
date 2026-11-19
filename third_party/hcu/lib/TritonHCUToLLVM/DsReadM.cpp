@@ -556,6 +556,12 @@ struct HCUDsReadMConversion : public ConvertOpToLLVMPattern<LocalLoadOp> {
         return rewriter.notifyMatchFailure(
             op, "target has no BufferLds matrix-read profile");
     }
+    // Fold affine panel-view offsets into the base, as in 3.6.
+    Value smemBase =
+        !sharedEncoding &&
+                LLVM::SharedMemoryObject::isAffineSharedMemoryAccess(srcTy)
+            ? smemObj.getShmemAffineBase(loc, rewriter, srcTy)
+            : smemObj.getBase();
     auto b = TritonLLVMOpBuilder(loc, rewriter);
     auto [laneId, warpId] = getLaneAndWarpId(rewriter, loc);
     auto dotEnc = cast<DotOperandEncodingAttr>(dstTy.getEncoding());
@@ -569,17 +575,17 @@ struct HCUDsReadMConversion : public ConvertOpToLLVMPattern<LocalLoadOp> {
     SmallVector<SmallVector<Value>> elemsByKTile =
         sharedEncoding
             ? emitBufferLdsMatrixReads(loc, rewriter, b, smemPtrTy, elemTy,
-                                       smemObj.getBase(), laneId, warpNonK,
+                                       smemBase, laneId, warpNonK,
                                        getBufferLdsConfig(sharedEncoding),
                                        *plan)
             : plan->kind == DsReadMKind::B32
             ? emitB32Reads(loc, rewriter, b, smemPtrTy, elemTy,
-                           smemObj.getBase(), laneId, warpNonK, *plan)
+                           smemBase, laneId, warpNonK, *plan)
             : plan->kind == DsReadMKind::B16
             ? emitB16Reads(loc, rewriter, b, smemPtrTy, elemTy,
-                           smemObj.getBase(), laneId, warpNonK, *plan)
+                           smemBase, laneId, warpNonK, *plan)
             : emitB8Reads(loc, rewriter, b, smemPtrTy, elemTy,
-                          smemObj.getBase(), laneId, warpNonK, *plan);
+                          smemBase, laneId, warpNonK, *plan);
 
     SmallVector<Value> outVals = packDsReadMFragments(elemsByKTile, *plan);
     Value result = packLLElements(loc, typeConverter, outVals, rewriter, dstTy);

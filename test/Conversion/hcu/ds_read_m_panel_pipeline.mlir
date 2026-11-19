@@ -14,7 +14,8 @@
 #smem = #ttg.shared_memory
 
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "hip:gfx938", "ttg.threads-per-warp" = 64 : i32} {
-  // AICC exposes m32x8.b32 for the IEEE-f32 MMAC B fragment.
+  // AICC exposes m32x8.b32 for the IEEE-f32 MMAC B fragment. Its complete
+  // N32 x K8 tile uses canonical N-major flat staging.
   // CHECK-LABEL: llvm.func @flat_b32_staging
   // CHECK: llvm.call_intrinsic "llvm.hcu.ds.read.m32x8.b32"
   // CHECK: llvm.return
@@ -24,7 +25,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.targ
     tt.return
   }
 
-  // Arbitrary outer K/N problems use masked full physical tiles.
+  // Arbitrary outer K/N problems use masked/padded full physical tiles. The
+  // local B staging tile itself must remain a complete, representable 64x128
+  // flat B layout so every K16 x N32 fragment can use matrix reads.
   // CHECK-LABEL: llvm.func @flat_padded_b16_staging
   // CHECK-COUNT-4: llvm.call_intrinsic "llvm.hcu.ds.read.m32x16.b16"
   // CHECK-NOT: llvm.call_intrinsic "llvm.hcu.ds.read.m32x16.b16"
@@ -35,7 +38,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.targ
     tt.return
   }
 
-  // A shorter K extent must not issue a cooperative read beyond the view.
+  // B16 needs a complete K16 matrix-read tile. A shorter K extent must not
+  // accidentally issue a cooperative read beyond the logical local view.
   // CHECK-LABEL: llvm.func @short_k_fallback
   // CHECK-NOT: llvm.call_intrinsic "llvm.hcu.ds.read.m32x16.b16"
   // CHECK: llvm.return
@@ -56,7 +60,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.targ
     tt.return
   }
 
-  // A K16-aligned subslice is still eligible for one matrix read per half.
+  // A K16-aligned subslice is a pure base translation inside every physical
+  // N32 panel, so both halves remain eligible for one matrix read each.
   // CHECK-LABEL: llvm.func @panel_k_subslice
   // CHECK-COUNT-2: llvm.call_intrinsic "llvm.hcu.ds.read.m32x16.b16"
   tt.func public @panel_k_subslice() {
@@ -68,6 +73,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.targ
     tt.return
   }
 
+  // Bit8 rotates adjacent panel bases through physical K rows 0/1/2/3.  The
+  // read address XORs the same low panel-id bits back into k_addr and retains
+  // native ds_read_m lowering.
   // CHECK-LABEL: llvm.func @panel_b8_k_skew
   // CHECK: llvm.and {{.*}}, %{{.*}} : i32
   // CHECK: llvm.xor {{.*}}, %{{.*}} : i32
@@ -78,8 +86,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.targ
     tt.return
   }
 
-  // Cutting the logical N dimension no longer preserves the panel address
-  // space and must use generic local_load lowering.
+  // Cutting the logical N dimension no longer preserves the complete panel
+  // address space and must use generic local_load lowering.
   // CHECK-LABEL: llvm.func @panel_n_subslice
   // CHECK-NOT: llvm.call_intrinsic "llvm.hcu.ds.read.m32x16.b16"
   tt.func public @panel_n_subslice() {

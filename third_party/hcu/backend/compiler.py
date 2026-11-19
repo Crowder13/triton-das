@@ -71,6 +71,10 @@ class HIPOptions:
     matrix_instr_nonkdim: int = 0
     kpack: int = 1
     allow_flush_denorm: bool = False
+    # Distinguish omitted policy from an explicitly supplied False.
+    allow_flush_denorm_explicitly_set: bool = False
+    max_memory_cluster_dwords: int = None
+    assume_no_nans: bool = False
     max_num_imprecise_acc_default: int = 0
     backend_name: str = 'hip'
     instrumentation_mode: str = ""
@@ -240,6 +244,19 @@ class HIPBackend(BaseBackend):
             else:
                 args["enable_fp_fusion"] = knobs.language.default_fp_fusion
         args["enable_fp_fusion"] = knobs.language.fp_fusion_enabled(args["enable_fp_fusion"])
+
+        # Preserve the marker when reparsing serialized options.
+        if opts.get("allow_flush_denorm_explicitly_set") is None:
+            args["allow_flush_denorm_explicitly_set"] = opts.get("allow_flush_denorm") is not None
+
+        mem_cluster = args.get("max_memory_cluster_dwords")
+        if mem_cluster is not None:
+            mem_cluster = int(mem_cluster)
+            if mem_cluster not in (8, 16, 24, 32, 40, 48):
+                raise ValueError(
+                    "max_memory_cluster_dwords must be one of "
+                    f"8, 16, 24, 32, 40, 48; got {mem_cluster}")
+            args["max_memory_cluster_dwords"] = mem_cluster
 
         # Consume the legacy `instruction_sched_variant` option and map it to
         # `schedule_hint`. If both are present, keep the explicit schedule_hint.
@@ -473,7 +490,6 @@ class HIPBackend(BaseBackend):
 
         version_args = {
             "18": [
-                "-mllvm=-enable-hcu-approx-func-fp-math=true",
                 "-mllvm=-hcu-update-wait-by-reverse-search=true",
             ],
         }
@@ -776,6 +792,8 @@ class HIPBackend(BaseBackend):
         ## 3. __HIP_FTZ is default to 1 and not exposed as a kernel argument.
         ##    For now it is used as a controller for developers only.
         __HIP_FTZ = True
+        if options.allow_flush_denorm_explicitly_set:
+            __HIP_FTZ = options.allow_flush_denorm
         # Before TTGIR->LLVMIR: materialize func.* (noalias / attr passthrough)
         # and drop FuncOp/ModuleOp tt.hint.* (incl. mod.flag.*).
         hcu.passes.ttgpuir.add_apply_func_hints_and_clean(pm)
@@ -891,6 +909,13 @@ class HIPBackend(BaseBackend):
         # FIXME: Keep legacy HCU behavior from Triton 3.1.x, need check triton-llvm waves_per_eu {0} or {0, 0} why not eliminate
         # kernel_fn.add_fn_attr("amdgpu-waves-per-eu", f"{options.waves_per_eu}, {options.waves_per_eu}")
         kernel_fn.add_fn_attr("amdgpu-waves-per-eu", f"{options.waves_per_eu}")
+        if options.max_memory_cluster_dwords is not None:
+            kernel_fn.add_fn_attr(
+                "amdgpu-max-memory-cluster-dwords",
+                str(options.max_memory_cluster_dwords),
+            )
+        if options.assume_no_nans:
+            kernel_fn.add_fn_attr("no-nans-fp-math", "true")
         denormal_mode = "preserve-sign" if options.allow_flush_denorm else "ieee"
         kernel_fn.add_fn_attr("denormal-fp-math-f32", denormal_mode)
         if knobs.compilation.enable_asan:
