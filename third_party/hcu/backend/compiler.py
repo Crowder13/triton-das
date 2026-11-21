@@ -138,6 +138,10 @@ class HIPOptions:
     amdgpu_enable_max_ilp_scheduling_strategy: bool = False
     hcu_use_gfx946_sched_model_v2: bool = True
 
+    # WASP DS write -> ebarrier/abarrier -> DS read: omit the backend-forced
+    # lgkmcnt(0) at the barrier when True; callers manage DS completion.
+    disable_ebarrier_abarrier_ds_wait: bool = False
+
     # Extend options for HCU, used for buffer ops with cache swizzle enable or disalbe.
     # mls ignore this and enable default due to better performance.
     buffer_cache_swizzle: bool = False
@@ -512,6 +516,9 @@ class HIPBackend(BaseBackend):
 
         if options.enable_fp_fusion:
             options_args.extend(["-mllvm=-fp-fuse=fast"])
+
+        if options.disable_ebarrier_abarrier_ds_wait:
+            options_args.append("-mllvm=-hcu-disable-barrier-ds-wait")
 
         if not options.misched_regpressure:
             options_args.append("-mllvm=-misched-regpressure=false")
