@@ -463,6 +463,12 @@ struct MLSMatrixLoadToLocalOpConversion
                                    b.i32_val(mlInsnAttr.instrShape[dimIdx] / dimDivFactor));
               Value posGt = b.icmp_sgt(posEnd, llShape[dimIdx]);
               paddingLen = b.select(posGt, b.sub(posEnd, llShape[dimIdx]), b.i32_val(0));
+              // Count only OOB elements within this instruction, not the
+              // entire distance from the matrix boundary to its end.
+              Value maxPadding =
+                  b.i32_val(mlInsnAttr.instrShape[dimIdx] / dimDivFactor);
+              paddingLen = b.select(b.icmp_sgt(paddingLen, maxPadding),
+                                    maxPadding, paddingLen);
             }
 
             Value mPadding  = ((groupPaddingInY && mlsInsn->isRowMajor()) ||
@@ -647,9 +653,11 @@ private:
                                  : numRepsX < numRepsY;  // per numRepsY mls insts share same coordX ?
     bool needBoundaryPadding = boundaryCheckInfo[0] || boundaryCheckInfo[1];
     if (needBoundaryPadding) {
-      assert(!(boundaryCheckInfo[0] && boundaryCheckInfo[1]) && "both padding condition should not here!");
-      if (boundaryCheckInfo[1] && membersPerGroupInY)
-        membersPerGroupInY = false;
+      assert(!(boundaryCheckInfo[0] && boundaryCheckInfo[1]) &&
+             "both padding conditions should not be set");
+      // Instructions sharing a descriptor must keep the checked coordinate
+      // fixed, regardless of which grouping minimizes descriptor count.
+      membersPerGroupInY = boundaryCheckInfo[0];
     }
     mlOffsInY = membersPerGroupInY;
     bool groupPaddingInY = !mlOffsInY;
@@ -1248,21 +1256,28 @@ struct MLSMatrixStoreFromRegOpConversion
         Value paddingLenX = b.i32_val(0);
         Value paddingLenY = b.i32_val(0);
         if (boundaryCheckInfo[0]) {
-          Value coord = ldInBlkOffCoordMappings[iterIdx].first;
-          Value posEnd = b.add(
-              b.add(llBlockPos[0], coord),
-              b.i32_val(msInsnAttr.instrShape[0]));
-          paddingLenX = b.select(
-              b.icmp_sgt(posEnd, llShape[0]), b.sub(posEnd, llShape[0]),
-              b.i32_val(0));
+          Value ldInBlockOffCoordX = ldInBlkOffCoordMappings[iterIdx].first;
+          Value posEnd =
+              b.add(b.add(llBlockPos[0], ldInBlockOffCoordX),
+                    b.i32_val(msInsnAttr.instrShape[0]));
+          Value posGt = b.icmp_sgt(posEnd, llShape[0]);
+          paddingLenX =
+              b.select(posGt, b.sub(posEnd, llShape[0]), b.i32_val(0));
+          Value maxPadding = b.i32_val(msInsnAttr.instrShape[0]);
+          paddingLenX = b.select(b.icmp_sgt(paddingLenX, maxPadding),
+                                 maxPadding, paddingLenX);
         }
         if (boundaryCheckInfo[1]) {
-          Value posEnd = b.add(
-              b.add(llBlockPos[1], physicalCol),
-              b.i32_val(msInsnAttr.instrShape[1]));
-          paddingLenY = b.select(
-              b.icmp_sgt(posEnd, llShape[1]), b.sub(posEnd, llShape[1]),
-              b.i32_val(0));
+          Value ldInBlockOffCoordY = physicalCol;
+          Value posEnd =
+              b.add(b.add(llBlockPos[1], ldInBlockOffCoordY),
+                    b.i32_val(msInsnAttr.instrShape[1]));
+          Value posGt = b.icmp_sgt(posEnd, llShape[1]);
+          paddingLenY =
+              b.select(posGt, b.sub(posEnd, llShape[1]), b.i32_val(0));
+          Value maxPadding = b.i32_val(msInsnAttr.instrShape[1]);
+          paddingLenY = b.select(b.icmp_sgt(paddingLenY, maxPadding),
+                                 maxPadding, paddingLenY);
         }
         Value mPadding =
             mlsInsn->getMajorDimIndex() == 0 ? paddingLenX : paddingLenY;
@@ -1302,9 +1317,12 @@ struct MLSMatrixStoreFromRegOpConversion
               Value posEnd = b.add(
                   b.add(llBlockPos[dimIdx], coord),
                   b.i32_val(msInsnAttr.instrShape[dimIdx]));
-              paddingLen = b.select(
-                  b.icmp_sgt(posEnd, llShape[dimIdx]),
-                  b.sub(posEnd, llShape[dimIdx]), b.i32_val(0));
+              Value posGt = b.icmp_sgt(posEnd, llShape[dimIdx]);
+              paddingLen = b.select(posGt, b.sub(posEnd, llShape[dimIdx]),
+                                    b.i32_val(0));
+              Value maxPadding = b.i32_val(msInsnAttr.instrShape[dimIdx]);
+              paddingLen = b.select(b.icmp_sgt(paddingLen, maxPadding),
+                                    maxPadding, paddingLen);
             }
             Value mPadding =
                 ((groupPaddingInY && mlsInsn->isRowMajor()) ||
@@ -1382,8 +1400,7 @@ private:
     if (needBoundaryPadding) {
       assert(!(boundaryCheckInfo[0] && boundaryCheckInfo[1]) &&
              "both padding conditions should not be set");
-      if (boundaryCheckInfo[1] && membersPerGroupInY)
-        membersPerGroupInY = false;
+      membersPerGroupInY = boundaryCheckInfo[0];
     }
     mlOffsInY = membersPerGroupInY;
     bool groupPaddingInY = !mlOffsInY;
