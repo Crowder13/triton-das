@@ -1,5 +1,5 @@
 {
-  "llvm_hash": "5d893bda2de5fd87be217a40b11284604d8e53a0",
+  "llvm_hash": "ae76d28e26c7c486b48e3fde0422db4d152d5edd",
   "build_number": 1,
   "download_base": "http://42.228.13.241:18000/Jenkins/CompileDep/triton",
   "hygon_sha256sum": {},
