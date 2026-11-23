@@ -25,6 +25,7 @@
 #include "TritonAMDGPUTransforms/MfmaGroup.h"
 #include "TritonHCU/MlsGroup.h"
 #include "TritonHCU/ScaleMemoryPlan.h"
+#include "TritonHCUToLLVM/NativeScaleInfo.h"
 #include "TritonHCU/Utility.h"
 #include "TritonHCU/WaspSplitPlan.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
@@ -69,27 +70,16 @@ namespace {
 // separate mapping: within each N32, read even logical columns, then odd ones.
 // Neither mapping changes the logical LDS scale tensor or producer-warp count.
 //
-// Inspect original scale SSA, not adaptor values. The conversion driver keeps
-// replaced operations and their uses alive in rollback mode until conversion
-// commits, so this needs neither a module walk nor a cross-pattern cache.
-struct ScaleOperandInfo {
-  // B-scale logical N coordinates derived from the existing interleave2 layout.
-  std::optional<triton::LinearLayout> nPermutation;
-  // Number of contiguous Scale Buffer partitions, indexed by the consumer's
-  // M warp coordinate for A or N warp coordinate for B.
-  // Zero preserves the original storage mapping.
-  int64_t numScalePartitions = 0;
-  // MFMA tiles_per_warp along M (A) or N (B), used to recover logical groups.
-  int64_t tilesPerWarp = 0;
-};
-
+// Consumer geometry is analyzed before dialect conversion, while all scale
+// descriptors and their uses still belong to the original IR.
 static ScaleOperandInfo
 getScaleOperandInfo(triton::amdgpu::ScaleWriteOp write) {
-  if (write.getResult().use_empty())
+  auto uses = getScaleDotUses(write.getResult());
+  assert(succeeded(uses) && "scale uses must be verified before conversion");
+  if (uses->empty())
     return {};
-  auto dot = cast<triton::amdgpu::DotScaledOp>(
-      *write.getResult().getUsers().begin());
-  unsigned side = dot.getAScale() == write.getResult() ? 0 : 1;
+  auto dot = cast<triton::amdgpu::DotScaledOp>((*uses)[0]->getOwner());
+  unsigned side = (*uses)[0] == &dot.getAScaleMutable() ? 0 : 1;
   ScaleOperandInfo info;
   auto bType = dot.getB().getType();
   if (side) {
@@ -118,6 +108,10 @@ getScaleOperandInfo(triton::amdgpu::ScaleWriteOp write) {
                                type.getShape()[0] % 16 == 0 &&
                                groups % (waves * tpw) == 0 &&
                                (groups / waves) % plan.g == 0;
+  for (OpOperand *use : *uses)
+    partitionScalesByWarp &= cast<triton::amdgpu::DotScaledOp>(use->getOwner())
+                                 .getType()
+                                 .getEncoding() == dot.getType().getEncoding();
   if (partitionScalesByWarp) {
     info.numScalePartitions = waves;
     info.tilesPerWarp = tpw;
@@ -906,15 +900,15 @@ struct ScaledDotOpMFMAConversionHelper : DotOpMFMAConversionHelper {
     std::array<Value, 2> scaleWaveBases;
     std::array<ScaleMemoryPlan, 2> scalePlans;
     std::array<int64_t, 2> scaleColumns;
-    std::array<bool, 2> scalesPartitionedByWarp = {scales[0].numScalePartitions != 0,
-                                      scales[1].numScalePartitions != 0};
+    std::array<bool, 2> scalesPartitionedByWarp = {
+        scales[0].numScalePartitions != 0, scales[1].numScalePartitions != 0};
     auto tpw = mfmaLayout.getTilesPerWarp();
     auto prepareScales = [&] {
       Value warp = getUniformWarpId(op, rewriter, loc);
       auto buildBase = [&](Value scale, Value base, unsigned idx) {
         auto type = cast<triton::gpu::MemDescType>(scale.getType());
         auto plan = ScaleMemoryPlan::fromMemDesc(type);
-        scaleColumns[idx] = type.getShape()[1];
+        scaleColumns[idx] = type.getAllocShape()[1];
         scalePlans[idx] = plan;
         Value waveCoordinate =
             idx == 0 ? Value(tb.udiv(warp, tb.i32_val(warpsPerCTA[1])))
@@ -948,7 +942,8 @@ struct ScaledDotOpMFMAConversionHelper : DotOpMFMAConversionHelper {
                                                       (mn / tpw[idx]);
       return ScaleAddress{
           scaleWaveBases[idx],
-          scalePlans[idx].getRow(nonK, k * kDim / 32, scaleColumns[idx])};
+          scalePlans[idx].getRow(nonK, scales[idx].kOffset + k * kDim / 32,
+                                 scaleColumns[idx])};
     };
 
     return convertMatrix(op, adaptor, /*withScale=*/true, prepareScales,
@@ -1258,6 +1253,26 @@ struct ScaledDotOpMFMAConversionHelper : DotOpMFMAConversionHelper {
 } // namespace
 
 namespace mlir::triton::HCU {
+
+NativeScaleLoweringInfo analyzeNativeScaleOperands(ModuleOp mod) {
+  NativeScaleLoweringInfo info;
+  mod.walk([&](triton::amdgpu::ScaleWriteOp write) {
+    info[write.getOperation()][0] = getScaleOperandInfo(write);
+  });
+  mod.walk([&](triton::amdgpu::DotScaledOp dot) {
+    auto &operands = info[dot.getOperation()];
+    for (auto [idx, scale] : llvm::enumerate(
+             std::array<Value, 2>{dot.getAScale(), dot.getBScale()})) {
+      auto view = getScaleBufferView(scale);
+      auto allocation = info.find(view.allocation.getOperation());
+      assert(allocation != info.end() && "scale allocation must be analyzed");
+      operands[idx] = allocation->second[0];
+      operands[idx].kOffset = view.kOffset;
+    }
+  });
+  return info;
+}
+
 LogicalResult convertMFMA(triton::DotOp op, triton::DotOp::Adaptor adaptor,
                           const LLVMTypeConverter *typeConverter,
                           ConversionPatternRewriter &rewriter) {
@@ -1320,15 +1335,11 @@ LogicalResult convertScaledMFMA(triton::DotScaledOp op,
 LogicalResult convertScaledMFMA(triton::amdgpu::DotScaledOp op,
                                 triton::amdgpu::DotScaledOp::Adaptor adaptor,
                                 const LLVMTypeConverter *typeConverter,
-                                ConversionPatternRewriter &rewriter) {
-  assert(rewriter.getConfig().allowPatternRollback &&
-         "scale lowering inspects original descriptor SSA");
-  std::array<ScaleOperandInfo, 2> scales;
-  for (auto [idx, scale] :
-       llvm::enumerate(std::array<Value, 2>{op.getAScale(), op.getBScale()})) {
-    scales[idx] = getScaleOperandInfo(
-        scale.getDefiningOp<triton::amdgpu::ScaleWriteOp>());
-  }
+                                ConversionPatternRewriter &rewriter,
+                                const NativeScaleLoweringInfo &scaleInfo) {
+  auto info = scaleInfo.find(op.getOperation());
+  assert(info != scaleInfo.end() && "scale operands must be analyzed");
+  const auto &scales = info->second;
   // Scale operands reference allocated Scale Buffer storage.
   if (!isa<DotOperandEncodingAttr>(
           cast<RankedTensorType>(op.getA().getType()).getEncoding()) ||
@@ -1507,10 +1518,11 @@ emitCondWaveScaleWrite(triton::amdgpu::ScaleWriteOp op,
 LogicalResult convertScaleWrite(triton::amdgpu::ScaleWriteOp op,
                                 triton::amdgpu::ScaleWriteOp::Adaptor adaptor,
                                 const LLVMTypeConverter *converter,
-                                ConversionPatternRewriter &rewriter) {
-  assert(rewriter.getConfig().allowPatternRollback &&
-         "scale lowering inspects original descriptor SSA");
-  auto info = getScaleOperandInfo(op);
+                                ConversionPatternRewriter &rewriter,
+                                const NativeScaleLoweringInfo &scaleInfo) {
+  auto analyzed = scaleInfo.find(op.getOperation());
+  assert(analyzed != scaleInfo.end() && "scale allocation must be analyzed");
+  const auto &info = analyzed->second[0];
   auto loc = op.getLoc();
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   auto type = op.getResult().getType();

@@ -1,3 +1,4 @@
+#include "TritonHCUToLLVM/NativeScaleInfo.h"
 #include "mlir/Target/LLVMIR/ModuleTranslation.h"
 #include "mlir/Target/LLVMIR/LLVMTranslationInterface.h"
 #include "llvm/IR/IRBuilder.h"
@@ -23,11 +24,13 @@ LogicalResult convertScaledMFMA(triton::DotScaledOp op,
 LogicalResult convertScaledMFMA(triton::amdgpu::DotScaledOp op,
                                 triton::amdgpu::DotScaledOp::Adaptor adaptor,
                                 const LLVMTypeConverter *typeConverter,
-                                ConversionPatternRewriter &rewriter);
+                                ConversionPatternRewriter &rewriter,
+                                const NativeScaleLoweringInfo &scaleInfo);
 LogicalResult convertScaleWrite(triton::amdgpu::ScaleWriteOp op,
                                 triton::amdgpu::ScaleWriteOp::Adaptor adaptor,
                                 const LLVMTypeConverter *converter,
-                                ConversionPatternRewriter &rewriter);
+                                ConversionPatternRewriter &rewriter,
+                                const NativeScaleLoweringInfo &scaleInfo);
 } // namespace mlir::triton::HCU
 
 namespace {
@@ -52,7 +55,13 @@ template <typename ScaledDotOp>
 struct ScaledDotOpConversion : public ConvertOpToLLVMPattern<ScaledDotOp> {
   using Base = ConvertOpToLLVMPattern<ScaledDotOp>;
   using OpAdaptor = typename Base::OpAdaptor;
-  using Base::Base;
+  ScaledDotOpConversion(
+      LLVMTypeConverter &converter,
+      const mlir::triton::HCU::NativeScaleLoweringInfo &scaleInfo,
+      PatternBenefit benefit)
+      : Base(converter, benefit), scaleInfo(scaleInfo) {}
+
+  const mlir::triton::HCU::NativeScaleLoweringInfo &scaleInfo;
   LogicalResult
   matchAndRewrite(ScaledDotOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
@@ -61,19 +70,45 @@ struct ScaledDotOpConversion : public ConvertOpToLLVMPattern<ScaledDotOp> {
     if (!isa<mlir::triton::gpu::AMDMfmaEncodingAttr,
              mlir::triton::gpu::HCUMmacInterleave2EncodingAttr>(dEncoding))
       return failure();
-    return mlir::triton::HCU::convertScaledMFMA(
-        op, adaptor, this->getTypeConverter(), rewriter);
+    if constexpr (std::is_same_v<ScaledDotOp, triton::amdgpu::DotScaledOp>)
+      return mlir::triton::HCU::convertScaledMFMA(
+          op, adaptor, this->getTypeConverter(), rewriter, scaleInfo);
+    else
+      return mlir::triton::HCU::convertScaledMFMA(
+          op, adaptor, this->getTypeConverter(), rewriter);
   }
 };
 
 struct ScaleWriteOpConversion
     : public ConvertOpToLLVMPattern<triton::amdgpu::ScaleWriteOp> {
-  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+  ScaleWriteOpConversion(
+      LLVMTypeConverter &converter,
+      const mlir::triton::HCU::NativeScaleLoweringInfo &scaleInfo,
+      PatternBenefit benefit)
+      : ConvertOpToLLVMPattern(converter, benefit), scaleInfo(scaleInfo) {}
+
+  const mlir::triton::HCU::NativeScaleLoweringInfo &scaleInfo;
   LogicalResult
   matchAndRewrite(triton::amdgpu::ScaleWriteOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    return mlir::triton::HCU::convertScaleWrite(op, adaptor, getTypeConverter(),
-                                                rewriter);
+    return mlir::triton::HCU::convertScaleWrite(
+        op, adaptor, getTypeConverter(), rewriter, scaleInfo);
+  }
+};
+
+// Scale windows preserve the allocated base. Their logical K origins have
+// already been analyzed before dialect conversion.
+struct ScaleSubsliceConversion
+    : public ConvertOpToLLVMPattern<triton::gpu::MemDescSubsliceOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+  LogicalResult
+  matchAndRewrite(triton::gpu::MemDescSubsliceOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (!isa<triton::amdgpu::ScaleMemorySpaceAttr>(
+            op.getType().getMemorySpace()))
+      return failure();
+    rewriter.replaceOp(op, adaptor.getSrc());
+    return success();
   }
 };
 
@@ -150,10 +185,13 @@ public:
 namespace mlir::triton::HCU {
 void populateHCUDotOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                     RewritePatternSet &patterns,
+                                    const NativeScaleLoweringInfo &scaleInfo,
                                     PatternBenefit benefit) {
-  patterns.add<HCUDotOpConversion, ScaledDotOpConversion<triton::DotScaledOp>,
+  patterns.add<HCUDotOpConversion, ScaleSubsliceConversion>(typeConverter,
+                                                         benefit);
+  patterns.add<ScaledDotOpConversion<triton::DotScaledOp>,
                ScaledDotOpConversion<triton::amdgpu::DotScaledOp>,
-               ScaleWriteOpConversion>(typeConverter, benefit);
+               ScaleWriteOpConversion>(typeConverter, scaleInfo, benefit);
 }
 
 void registerHCUM0Translation(DialectRegistry &registry) {

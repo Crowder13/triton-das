@@ -1,3 +1,4 @@
+#include "TritonHCUToLLVM/NativeScaleInfo.h"
 #include "TritonHCU/Passes.h"
 #include "TritonHCU/BufferLdsPipeline.h"
 #include "TritonHCU/WaitCntHCUUtility.h"
@@ -60,6 +61,7 @@ void populateElementwiseOpToLLVMPatterns(
 void adjustModeRegister(ModuleOp mod, const AMD::TargetInfo &targetInfo);
 void populateHCUDotOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                     RewritePatternSet &patterns,
+                                    const NativeScaleLoweringInfo &scaleInfo,
                                     PatternBenefit benefit);
 void populateDsReadMToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                    RewritePatternSet &patterns,
@@ -266,6 +268,8 @@ struct ConvertTritonHCUToLLVM
 
     HCU::addWaitCntHCU(mod);
 
+    auto nativeScaleInfo = HCU::analyzeNativeScaleOperands(mod);
+
     // Lower functions
     {
       TritonLLVMFunctionConversionTarget funcTarget(*context);
@@ -336,7 +340,8 @@ struct ConvertTritonHCUToLLVM
                                                patterns, AMDBenefit);
     mlir::triton::populateConvertLayoutOpToLLVMPatterns(
         typeConverter, targetInfo, patterns, commonBenefit);
-    HCU::populateHCUDotOpToLLVMPatterns(typeConverter, patterns, HCUBenefit);
+    HCU::populateHCUDotOpToLLVMPatterns(typeConverter, patterns, nativeScaleInfo,
+                                     HCUBenefit);
     AMD::populateDotOpToLLVMPatterns(typeConverter, patterns, axisInfoAnalysis,
                                      AMDBenefit, /*restrictToMFMA=*/true);
     HCU::populateElementwiseOpToLLVMPatterns(typeConverter, patterns, ftz,

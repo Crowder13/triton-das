@@ -1274,6 +1274,8 @@ LogicalResult MemDescSubsliceOp::verify() {
   if (bool(srcEnc) != bool(dstEnc)) {
     return emitError("src and result must both have or not have an encoding");
   }
+  if (auto backendEncoding = dyn_cast_if_present<MemDescEncodingInterface>(srcEnc))
+    return backendEncoding.verifyMemDescSubslice(getOperation());
   if (!isa<SharedEncodingTrait>(srcEnc) || !isa<SharedEncodingTrait>(dstEnc)) {
     return emitError("src and dst must both be of shared memory encoding");
   }

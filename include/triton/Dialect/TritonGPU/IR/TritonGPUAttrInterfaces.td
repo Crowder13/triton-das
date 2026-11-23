@@ -16,7 +16,10 @@ def MemDescEncodingInterface : AttrInterface<"MemDescEncodingInterface"> {
       (ins "::llvm::function_ref<::mlir::InFlightDiagnostic()>":$emitError,
            "::llvm::ArrayRef<int64_t>":$shape, "::mlir::Type":$elementType,
            "::mlir::Attribute":$memorySpace, "bool":$mutableMemory,
-           "::llvm::ArrayRef<int64_t>":$allocShape)>
+           "::llvm::ArrayRef<int64_t>":$allocShape)>,
+    InterfaceMethod<"Verify a static subslice of this backend storage descriptor.",
+      "::mlir::LogicalResult", "verifyMemDescSubslice",
+      (ins "::mlir::Operation *":$op)>
   ];
 }
 
