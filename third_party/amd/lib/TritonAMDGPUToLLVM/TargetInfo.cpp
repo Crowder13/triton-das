@@ -326,22 +326,25 @@ Value TargetInfo::loadDShared(RewriterBase &rewriter, Location loc, Value ptr,
 
 Value TargetInfo::shuffleXor(RewriterBase &rewriter, Location loc, Value val,
                              int i) const {
-  return LLVM::AMD::shuffleXor(loc, rewriter, val, i, getISAFamily());
+  return LLVM::AMD::shuffleXor(loc, rewriter, val, i, getISAFamily(),
+                               getArch());
 }
 
 Value TargetInfo::shuffleUp(RewriterBase &rewriter, Location loc, Value val,
                             int i) const {
-  return LLVM::AMD::shuffleUp(loc, rewriter, val, i, getISAFamily());
+  return LLVM::AMD::shuffleUp(loc, rewriter, val, i, getISAFamily(), getArch());
 }
 
 Value TargetInfo::shuffleIdx(RewriterBase &rewriter, Location loc, Value val,
                              int i) const {
-  return LLVM::AMD::shuffleIdx(loc, rewriter, val, i, getISAFamily());
+  return LLVM::AMD::shuffleIdx(loc, rewriter, val, i, getISAFamily(),
+                               getArch());
 }
 
 Value TargetInfo::shuffleIdx(RewriterBase &rewriter, Location loc, Value val,
                              Value i) const {
-  return LLVM::AMD::shuffleIdx(loc, rewriter, val, i, getISAFamily());
+  return LLVM::AMD::shuffleIdx(loc, rewriter, val, i, getISAFamily(),
+                               getArch());
 }
 
 Value TargetInfo::permute(RewriterBase &rewriter, Location loc, Value a,
