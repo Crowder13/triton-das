@@ -312,7 +312,12 @@ def run_case(dtype, block_m, block_n, block_k, num_warps, *, multi_tile=False,
                 f"expected a {require_pipeline_buffers}-slot {layout_name} allocation for "
                 f"dtype={dtype} BM={block_m} BN={block_n} "
                 f"BK={block_k} warps={num_warps}")
-    if require_ds_read_m and not _has_expected_ds_read_m(h.asm, element_bits):
+    # Surplus warps can use the ordinary 16-column MMAC layout instead of
+    # 32-column matrix-read panels. This halves replicated MMAC work for
+    # BM16/BN32/W4 and BM16/BN64/W8. Do not require an opcode that would
+    # force the more replicated layout; flat LDS and numerical checks still
+    # apply. Within tile capacity, matrix reads remain a required contract.
+    if require_ds_read_m and capacity_ok and not _has_expected_ds_read_m(h.asm, element_bits):
         failures.append(
             f"expected ds_read_m{element_bits} opcode in asm for "
             f"dtype={dtype} BM={block_m} BN={block_n} BK={block_k} warps={num_warps}")

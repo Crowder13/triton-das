@@ -415,25 +415,105 @@ FailureOr<ScaleDotElemType> mlirTypeToScaledElemType(Type type) {
       .Case<Float4E2M1FNType>([](Type) { return ScaleDotElemType::E2M1; })
       .Default([](Type) { return failure(); });
 }
+// True when a reduce lies on the path from this dot's result to the A operand
+// of a chained dot, i.e. the head dot feeds a softmax-like reduction before
+// the tail dot. Unlike hasReduceInChainDots this ignores unrelated reduces
+// elsewhere in the region (e.g. GDN state-update chains).
+static bool headFeedsReducedChainTail(tt::DotOpInterface head) {
+  auto sameRegion = [&head](Operation *op) {
+    return op->getParentRegion() == head->getParentRegion();
+  };
+  ForwardSliceOptions fwdOpt;
+  fwdOpt.filter = sameRegion;
+  SetVector<Operation *> fwd;
+  getForwardSlice(head.getOperation(), &fwd, fwdOpt);
+  for (Operation *op : fwd) {
+    auto tail = dyn_cast<tt::DotOpInterface>(op);
+    if (!tail)
+      continue;
+    Operation *aDef = tail.getA().getDefiningOp();
+    if (!aDef)
+      continue;
+    BackwardSliceOptions bwdOpt;
+    bwdOpt.omitBlockArguments = true;
+    bwdOpt.filter = sameRegion;
+    SetVector<Operation *> bwd;
+    if (failed(getBackwardSlice(aDef, &bwd, bwdOpt)))
+      continue;
+    for (Operation *b : bwd)
+      if (isa<tt::ReduceOp>(b) && fwd.contains(b))
+        return true;
+  }
+  return false;
+}
+
 SmallVector<unsigned, 3>
 warpsPerTile(Operation *dotOp, ArrayRef<int64_t> shape, int numWarps,
              std::pair<int64_t, int64_t> shapePerWarp) {
+  // HCU extension for a chain dot whose head feeds a reduced tail:
+  //
+  //             head (M x N) -> row reduction -> tail
+  // old layout:  W warps on M, all W repeat the same rows
+  // new layout:  WM warps on M x WN warps on N (WM * WN = W)
+  //
+  // When M has fewer tiles than W, placing surplus warps on N gives the
+  // reduction useful parallel work and keeps the tail's layout compatible.
   auto rank = shape.size();
   // Case 1: Early exit for batched matmul
   if (rank == 3)
     return {static_cast<unsigned>(numWarps), 1, 1};
+  auto ttDotOp = cast<tt::DotOpInterface>(dotOp);
+  bool isHeadDot = isChainDotHeadInSameRegion(ttDotOp, 0);
+  bool isTailDot = isChainDotTail(ttDotOp);
+  bool hasReduction = hasReduceInChainDots(dotOp);
   // ZTODO: Need check to remove ?
   // Case for HCUs
   // FIXME: This is primarily an optimization for HCUs(gfx926/928/936), as more mmac
   //        layouts are supported on new-generation HCUs, here we need to return the
   //        appropriate warps based on different layouts currently in use.
-  if (hasReduceInChainDots(dotOp))
+  // When the output M cannot fill all warps, keeping every warp on M only
+  // replicates the head dot and the softmax elementwise work, and P still
+  // needs a cross-warp conversion to match the tail dot's K-split. Put the
+  // surplus warps on N in that case, mirroring the tail rule; the softmax
+  // row reductions then become cross-warp.
+  auto module = dotOp->getParentOfType<ModuleOp>();
+  // WASP owns partition geometry, including the single-Consumer case where
+  // no per-dot split plan is attached.
+  auto aType = cast<RankedTensorType>(ttDotOp.getA().getType()).getElementType();
+  auto bType = cast<RankedTensorType>(ttDotOp.getB().getType()).getElementType();
+  bool eligible = !module->hasAttr(HCU::kWaspPartitionWarpsAttrName) &&
+                  !HCU::getWaspSplitPlan(dotOp) && aType == bType &&
+                  (aType.isF16() || aType.isBF16());
+  if (hasReduction) {
+    bool head = isHeadDot && !isTailDot && headFeedsReducedChainTail(ttDotOp);
+    bool tail = isTailDot && !isChainDotHeadInSameRegion(ttDotOp, 1);
+    if (eligible && (head || tail)) {
+      int64_t mTiles = llvm::divideCeil(shape[0], shapePerWarp.first);
+      if (head) {
+        // Preserve the MR's head/tail conversion-friendly grid: even when
+        // N has fewer panels, fewer head warps can make the conversion to
+        // the tail more expensive. Do not infer speed from active warps alone.
+        int64_t wm = std::min<int64_t>(numWarps, mTiles);
+        int64_t wn = numWarps / wm;
+        int64_t nTiles = llvm::divideCeil(shape[1], shapePerWarp.second);
+        if (numWarps % wm == 0 && wm * std::min<int64_t>(wn, nTiles) > wm)
+          return {static_cast<unsigned>(wm), static_cast<unsigned>(wn)};
+        return {static_cast<unsigned>(numWarps), 1};
+      }
+      int64_t nWarps = 1;
+      // Use only full N panels and a dividing warp count. A narrow N must
+      // not assign more warps than there are distinct panels to compute.
+      while (numWarps % (2 * nWarps) == 0 &&
+             2 * nWarps <= numWarps / std::min<int64_t>(numWarps, mTiles) &&
+             2 * nWarps <= shape[1] / shapePerWarp.second)
+        nWarps *= 2;
+      return {static_cast<unsigned>(numWarps / nWarps),
+              static_cast<unsigned>(nWarps)};
+    }
     return {static_cast<unsigned>(numWarps), 1};
+  }
   // Case 2: For FA-like pattern, i.e. result of 1st tl.dot is used as the opA
   // of the 2nd dot, we will set warpsPerCTA differently for 1st and 2nd dot
-  auto ttDotOp = cast<tt::DotOpInterface>(dotOp);
-  bool isHeadDot = isChainDotHeadInSameRegion(ttDotOp, 0);
-  bool isTailDot = isChainDotTail(ttDotOp);
   // For the 1st dot in chain-dot, we always set warpsPerCTA={numWarps, 1}
   // because this eliminates
   // 1) inter-warp reduction in the softmax step.
@@ -1202,16 +1282,33 @@ public:
         isDsReadMTileShape(bK, bN, *dsReadMSpec) &&
         bK == oldAType.getShape()[1] && bN == retShape[1]) {
       unsigned tileM = mDim, tileN = 32;
+      auto fallbackTilesPerWarp = tilesPerWarp;
+      auto fallbackWarpsPerTile = warpsPerTile;
       tilesPerWarp = {tileM / mDim, tileN / nDim}; // {1, 2}
       warpsPerTile =
           warpsPerTileMFMA(dotOp, retShape, numWarps, {tileM, tileN});
       dsReadMStagingPlan = buildDsReadMStagingPlan(
-          dotOp, b, bElemType, mfmaInstr->aElementType,
-          mfmaInstr->bElementType, retShape, numWarps,
-          oldRetType.getEncoding(), bK, bN, kBase, kPack, *dsReadMSpec,
-          warpsPerTile, mDim);
-      if (dsReadMStagingPlan)
+          dotOp, b, bElemType, mfmaInstr->aElementType, mfmaInstr->bElementType,
+          retShape, numWarps, oldRetType.getEncoding(), bK, bN, kBase, kPack,
+          *dsReadMSpec, warpsPerTile, mDim);
+      if (dsReadMStagingPlan) {
         warpsPerTile = dsReadMStagingPlan->warpsPerTile;
+      } else {
+        // Rejecting explicit B staging does not invalidate the accumulator
+        // tiling. Keep complete panels on the already selected warp grid:
+        // generic operand lowering can still prove native matrix reads.
+        // Changing the grid or padding a panel can duplicate MMAC work, so
+        // restore both speculative choices in those cases.
+        bool keepPanelTiles =
+            ttg::getNumCTAs(oldRetType.getEncoding()) == 1 &&
+            warpsPerTile == fallbackWarpsPerTile &&
+            retShape[0] % (tileM * warpsPerTile[0]) == 0 &&
+            retShape[1] % (tileN * warpsPerTile[1]) == 0;
+        if (!keepPanelTiles) {
+          tilesPerWarp = std::move(fallbackTilesPerWarp);
+          warpsPerTile = std::move(fallbackWarpsPerTile);
+        }
+      }
       dsReadMDot = true;
     }
 
