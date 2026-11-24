@@ -35,7 +35,12 @@ LogicalResult convertScaledWMMA(triton::DotScaledOp op,
 
 namespace {
 struct DotOpConversion : public ConvertOpToLLVMPattern<triton::DotOp> {
-  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+  DotOpConversion(LLVMTypeConverter &typeConverter, PatternBenefit benefit,
+                  bool restrictToMFMA)
+      : ConvertOpToLLVMPattern(typeConverter, benefit),
+        restrictToMFMA(restrictToMFMA) {}
+
+  bool restrictToMFMA;
 
   LogicalResult
   matchAndRewrite(triton::DotOp op, OpAdaptor adaptor,
@@ -56,7 +61,10 @@ struct DotOpConversion : public ConvertOpToLLVMPattern<triton::DotOp> {
                                          "have a permutation-matrix linear "
                                          "layout");
 
-    if (isa<AMDMfmaEncodingAttr>(dEncoding)) {
+    if (auto mfma = dyn_cast<AMDMfmaEncodingAttr>(dEncoding)) {
+      // HCU patterns validate the instruction's layout capabilities.
+      if (restrictToMFMA && mfma.isHCUMmac())
+        return failure();
       return AMD::convertMFMA(op, adaptor, getTypeConverter(), rewriter);
     }
 
@@ -70,7 +78,12 @@ struct DotOpConversion : public ConvertOpToLLVMPattern<triton::DotOp> {
 
 struct ScaledDotOpConversion
     : public ConvertOpToLLVMPattern<triton::DotScaledOp> {
-  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+  ScaledDotOpConversion(LLVMTypeConverter &typeConverter, PatternBenefit benefit,
+                        bool restrictToMFMA)
+      : ConvertOpToLLVMPattern(typeConverter, benefit),
+        restrictToMFMA(restrictToMFMA) {}
+
+  bool restrictToMFMA;
 
   LogicalResult
   matchAndRewrite(triton::DotScaledOp op, OpAdaptor adaptor,
@@ -86,8 +99,11 @@ struct ScaledDotOpConversion
           op, "non-WMMA dot encoding must have a permutation-matrix linear "
               "layout");
 
-    if (isa<AMDMfmaEncodingAttr>(dEncoding))
+    if (auto mfma = dyn_cast<AMDMfmaEncodingAttr>(dEncoding)) {
+      if (restrictToMFMA && mfma.isHCUMmac())
+        return failure();
       return AMD::convertScaledMFMA(op, adaptor, getTypeConverter(), rewriter);
+    }
 
     llvm::report_fatal_error(
         "Unsupported DotScaleOp found when converting TritonGPU to LLVM.");
@@ -99,8 +115,8 @@ namespace mlir::triton::AMD {
 void populateDotOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                  RewritePatternSet &patterns,
                                  ModuleAxisInfoAnalysis &axisInfoAnalysis,
-                                 PatternBenefit benefit) {
-  patterns.add<DotOpConversion>(typeConverter, benefit);
-  patterns.add<ScaledDotOpConversion>(typeConverter, benefit);
+                                 PatternBenefit benefit, bool restrictToMFMA) {
+  patterns.add<DotOpConversion, ScaledDotOpConversion>(
+      typeConverter, benefit, restrictToMFMA);
 }
 } // namespace mlir::triton::AMD

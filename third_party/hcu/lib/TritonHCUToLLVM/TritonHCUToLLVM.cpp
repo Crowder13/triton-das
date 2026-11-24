@@ -46,6 +46,12 @@ using namespace mlir;
 // Forward declarations for HCU-specific lowering patterns defined in
 // ElementwiseOpToLLVMHCU.cpp and DotOpToLLVMHCU.cpp.
 namespace mlir::triton::HCU {
+void registerHCUM0Translation(DialectRegistry &registry);
+void addLocalBarrierForScaleMemory(ModuleAllocation *allocation);
+void populateFp4ToFpToLLVMPatterns(LLVMTypeConverter &converter,
+                                  RewritePatternSet &patterns,
+                                  const AMD::TargetInfo &targetInfo,
+                                  PatternBenefit benefit);
 void populateElementwiseOpToLLVMPatterns(
     LLVMTypeConverter &typeConverter, RewritePatternSet &patterns, bool ftz,
     ModuleAxisInfoAnalysis &axisInfoAnalysis, ModuleAllocation &allocation,
@@ -158,6 +164,11 @@ public:
                                   const TargetInfoBase &targetInfo,
                                   const DataLayoutAnalysis *analysis = nullptr)
       : TritonGPUToLLVMTypeConverter(ctx, options, targetInfo, analysis) {
+    addConversion([ctx](triton::gpu::MemDescType type) -> std::optional<Type> {
+      if (isa<triton::amdgpu::ScaleMemorySpaceAttr>(type.getMemorySpace()))
+        return IntegerType::get(ctx, 32);
+      return std::nullopt;
+    });
     addConversion([&](TensorDescType type) -> std::optional<Type> {
       return convertTensorDescType(type);
     });
@@ -208,6 +219,7 @@ struct ConvertTritonHCUToLLVM
   }
 
   void getDependentDialects(DialectRegistry &registry) const override {
+    triton::HCU::registerHCUM0Translation(registry);
     registry
         .insert<LLVM::LLVMDialect, NVVM::NVVMDialect, mlir::ROCDL::ROCDLDialect,
                 mlir::triton::amdgpu::TritonAMDGPUDialect>();
@@ -241,6 +253,8 @@ struct ConvertTritonHCUToLLVM
 
     if (targetInfo.requiresAliasInfoForAsyncOps())
       AMD::annotateLocalLoadsSyncedViaAsyncWait(mod);
+
+    HCU::addLocalBarrierForScaleMemory(&allocation);
 
     ModuleMembarAnalysis membarPass(allocation,
                                     mlir::triton::AMD::membarFilter);
@@ -320,7 +334,7 @@ struct ConvertTritonHCUToLLVM
         typeConverter, targetInfo, patterns, commonBenefit);
     HCU::populateHCUDotOpToLLVMPatterns(typeConverter, patterns, HCUBenefit);
     AMD::populateDotOpToLLVMPatterns(typeConverter, patterns, axisInfoAnalysis,
-                                     AMDBenefit);
+                                     AMDBenefit, /*restrictToMFMA=*/true);
     HCU::populateElementwiseOpToLLVMPatterns(typeConverter, patterns, ftz,
                                              axisInfoAnalysis, allocation,
                                              targetInfo, AMDBenefit);
@@ -375,8 +389,8 @@ struct ConvertTritonHCUToLLVM
     mlir::triton::AMD::populateTritonAMDGPUToLLVMPatterns(typeConverter,
                                                           patterns, targetInfo,
                                                           AMDBenefit);
-    mlir::triton::AMD::populateFp4ToFpToLLVMPatterns(typeConverter, patterns,
-                                                     targetInfo, AMDBenefit);
+    HCU::populateFp4ToFpToLLVMPatterns(typeConverter, patterns, targetInfo,
+                                      AMDBenefit);
     // TODO(thomas): this should probably be done in a separate step to not
     // interfere with our own lowering of arith ops. Add arith/math's patterns
     // to help convert scalar expression to LLVM.

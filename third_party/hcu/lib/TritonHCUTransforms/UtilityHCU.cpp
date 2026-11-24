@@ -1,5 +1,6 @@
 #include "TritonHCU/Utility.h"
 
+#include "TritonAMDGPUTransforms/MfmaGroup.h"
 #include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "llvm/ADT/ArrayRef.h"
@@ -62,6 +63,19 @@ ttg::MmacLayout resolveMmacLayout(ttg::MmacLayout forcedOrDefault,
       return ttg::MmacLayout::TRANSPOSE;
   }
   return layout;
+}
+
+LogicalResult validateMmacLayout(Operation *op, ttg::MmacLayout layout,
+                                 const MfmaIntrinsic &intrinsic) {
+  bool needsLit = layout == ttg::MmacLayout::INTERLEAVE ||
+                  layout == ttg::MmacLayout::INTERLEAVE_TRANSPOSE;
+  bool needsLts = layout == ttg::MmacLayout::TRANSPOSE ||
+                  layout == ttg::MmacLayout::INTERLEAVE_TRANSPOSE;
+  if ((needsLit && !intrinsic.supportsMmacLit) ||
+      (needsLts && !intrinsic.supportsMmacLts))
+    return op->emitError() << "MMAC layout " << ttg::stringifyMmacLayout(layout)
+                           << " is not supported by " << intrinsic.name;
+  return success();
 }
 
 FailureOr<std::pair<triton::DotOpInterface, unsigned>>

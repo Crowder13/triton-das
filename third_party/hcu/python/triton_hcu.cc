@@ -4,6 +4,7 @@
 #include "TritonAMDGPUTransforms/Passes.h"
 #include "TritonHCU/WaitCntHCUUtility.h"
 #include "TritonHCU/Passes.h"
+#include "TritonHCUToLLVM/Passes.h"
 #include "TritonHCU/BufferLdsEncoding.h"
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h"
 #include "mlir/Pass/PassManager.h"
@@ -99,12 +100,17 @@ void init_triton_hcu_passes_ttgpuir(py::module_ &m) {
       mlir::triton::gpu::createTritonGPUOptimizePartitionWarpsHCU, bool);
   ADD_PASS_WRAPPER_0("add_consumer_pingpong",
                      mlir::createTritonHCUConsumerPingpong);
+  ADD_PASS_OPTION_WRAPPER_1("add_scale_pipeline",
+                            mlir::createTritonHCUScalePipeline, bool);
+  ADD_PASS_WRAPPER_0("add_allocate_scale_buffer",
+                     mlir::triton::HCU::createAllocateScaleBuffer);
   m.def("add_to_llvmir",
         [](mlir::PassManager &pm, const std::string &arch, bool ftz) {
           pm.addPass(mlir::triton::createConvertTritonHCUToLLVMPass(arch, ftz));
         });
-  ADD_PASS_OPTION_WRAPPER_3("add_mls_stream_pipeline",
-                            mlir::createTritonHCUMlsStreamPipeline, int, int, int);
+  ADD_PASS_OPTION_WRAPPER_4("add_mls_stream_pipeline",
+                            mlir::createTritonHCUMlsStreamPipeline, int, int, int,
+                            bool);
   ADD_PASS_WRAPPER_0("add_mls_encoding_insertion",
                      mlir::createTritonHCUMlsEncodingInsertion);
   ADD_PASS_WRAPPER_0("add_mls_lowering_pass",

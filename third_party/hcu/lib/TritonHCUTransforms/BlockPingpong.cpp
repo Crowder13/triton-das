@@ -719,7 +719,7 @@ FailureOr<OriginalCandidate> matchOriginalCandidate(scf::ForOp loop,
       hasUnsupportedCopy = true;
     if (auto dot = dyn_cast<tt::DotOp>(op))
       dots.push_back(dot);
-    if (isa<tt::DotScaledOp>(op))
+    if (isa<tt::DotScaledOp, tta::DotScaledOp>(op))
       hasScaledDot = true;
     if (auto load = dyn_cast<tt::LoadOp>(op))
       loads.push_back(load);
@@ -1793,7 +1793,7 @@ FailureOr<ExpandedCandidate> matchExpandedCandidate(scf::ForOp loop) {
       hasUnsupportedCopy = true;
     if (auto dot = dyn_cast<tt::DotOp>(op))
       dots.push_back(dot);
-    if (isa<tt::DotScaledOp>(op))
+    if (isa<tt::DotScaledOp, tta::DotScaledOp>(op))
       hasScaledDot = true;
     if (auto load = dyn_cast<tt::LoadOp>(op))
       globalLoads.push_back(load);

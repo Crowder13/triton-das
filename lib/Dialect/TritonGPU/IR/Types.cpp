@@ -108,6 +108,9 @@ LogicalResult MemDescType::verify(function_ref<InFlightDiagnostic()> emitError,
   if (allocShape.size() < shape.size())
     return emitError()
            << "alloc shape must have at least as many dimensions as shape";
+  if (auto backendEncoding = dyn_cast_if_present<MemDescEncodingInterface>(encoding))
+    return backendEncoding.verifyMemDesc(emitError, shape, elementType,
+                                         memorySpace, mutableMemory, allocShape);
   auto layoutEncoding = dyn_cast_if_present<LayoutEncodingTrait>(encoding);
   if (!layoutEncoding ||
       !isa<nvidia_gpu::TensorMemoryEncodingAttr, SharedEncodingTrait,

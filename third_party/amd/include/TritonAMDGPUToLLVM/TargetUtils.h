@@ -53,10 +53,11 @@ enum class HCUISAFeature : uint64_t {
   MLS_FP6FP4    = MMAC_FP6FP4,
   MLS_B4        = MMAC_SCALE,
   CVT_FP8F32    = 1 << 5,
-  CVT_FP8F16    = 1 << 6,
+  CVT_SCALE_PK  = 1 << 6, // gfx946/gfx948 packed conversions with E8M0 scale.
   MMAC_ACC_FP16 = 1 << 7,
   MMAC_ACC_BF16 = 1 << 8,
   MMAC_F32_K8   = 1 << 9, // V_MMAC_16X16X8_F32 (f32 x f32); only gfx928/936/938. Other HCUs use 16x16x4_F32.
+  MMAC_WITH_SCALE = 1 << 10, // Query modifier for native scaled instructions.
 };
 
 inline constexpr HCUISAFeature operator~(HCUISAFeature feature) {

@@ -1690,14 +1690,23 @@ class TritonSemantic(Generic[TensorTy]):
         assert lhs.shape[-2].value >= min_dot_size[0] and lhs.shape[-1].value >= min_dot_size[2] \
             and rhs.shape[-1].value >= min_dot_size[1], \
                 f"Input shapes should have M >= {min_dot_size[0]}, N >= {min_dot_size[1]} and K >= {min_dot_size[2]}"
+        is_hcu = getattr(self.builder.options, "arch", None) in {
+            "gfx926", "gfx928", "gfx936", "gfx938", "gfx92a", "gfx946", "gfx948"
+        }
         if lhs.type.scalar.is_int():
             assert lhs.type.scalar == tl.int8, "only int8 supported!"
             _0 = self.builder.get_int32(0)
             ret_scalar_ty = tl.int32
         elif out_dtype.is_bf16():
-            raise ValueError(
-                "out_dtype=bfloat16 is unsupported. Please use out_dtype=float32/float16 and cast with `.to(tl.bfloat16)`"
-            )
+            if not is_hcu:
+                raise ValueError(
+                    "out_dtype=bfloat16 is unsupported. Please use out_dtype=float32/float16 and cast with `.to(tl.bfloat16)`"
+                )
+            _0 = self.builder.get_bf16(0)
+            ret_scalar_ty = tl.bfloat16
+        elif out_dtype.is_fp16() and is_hcu:
+            _0 = self.builder.get_fp16(0)
+            ret_scalar_ty = tl.float16
         elif lhs.type.scalar.is_fp32() or lhs.type.scalar.is_bf16():
             _0 = self.builder.get_fp32(0)
             ret_scalar_ty = tl.float32

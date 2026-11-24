@@ -922,6 +922,18 @@ static bool getBackwardSliceToPartition(Value v,
       if (!getBackwardSliceToPartition(dotOp->getOperand(2), partitionScheme,
                                        currentDim))
         return false;
+      if (auto scaled = dyn_cast<triton::DotScaledOp>(op)) {
+        // Both scale tensors use [M or N, K/32], irrespective of the
+        // corresponding matrix operand's K packing or orientation.
+        for (auto [side, scale] : llvm::enumerate(
+                 SmallVector<Value>{scaled.getAScale(), scaled.getBScale()}))
+          if (scale && (side == currentDim || partitionScheme.producerSliced) &&
+              !getBackwardSliceToPartition(
+                  scale, partitionScheme,
+                  side == currentDim ? 0
+                                     : DataPartitionScheme::noOpPartitionDim))
+            return false;
+      }
     } else if (isa<ttng::ReinterpretTensorDescOp, MakeTensorDescOp>(op)) {
       return true;
     } else if (auto allocOp = dyn_cast<triton::gpu::LocalAllocOp>(op)) {
@@ -2439,6 +2451,11 @@ static Operation *sliceOp(Operation *op, int offset, IRMapping &mappings,
       sliceOp(op->getOperand(otherOpndIndx), offset, mappings, reverseMappings,
               partitionScheme);
     }
+    if (auto scaled = dyn_cast<triton::DotScaledOp>(op))
+      for (auto [side, scale] : llvm::enumerate(
+               SmallVector<Value>{scaled.getAScale(), scaled.getBScale()}))
+        if (scale && (side == opndIndx || partitionScheme.producerSliced))
+          sliceOp(scale, offset, mappings, reverseMappings, partitionScheme);
     // Hanlde accumulator
     Value accumulator = cast<DotOpInterface>(op)->getOperand(2);
     sliceOp(accumulator, offset, mappings, reverseMappings, partitionScheme);

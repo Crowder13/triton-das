@@ -30,6 +30,8 @@ add_triton_library(TritonHCUTransforms
   MlsEncodingInsertion.cpp
   MlsStreamPipeline.cpp
   UTCWarmup.cpp
+  ScaleMemoryPlan.cpp
+  ScalePipeline.cpp
   MlsLowering.cpp
   UpdateAsyncWaitCount.cpp
   MmacGroup.cpp

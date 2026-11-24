@@ -673,6 +673,7 @@ chooseMfmaInstructionWithMLS(tt::DotOpInterface dot,
     inputKDim = std::min<unsigned>(inputKDim, selectedKTile);
   maybeMfmaIntrinsic = MfmaIntrinsic::selectFor(
       dot.getLoc(), mfmaVersion, 16, 16, inputKDim, aElemType, bElemType,
+      cType.getElementType(),
       /*withScale=*/withScale, /*allowXF32=*/false, features);
   if (failed(maybeMfmaIntrinsic))
     return emitError(dot.getLoc(), withScale
@@ -741,8 +742,8 @@ chooseMfmaInstruction(Location loc, int mfmaVersion, RankedTensorType cType,
     return failure();
   FailureOr<MfmaIntrinsic> maybeMfmaIntrinsic =
       MfmaIntrinsic::selectFor(loc, mfmaVersion, mDim, nDim, inputKSize,
-                               aElemType, bElemType, withScale, allowXF32,
-                               features);
+                               aElemType, bElemType, cType.getElementType(),
+                               withScale, allowXF32, features);
   // Fallback to FMA if the M/N dim is not supported by MFMA.
   if (failed(maybeMfmaIntrinsic)) {
     mlir::emitRemark(loc) << "Unable to select MFMA intrinsic for the request: "
@@ -793,7 +794,6 @@ FailureOr<MfmaIntrinsic> chooseMfmaInstruction(tt::DotScaledOp dot,
   using ::mlir::LLVM::AMD::scaleDotElemTypeToMLIRType;
   auto ctx = dot.getContext();
   int64_t inputKDim = dot.getA().getType().getShape().back();
-  llvm::dbgs() << "[chooseMfmaInstruction] inputKDim before : " << inputKDim << "\n";
   if (dot.getAElemType() == ScaleDotElemType::E2M1 && dot.getLhsKPack()) {
     // Since two fp4 are packed into int8, to get the correct K dim size, we
     // need to multiply it by 2.
@@ -801,12 +801,20 @@ FailureOr<MfmaIntrinsic> chooseMfmaInstruction(tt::DotScaledOp dot,
   }
   Type aElemType = scaleDotElemTypeToMLIRType(ctx, dot.getAElemType());
   Type bElemType = scaleDotElemTypeToMLIRType(ctx, dot.getBElemType());
+  // Only FP4 x FP4 can use K64. The shared F8F6F4 database key also
+  // contains that entry, so bound the search for all other format pairs.
+  if (dot.getAElemType() != ScaleDotElemType::E2M1 ||
+      dot.getBElemType() != ScaleDotElemType::E2M1)
+    inputKDim = std::min<int64_t>(inputKDim, 32);
   auto arch = getAMDArch(dot->getParentOfType<ModuleOp>());
   assert(arch.has_value() && "expected arch");
+  auto features = dot.getAScale() && dot.getBScale()
+                    ? deduceHCUISAFeature(*arch) | HCUISAFeature::MMAC_WITH_SCALE
+                    : deduceHCUISAFeature(*arch);
   return chooseMfmaInstruction(dot.getLoc(), mfmaVersion, dot.getC().getType(),
                                aElemType, bElemType, inputKDim, nonKDim,
                                /*withScale=*/true, /*allowXF32=*/false,
-                               /*features=*/HCUISAFeature::NONE, *arch);
+                               /*features=*/features, *arch);
 }
 FailureOr<MfmaIntrinsic> chooseMfmaInstruction(tt::DotScaledOp dot,
                                                int mfmaVersion, int nonKDim,
@@ -962,10 +970,11 @@ Value convertAndCastTensor(PatternRewriter &rewriter, Value value,
       castedTensor =
           arith::ExtUIOp::create(rewriter, loc, castedType, convertedTensor);
   } else {
-    if (oldElemType.isF16() && newElemType.isF32())
+    if ((oldElemType.isF16() || oldElemType.isBF16()) && newElemType.isF32())
       castedTensor =
           arith::ExtFOp::create(rewriter, loc, castedType, convertedTensor);
-    else if (oldElemType.isF32() && newElemType.isF16())
+    else if (oldElemType.isF32() &&
+             (newElemType.isF16() || newElemType.isBF16()))
       castedTensor =
           arith::TruncFOp::create(rewriter, loc, castedType, convertedTensor);
     else
@@ -1116,6 +1125,8 @@ public:
       mfmaInstr = chooseMfmaInstructionWithMLS(dotOp, mfmaVersion, nonKDim,
                                                aMatInfo, bMatInfo, features,
                                                waspPlan ? &*waspPlan : nullptr);
+      if (failed(mfmaInstr))
+        return failure();
     } else {
       // If mfmaVersion == 4 and both inputs are of F8F6F4 types, we will try to
       // use the V_MFMA_*_F8F6F4 instructions since it has higher FLOPs per cycle.
@@ -1204,13 +1215,7 @@ public:
       dsReadMDot = true;
     }
 
-    Type mfmaAccType;
-    if (oldRetType.getElementType().isIntOrIndex())
-      mfmaAccType = rewriter.getIntegerType(32);
-    else if (oldRetType.getElementType().isF64())
-      mfmaAccType = rewriter.getF64Type();
-    else
-      mfmaAccType = rewriter.getF32Type();
+    Type mfmaAccType = mfmaInstr->cElementType;
     // HCU MMAC only supports 16x16 instructions (no 4x64/64x4/32x32),
     // so isTransposed is always true as the 4x64 exception never applies.
     bool isTransposed = true;
@@ -1595,14 +1600,16 @@ class ScaledBlockedToScaledMFMAF8F6F4 final
   int nonKDim;
   MmacLayout mmacLayout;
   HCUISAFeature hcuFeatures;
+  bool &unsupportedPacking;
 public:
   ScaledBlockedToScaledMFMAF8F6F4(MLIRContext *context, int mfmaVersion,
                                   int nonKDim, MmacLayout mmacLayout,
                                   HCUISAFeature hcuFeatures,
+                                  bool &unsupportedPacking,
                                   PatternBenefit benefit = 1)
       : OpRewritePattern(context, benefit), mfmaVersion(mfmaVersion),
         nonKDim(nonKDim), mmacLayout(mmacLayout),
-        hcuFeatures(hcuFeatures) {}
+        hcuFeatures(hcuFeatures), unsupportedPacking(unsupportedPacking) {}
   LogicalResult matchAndRewrite(triton::DotScaledOp dotOp,
                                 PatternRewriter &rewriter) const override {
     using TensorValue = TypedValue<RankedTensorType>;
@@ -1655,6 +1662,17 @@ public:
     //   return rewriter.notifyMatchFailure(dotOp,
     //                                      "num_warps==1 is not supported");
     auto [aMatInfo, bMatInfo] = getDotOperandMatrixLoadInfo(dotOp, hcuFeatures);
+    // Plain-load M/N-packed FP4 needs a packed-transpose LDS lowering, which
+    // this target does not provide. Do not construct an unlowerable operation.
+    if ((hcuFeatures & HCUISAFeature::MMAC_FP6FP4) &&
+        ((!aMatInfo && !dotOp.getLhsKPack()) ||
+         (!bMatInfo && !dotOp.getRhsKPack()))) {
+      unsupportedPacking = true;
+      return dotOp.emitOpError(
+          "M/N-packed FP4 requires a supported MLS operand; "
+          "plain-load packed-transpose lowering is unavailable");
+    }
+
     bool useMatrixLoad = aMatInfo.has_value() || bMatInfo.has_value();
     auto waspPlan = HCU::getWaspSplitPlan(dotOp);
     unsigned aScaledExt = aMatInfo.has_value() ? MLS_GEN_SCALED_EXT(aMatInfo.value().mlsElemBitTyKind, aMatInfo.value().isNonKPack) : 0;
@@ -1664,6 +1682,8 @@ public:
       mfmaInstr = chooseMfmaInstructionWithMLS(dotOp, mfmaVersion, nonKDim,
                                                aMatInfo, bMatInfo, hcuFeatures,
                                                waspPlan ? &*waspPlan : nullptr);
+      if (failed(mfmaInstr))
+        return failure();
     } else {
       // Choose a suitable Scaled MFMA instruction for this scaled dot op.
       mfmaInstr = chooseMfmaInstruction(dotOp, mfmaVersion, nonKDim);
@@ -1671,6 +1691,7 @@ public:
         return rewriter.notifyMatchFailure(dotOp,
                                           "cannot choose scaled mfma intrinsic");
     }
+    Type mfmaAccType = mfmaInstr->cElementType;
     auto mDim = mfmaInstr->mDim;
     auto nDim = mfmaInstr->nDim;
     auto kDim = mfmaInstr->kDim;
@@ -1717,148 +1738,72 @@ public:
       mfmaEnc = ttg::AMDMfmaEncodingAttr::get(
           ctx, /*verison=*/mfmaVersion, warpsPerTile, {mDim, nDim, kDim},
           /*isTransposed=*/false, cgaLayout, tilesPerWarp,
-          oldRetType.getElementType().getIntOrFloatBitWidth(),
+          mfmaAccType.getIntOrFloatBitWidth(),
           effectiveMmacLayout);
     } else {
       mfmaEnc = ttg::AMDMfmaEncodingAttr::get(
           ctx, /*verison=*/mfmaVersion, warpsPerTile, {mDim, nDim, kDim},
           /*isTransposed=*/false, cgaLayout, {},
-          oldRetType.getElementType().getIntOrFloatBitWidth(),
+          mfmaAccType.getIntOrFloatBitWidth(),
           effectiveMmacLayout);
     }
     auto newRetType =
-        RankedTensorType::get(oldShape, oldRetType.getElementType(), mfmaEnc);
-    auto newAcc = ttg::ConvertLayoutOp::create(rewriter, dotOp.getC().getLoc(),
-                                              newRetType, dotOp.getC());
-    auto order = ttg::getMatrixOrder(rank, /*rowMajor=*/true);
-    auto standardOutDims = standardOutDimNames(ctx, rank);
-    // B4: For the mfma_scale_f32_*_f8f6f4 instructions, each thread consumes 16
-    // elements. But since two fp4 elements are packed into one int8, the kWidth is 8 for fp4.
-    // F8F6F4: For the mfma_scale_f32_*_f8f6f4 instructions, each thread consumes 8
-    // elements which is padding from fp4, so the kWidth is 8 for fp4 also.
-    const unsigned kWidth = kBase;
-    assert(kWidth == 8 || kWidth == 16);
-    using basisT = std::vector<std::vector<int32_t>>;
-    auto aShape = a.getType().getShape();
-    auto bShape = b.getType().getShape();
-    auto aEncLL = LinearLayout::empty();
-    auto bEncLL = LinearLayout::empty();
+        RankedTensorType::get(oldShape, mfmaAccType, mfmaEnc);
+    auto newAcc =
+        convertAndCastTensor(rewriter, dotOp.getC(), mfmaEnc, mfmaAccType);
     auto convertInputLayout = [&](TensorValue v,
                                   unsigned opIdx) -> TensorValue {
       auto vType = v.getType();
-      // auto newEnc =
-      //     DotOperandEncodingAttr::get(ctx, opIdx, mfmaEnc, kWidth/2);
-      auto newEnc = DotOperandEncodingAttr::get(ctx, opIdx, mfmaEnc, 8);
-      auto newEncA = DotOperandEncodingAttr::get(ctx, opIdx, mfmaEnc, 8, aScaledExt);
-      auto newEncB = DotOperandEncodingAttr::get(ctx, opIdx, mfmaEnc, 8, bScaledExt);
-      if (aMatInfo.has_value() && opIdx == 0) {
-        aEncLL *= newEncA.toLinearLayout(aShape);
+      bool matrixLoad =
+          opIdx == 0 ? aMatInfo.has_value() : bMatInfo.has_value();
+      unsigned scaledExt =
+          matrixLoad ? (opIdx == 0 ? aScaledExt : bScaledExt) : 0;
+      // Plain loads keep FP4 packed until MMAC lowering; MLS already supplies
+      // the register representation selected by its data-flow kind.
+      auto elemType = opIdx == 0 ? aElemType : bElemType;
+      unsigned kWidth = matrixLoad ? 8 : mfmaInstr->kBase;
+      if (!matrixLoad && elemType == ScaleDotElemType::E2M1)
+        kWidth /= 2;
+      auto newEnc =
+          DotOperandEncodingAttr::get(ctx, opIdx, mfmaEnc, kWidth, scaledExt);
+      bool kPacked = opIdx == 0 ? dotOp.getLhsKPack() : dotOp.getRhsKPack();
+      if (matrixLoad || kPacked) {
         auto newVType = RankedTensorType::get(vType.getShape(),
-        vType.getElementType(), newEncA);
+                                              vType.getElementType(), newEnc);
         return ttg::ConvertLayoutOp::create(rewriter, v.getLoc(), newVType, v);
-      } else if (bMatInfo.has_value() && opIdx == 1) {
-        bEncLL *= newEncB.toLinearLayout(bShape);
-        auto newVType = RankedTensorType::get(vType.getShape(),
-        vType.getElementType(), newEncB);
-        return ttg::ConvertLayoutOp::create(rewriter, v.getLoc(), newVType, v);
-      } else {
-        bool kPacked = opIdx == 0 ? dotOp.getLhsKPack() : dotOp.getRhsKPack();
-        if (kPacked == false) {
-          // This is FP4 with M/N packing. Create local alloc + local load here
-          // so we have control of the shared layout
-          // A, M packed: tensor<16x64xi8> --> 32x32
-          // B, N packed: tensor<64x16xi8> --> 32x32
-          SmallVector<int64_t> newShape(vType.getShape());
-          newShape[opIdx == 0 ? 0 : 1] = newShape[opIdx == 0 ? 0 : 1] * 2;
-          newShape[opIdx == 0 ? 1 : 0] = newShape[opIdx == 0 ? 1 : 0] / 2;
-          auto newVType =
-              RankedTensorType::get(newShape, vType.getElementType(), newEnc);
-          OpBuilder builder(dotOp);
-          auto srcEncoding = vType.getEncoding();
-          auto originalOrder = triton::gpu::getOrderForMemory(vType);
-          SmallVector<unsigned> newOrder = originalOrder;
-          if (opIdx == 1) {
-            newOrder = {1, 0};
-          } else {
-            newOrder = {0, 1};
-          }
-          auto sharedMemorySpace =
-              triton::gpu::SharedMemorySpaceAttr::get(vType.getContext());
-          auto tmpType = triton::gpu::MemDescType::get(
-              vType.getShape(), vType.getElementType(),
-              triton::gpu::SwizzledSharedEncodingAttr::get(
-                  v.getContext(), newEnc, vType.getShape(), newOrder,
-                  triton::gpu::getCGALayout(srcEncoding), vType.getElementType()),
-              sharedMemorySpace);
-          auto tmp = triton::gpu::LocalAllocOp::create(builder, dotOp.getLoc(),
-                                                       tmpType, v);
-          auto newConvert =
-              triton::amdgpu::LocalLoadPackedTransposedOp::create(
-                  builder, dotOp.getLoc(), newVType, tmp);
-          if (opIdx == 0) {
-            aShape = newConvert.getType().getShape();
-            aEncLL *= newEnc.toLinearLayout(aShape);
-          } else {
-            bShape = newConvert.getType().getShape();
-            bEncLL *= newEnc.toLinearLayout(bShape);
-          }
-          return newConvert;
-        } else {
-          if (opIdx == 0)
-            aEncLL *= newEnc.toLinearLayout(aShape);
-          else
-            bEncLL *= newEnc.toLinearLayout(bShape);
-          auto newVType = RankedTensorType::get(vType.getShape(),
-          vType.getElementType(), newEnc);
-          return ttg::ConvertLayoutOp::create(rewriter, v.getLoc(), newVType, v);
-        }
       }
+
+      // Convert M/N-packed FP4 through LDS into K-packed dot operands.
+      SmallVector<int64_t> newShape(vType.getShape());
+      newShape[opIdx == 0 ? 0 : 1] *= 2;
+      newShape[opIdx == 0 ? 1 : 0] /= 2;
+      auto newVType =
+          RankedTensorType::get(newShape, vType.getElementType(), newEnc);
+      SmallVector<unsigned> sharedOrder = opIdx == 0
+                                              ? SmallVector<unsigned>{0, 1}
+                                              : SmallVector<unsigned>{1, 0};
+      auto shared = ttg::SwizzledSharedEncodingAttr::get(
+          ctx, newEnc, vType.getShape(), sharedOrder,
+          ttg::getCGALayout(vType.getEncoding()), vType.getElementType());
+      auto tmpType =
+          ttg::MemDescType::get(vType.getShape(), vType.getElementType(),
+                                shared, ttg::SharedMemorySpaceAttr::get(ctx));
+      auto tmp = ttg::LocalAllocOp::create(rewriter, dotOp.getLoc(), tmpType, v);
+      return amdgpu::LocalLoadPackedTransposedOp::create(rewriter,
+          dotOp.getLoc(), newVType, tmp);
     };
     a = convertInputLayout(a, 0);
     b = convertInputLayout(b, 1);
-    StringAttr kWarp = StringAttr::get(ctx, "warp");
-    auto convertScaleLayout = [&](TensorValue scale,
-                                  llvm::ArrayRef<int64_t> valShape,
-                                  LinearLayout dotLL, int idx) -> Value {
-      if (bothScalesAbsent)
-        return Value();
-      SmallVector<int64_t> shape;
-      if (!scale) {
-        int64_t nonKDim = idx == 0 ? valShape[0] : valShape[1];
-        int64_t k = idx == 0 ? valShape[1] : valShape[0];
-        ScaleDotElemType &elemType = idx == 0 ? aElemType : bElemType;
-        int packSize = elemType == ScaleDotElemType::E2M1 ? 2 : 1;
-        shape = {nonKDim, k * packSize / 32};
-      } else {
-        shape = llvm::to_vector(scale.getType().getShape());
-      }
-      LinearLayout newLL = chooseScaledMfmaScaleLayout(
-          ctx, idx, shape, mDim, tilesPerWarp, warpsPerTile);
-      Attribute newScaleEncoding = ttg::LinearEncodingAttr::get(ctx, newLL);
-      // Scale's data type is always i8
-      auto newScaleType = RankedTensorType::get(shape, i8_ty, newScaleEncoding);
-      if (!scale) {
-        // 0x7F is 1.0 in E8M0
-        return arith::ConstantOp::create(rewriter, dotOp->getLoc(), newScaleType,
-                                         DenseElementsAttr::get(newScaleType,
-                                                                llvm::APInt(8, 0x7F)));
-      } else {
-        return ttg::ConvertLayoutOp::create(rewriter, scale.getLoc(), newScaleType,
-                                          scale);
-      }
-    };
-    auto newAScale =
-        convertScaleLayout(aScale, aShape, aEncLL, /*dotOperandIdx=*/0);
-    auto newBScale =
-        convertScaleLayout(bScale, bShape, bEncLL, /*dotOperandIdx=*/1);
-    auto newDot = triton::DotScaledOp::create(
-        rewriter, dotOp.getLoc(), newRetType, a, b, newAcc, newAScale, newBScale,
-        aElemType, bElemType, dotOp.getFastMath(), dotOp.getLhsKPack(),
+    auto newDot = triton::DotScaledOp::create(rewriter,
+        dotOp.getLoc(), newRetType, a, b, newAcc, aScale, bScale, aElemType,
+        bElemType, dotOp.getFastMath(), dotOp.getLhsKPack(),
         dotOp.getRhsKPack());
     if (waspPlan)
       HCU::setWaspSplitPlan(newDot, *waspPlan);
-    rewriter.replaceOpWithNewOp<ttg::ConvertLayoutOp>(dotOp, oldRetType,
-                                                      newDot);
+    Value dotOutput = convertAndCastTensor(rewriter, newDot->getResult(0),
+                                           oldRetType.getEncoding(),
+                                           oldRetType.getElementType());
+    rewriter.replaceOp(dotOp, dotOutput);
     return success();
   }
 };
@@ -2196,6 +2141,7 @@ struct TritonHCUAccelerateMatmulPass
     MLIRContext *context = &getContext();
     ModuleOp m = getOperation();
     RewritePatternSet mfmaPatterns(context);
+    bool unsupportedPacking = false;
     auto features = mlir::triton::HCU::deduceHCUISAFeature(archGenerationName);
     bool supportsMmacLayout = (features & HCUISAFeature::MMAC_LAYOUT) != 0;
     auto mmacLayout = mmacLayoutForce != -1 ? *ttg::symbolizeMmacLayout(mmacLayoutForce) : MmacLayout::MFMA;
@@ -2212,7 +2158,7 @@ struct TritonHCUAccelerateMatmulPass
           (features & HCUISAFeature::MMAC_FP6FP4)) {
         mfmaPatterns.add<::ScaledBlockedToScaledMFMAF8F6F4>(
             context, /*mfmaVersion=*/4, matrixInstructionSize, mmacLayout,
-            features,
+            features, unsupportedPacking,
             /*benefit=*/10);
       }
       mfmaPatterns.add<::BlockedToMFMA, ::ScaledBlockedToMFMA>(
@@ -2230,8 +2176,11 @@ struct TritonHCUAccelerateMatmulPass
     default:
       break;
     }
-    if (applyPatternsGreedily(m, std::move(mfmaPatterns)).failed())
+    if (applyPatternsGreedily(m, std::move(mfmaPatterns)).failed() ||
+        unsupportedPacking) {
       signalPassFailure();
+      return;
+    }
     RewritePatternSet patterns(context);
     patterns.add<AccelerateBlocked>(context, archGenerationName, /*benefit=*/1);
     if (applyPatternsGreedily(m, std::move(patterns)).failed())

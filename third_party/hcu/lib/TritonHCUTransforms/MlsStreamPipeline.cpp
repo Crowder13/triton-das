@@ -177,7 +177,7 @@ using LoadToStreamOpMap = llvm::MapVector<Operation *, StreamOpVariant>;
 // }
 
 AsyncCopyChainOps createAsyncCopy(tt::MatrixLoadOp loadOp, Value alloc,
-                                  Value extractIdx) {
+                                  Value extractIdx, int numBuffers) {
   OpBuilder builder(loadOp);
   Location loc = loadOp.getLoc();
 
@@ -200,10 +200,15 @@ AsyncCopyChainOps createAsyncCopy(tt::MatrixLoadOp loadOp, Value alloc,
   ttg::AsyncWaitOp waitOp =
       ttg::AsyncWaitOp::create(builder, loc, commitOp->getResult(0), 0);
 
-  // HCU TODO: if loadLoad with AsyncWait, membarFilter will stop insert
-  // barrier for WAR and lead to incorrect result.
-  auto maybeSharedLoad = tt::replaceUsesWithLocalLoad(
-      builder, loadOp->getResult(0), viewLoad /*, waitOp */);
+  // A LocalLoad token tells membar that AsyncWait already synchronizes this
+  // read with the async write. That is valid for multi-buffering, where the
+  // next MatrixLoadToLocal writes a different slot. With one slot, omitting
+  // the token preserves the true LocalLoad -> next MatrixLoadToLocal WAR.
+  auto maybeSharedLoad =
+      numBuffers == 1
+          ? tt::replaceUsesWithLocalLoad(builder, loadOp->getResult(0), viewLoad)
+          : tt::replaceUsesWithLocalLoad(builder, loadOp->getResult(0),
+                                         viewLoad, waitOp);
 
   return {copyOp, commitOp, waitOp, maybeSharedLoad};
 }
@@ -281,8 +286,14 @@ getSharedEncIfAllUsersAreDotEnc(Value loadedValue) {
     if (auto memDesc = dyn_cast<ttg::MemDescType>(userResType)) {
       // First time we find a shared encoding in the chain, save it and try to
       // use it if it is compatible with the other users.
-      tempAttr = cast<ttg::SwizzledSharedEncodingAttr>(memDesc.getEncoding());
-      if (!getSharedEncIfAllUsersAreDotEnc(userResult).has_value())
+      tempAttr =
+          dyn_cast<ttg::SwizzledSharedEncodingAttr>(memDesc.getEncoding());
+      if (!tempAttr)
+        return std::nullopt;
+      // An explicit allocation already specifies the LDS storage layout, even
+      // when its local_load result uses a normal blocked (scale) layout.
+      if (!isa<ttg::LocalAllocOp>(user) &&
+          !getSharedEncIfAllUsersAreDotEnc(userResult).has_value())
         return std::nullopt;
     } else {
       if (!(isa<ttg::ConvertLayoutOp>(user) ||
@@ -454,7 +465,7 @@ createStreamOps(const LoadToInfoMap &loadToInfo, scf::ForOp &forOp,
         loadToStreamOp[loadOp] = createStreamCopy(loadOp, alloc, extractIdx);
       }
     } else if (matrixLoadOp) {
-      loadToStreamOp[matrixLoadOp] = createAsyncCopy(matrixLoadOp, alloc, extractIdx);
+      loadToStreamOp[matrixLoadOp] = createAsyncCopy(matrixLoadOp, alloc, extractIdx, numBuffers);
     }
   }
 
@@ -478,8 +489,14 @@ loadOpsToIndirectionLevel(scf::ForOp forOp, bool pipelineWithoutDot,
         if (!seen.insert(op).second || excluded.count(op))
           return;
         if (isa<tt::LoadOp, tt::MatrixLoadOp>(op)) {
-          if (filterSmall && isa<tt::LoadOp>(op) &&
-              !canBeConvertedToAsyncLoad(cast<tt::LoadOp>(op), axisInfoAnalysis)) {
+          // Initialized LDS storage also supports narrow REG loads; the
+          // dword restriction applies only when selecting a native copy.
+          bool hasExplicitLdsAlloc =
+              op->hasOneUse() &&
+              isa<ttg::LocalAllocOp>(*op->getUsers().begin());
+          if (filterSmall && isa<tt::LoadOp>(op) && !hasExplicitLdsAlloc &&
+              !canBeConvertedToAsyncLoad(cast<tt::LoadOp>(op),
+                                         axisInfoAnalysis)) {
             return;
           }
           if (loadOpToIndLevel.count(op)) {
@@ -927,7 +944,8 @@ void scheduleAsyncCopy(const AsyncCopyChainOps &asyncOps, tt::MatrixLoadOp loadO
     schedule.insert(waitOp, stages[SCHED_ASYNC_WAIT],
                     clusters[SCHED_ASYNC_WAIT]);
 
-  if (maybeLocalLoadOp && stages[SCHED_LOCAL_LOAD] != stages[SCHED_COMPUTE] || forceSchedLocalLoad) {
+  if (maybeLocalLoadOp && (stages[SCHED_LOCAL_LOAD] != stages[SCHED_COMPUTE] ||
+                           forceSchedLocalLoad)) {
     scheduleLocalLoad(maybeLocalLoadOp, schedule, stages[SCHED_LOCAL_LOAD],
                       clusters[SCHED_LOCAL_LOAD]);
   }
@@ -945,9 +963,14 @@ void scheduleStreamCopy(const StreamCopyChainOps &streamOps,
                   clusters[SCHED_LOCAL_STORE]);
   schedule.insert(localStoreOp, stages[SCHED_LOCAL_STORE],
                   clusters[SCHED_LOCAL_STORE]);
-  if (maybeLocalLoadOp && stages[SCHED_LOCAL_LOAD] != stages[SCHED_COMPUTE] || forceSchedLocalLoad) {
-    scheduleLocalLoad(maybeLocalLoadOp, schedule, stages[SCHED_LOCAL_LOAD],
-                      clusters[SCHED_LOCAL_LOAD]);
+  if (stages[SCHED_LOCAL_LOAD] != stages[SCHED_COMPUTE] ||
+      forceSchedLocalLoad) {
+    // replaceUsesWithLocalLoad can fold an initialized local_alloc into the
+    // new view and retain its original readers instead of creating a load.
+    for (Operation *user : subviewOp.getResult().getUsers())
+      if (auto reader = dyn_cast<ttg::LocalLoadOp>(user))
+        scheduleLocalLoad(reader, schedule, stages[SCHED_LOCAL_LOAD],
+                          clusters[SCHED_LOCAL_LOAD]);
   }
 }
 
@@ -1155,6 +1178,7 @@ struct MlsPipelinePass : impl::TritonHCUMlsStreamPipelineBase<MlsPipelinePass> {
     ModuleOp moduleOp = getOperation();
     constexpr int localPrefetch = 0;
     bool useAsyncCopy = this->useAsyncCopy;
+    constexpr bool mlsUsesDirectToLds = true;
 
     SmallVector<scf::ForOp> loops;
     getOperation()->walk([&](scf::ForOp forOp) {
@@ -1188,15 +1212,20 @@ struct MlsPipelinePass : impl::TritonHCUMlsStreamPipelineBase<MlsPipelinePass> {
             << " is out of range, fallback to 0";
         globalPrefetchThis = 0;
       }
-      bool waitAtTail = false; // usePingpong && (numStagesThis == 3) && useAsyncCopy;
-      // The Python flag is derived from the kernel num_stages. tl.range can
-      // request 2 stages while that option is 1; 3.6 still uses one buffer.
-      bool singleBuffer = asyncCopySingleBuffer != 0;
-      if (numStagesThis == 2 && globalPrefetchThis == 0 &&
-          numStages != numStagesThis)
-        singleBuffer = true;
+      bool waitAtTail = false;
+      // A loop-level stage override must select the same legacy schedule as
+      // the equivalent kernel-level setting (3.6 behavior).
+      bool singleBuffer = !useAsyncCopy && numStagesThis == 2 &&
+                          globalPrefetchThis == 0 &&
+                          (asyncCopySingleBuffer != 0 ||
+                           numStages != numStagesThis);
+      bool hasLdsScale = llvm::any_of(
+          forOp.getOps<tt::DotScaledOp>(), [](tt::DotScaledOp dot) {
+            return dot.getAScale() || dot.getBScale();
+          });
+      singleBuffer &= !hasLdsScale;
       (void)pipelineLoop(forOp, numStagesThis, globalPrefetchThis, localPrefetch,
-                         useAsyncCopy, waitAtTail, singleBuffer);
+                         mlsUsesDirectToLds, waitAtTail, singleBuffer);
     }
 
     // NOTE: Leave empty for now, until we utilize customEpiloguePeeling

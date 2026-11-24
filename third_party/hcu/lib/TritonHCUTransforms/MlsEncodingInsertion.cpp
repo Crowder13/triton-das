@@ -220,21 +220,24 @@ FailureOr<MlsInsn> chooseMlsInstruction(tt::DotOpInterface dot, int opIdx,
   }
 
   MlsElemBitTyKind mlsElemBitTyKind = MlsElemBitTyKind::None;
-  if (auto dotScaled = dyn_cast<tt::DotScaledOp>(dot.getOperation())) {
-    auto dotScaledOp = cast<tt::DotScaledOp>(dot);
-    auto scaledElemType = opIdx == 0 ? dotScaled.getAElemType() : dotScaled.getBElemType();
-    if (scaledElemType == ScaleDotElemType::E2M1 && kMajor)
+  auto scaledElemType =
+      llvm::TypeSwitch<Operation *, std::optional<ScaleDotElemType>>(dot)
+          .Case<tt::DotScaledOp, tt::amdgpu::DotScaledOp>([&](auto scaled) {
+            return opIdx == 0 ? scaled.getAElemType() : scaled.getBElemType();
+          })
+          .Default([](Operation *) { return std::nullopt; });
+  if (scaledElemType) {
+    if (*scaledElemType == ScaleDotElemType::E2M1 && kMajor)
       logicalK *= 2;
 
-    auto dotEncoding = dyn_cast<ttg::DotOperandEncodingAttr>(
-        (opIdx == 0 ? dotScaledOp.getA().getType() : dotScaledOp.getB().getType())
-            .getEncoding());
-    auto mlsScaledExt = dotEncoding.getMlsScaledExt();
-    mlsElemBitTyKind = getMlsElemBitTyKind(mlsScaledExt);
-    if (scaledElemType != ScaleDotElemType::E2M1) {
+    auto operand = opIdx == 0 ? dot.getA() : dot.getB();
+    auto dotEncoding = cast<ttg::DotOperandEncodingAttr>(
+        cast<RankedTensorType>(operand.getType()).getEncoding());
+    mlsElemBitTyKind = getMlsElemBitTyKind(dotEncoding.getMlsScaledExt());
+    if (*scaledElemType != ScaleDotElemType::E2M1) {
       bool isF4Padding = isMlsPaddedBit4ElemTyKind(mlsElemBitTyKind);
       mlsElemBitTyKind =
-          scaleDotElemTypeToMlsElemBitTyKind(scaledElemType, isF4Padding);
+          scaleDotElemTypeToMlsElemBitTyKind(*scaledElemType, isF4Padding);
     }
   }
 
@@ -446,11 +449,18 @@ public:
 
       // 3. try to construct a mfma encoding for the matrix load
       constexpr unsigned mfmaVersion = 3;
+      // Standalone matrix loads have no dot consumer to request an accumulator.
+      Type accumulatorType = Float32Type::get(matrixOp.getContext());
+      if (elemType.isInteger(8))
+        accumulatorType = IntegerType::get(matrixOp.getContext(), 32);
+      else if (elemType.isF64())
+        accumulatorType = elemType;
       auto maybeMfmaInsn = MfmaIntrinsic::selectFor(matrixOp.getLoc(),
                                                     mfmaVersion,
                                                     16, 16,
                                                     blockK, elemType,
                                                     elemType,
+                                                    accumulatorType,
                                                     false, false,
                                                     HCUISAFeature::MAMC_FP8);
       if (failed(maybeMfmaInsn))

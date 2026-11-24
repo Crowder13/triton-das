@@ -18,6 +18,7 @@ inline bool isF8F6F4(mlir::Type type) {
 struct MfmaIntrinsic {
   // Chooses a suitable mfma instrinsic for the given input case.s.
   // The overload without HCUISAFeature is the upstream AMD version.
+  // HCU queries return the selected hardware accumulator in cElementType.
   static FailureOr<MfmaIntrinsic> selectFor(Location loc, int version,
                                             unsigned mDim, unsigned nDim,
                                             unsigned inputKDim,
@@ -27,6 +28,7 @@ struct MfmaIntrinsic {
                                             unsigned mDim, unsigned nDim,
                                             unsigned inputKDim,
                                             Type aElemType, Type bElemType,
+                                            Type cElemType,
                                             bool withScale, bool useTF32,
                                             HCUISAFeature features);
   // Gets the mfma intrinsic based on exact match of all parameters.
@@ -37,13 +39,16 @@ struct MfmaIntrinsic {
   static FailureOr<MfmaIntrinsic> get(Location loc, int version, unsigned mDim,
                                       unsigned nDim, unsigned kDim,
                                       Type aElemType, Type bElemType,
+                                      Type cElemType,
                                       bool withScale, bool useTF32,
                                       HCUISAFeature features);
 
   MfmaIntrinsic(StringRef symbol, unsigned m, unsigned n, unsigned k,
-                unsigned kB, Type aET, Type bET)
+                unsigned kB, Type aET, Type bET, Type cET = {},
+                bool supportsMmacLit = false, bool supportsMmacLts = false)
       : name(symbol), mDim(m), nDim(n), kDim(k), kBase(kB), aElementType(aET),
-        bElementType(bET) {}
+        bElementType(bET), cElementType(cET),
+        supportsMmacLit(supportsMmacLit), supportsMmacLts(supportsMmacLts) {}
 
   MfmaIntrinsic(const MfmaIntrinsic &other) = default;
   MfmaIntrinsic(MfmaIntrinsic &&other) = default;
@@ -65,6 +70,11 @@ struct MfmaIntrinsic {
 
   Type aElementType;
   Type bElementType;
+  Type cElementType;
+
+  // HCU instruction modifiers; AMD MFMA entries leave these false.
+  bool supportsMmacLit = false;
+  bool supportsMmacLts = false;
 };
 } // namespace mlir
 

@@ -17,7 +17,30 @@ using MfmaKey =
     std::tuple<unsigned /*version*/, unsigned /*mDim*/, unsigned /*nDim*/,
                TypeID /*aElemType*/, TypeID /*bElemType*/, TypeID /*cElemType*/>;
 
-// Returns a key for querying an MFMA intrinsic for the given parameters.
+struct MfmaMapValue {
+  StringRef symbol;
+  unsigned kDim;
+  unsigned kBase;
+  bool supportsLit = true;
+  bool supportsLts = true;
+};
+using MfmaMap = llvm::DenseMap<MfmaKey, SmallVector<MfmaMapValue, 2>>;
+
+class MfmaDatabase {
+public:
+  static const MfmaMap &get(MLIRContext *context) {
+    static MfmaDatabase db(context);
+    return db.mfmaMap;
+  }
+
+private:
+  explicit MfmaDatabase(MLIRContext *context);
+
+  MfmaMap mfmaMap;
+};
+
+
+// Returns the query key for an MFMA intrinsic.
 // Updates the passed-in A/B element type to the chosen MFMA intrinsic's A/B
 // element type if the chosen intrinsic is not a direct hit and will require
 // emulation.
@@ -26,7 +49,7 @@ using MfmaKey =
 // to query with "mismatches".
 MfmaKey composeMfmaKeyFor(Location loc, unsigned version, unsigned mDim,
                           unsigned nDim, Type &aElemType, Type &bElemType,
-                          bool withScale, bool useTF32,
+                          Type cElemType, bool withScale, bool useTF32,
                           HCUISAFeature features) {
   Type aET = aElemType, bET = bElemType;
   Builder b(aElemType.getContext());
@@ -38,6 +61,10 @@ MfmaKey composeMfmaKeyFor(Location loc, unsigned version, unsigned mDim,
     // For MXFP types, we have the same intrinsic, which uses FP4 as the key
     // in the MFMA map. So adjust to that.
     aET = bET = b.getType<Float4E2M1FNType>();
+    // Distinguish between v_mmac_f32_* and v_mmac_scale_f32_*,
+    // as v_mmac_scale_f32_* requires additional scale operands.
+    if (features & HCUISAFeature::MMAC_WITH_SCALE)
+      version = 5;
   } else if (useTF32 && aET.isF32() && bET.isF32()) {
     // In Triton we use fp32 with TF32 input precision to mean TF32 types.
     // In the MFMA map we use the proper TF32 type. So "fix" it here.
@@ -58,38 +85,52 @@ MfmaKey composeMfmaKeyFor(Location loc, unsigned version, unsigned mDim,
     aElemType = bElemType = aET = bET = b.getF16Type();
   }
 
-  bool cETIsI8 = isa<IntegerType>(aET) && isa<IntegerType>(bET) &&
-                 cast<IntegerType>(aET).getWidth() == 8 &&
-                 cast<IntegerType>(bET).getWidth() == 8;
-  bool cETIsFP16 = features & HCUISAFeature::MMAC_ACC_FP16;
-  bool cETIsBF16 = features & HCUISAFeature::MMAC_ACC_BF16;
-  auto cETID = cETIsI8 ? b.getI32Type().getTypeID() :
-              cETIsFP16 ? b.getType<Float16Type>().getTypeID() :
-              cETIsBF16 ? b.getType<BFloat16Type>().getTypeID() :
-              b.getType<Float32Type>().getTypeID();
-  return {version, mDim, nDim, aET.getTypeID(), bET.getTypeID(), cETID};
+  // cElemType is the user's requested output/accumulator type. The key must
+  // use an accumulator type supported by this instruction and target instead.
+  // Keep a fixed preference order: FP32 is the default for floating-point
+  // dots; integer and FP64 dots have their own unique database entries.
+  const MfmaMap &mfmaMap = MfmaDatabase::get(aElemType.getContext());
+  SmallVector<Type> supportedTypes;
+  for (Type type : {Type(b.getF32Type()), Type(b.getF16Type()),
+                    Type(b.getBF16Type()), Type(b.getI32Type()),
+                    Type(b.getF64Type())}) {
+    if ((type.isF16() && !(features & HCUISAFeature::MMAC_ACC_FP16)) ||
+        (type.isBF16() && !(features & HCUISAFeature::MMAC_ACC_BF16)))
+      continue;
+    MfmaKey key = {version, mDim, nDim, aET.getTypeID(), bET.getTypeID(),
+                   type.getTypeID()};
+    if (mfmaMap.count(key))
+      supportedTypes.push_back(type);
+  }
+
+  // One supported type: use it regardless of the request. Multiple types:
+  // retain the requested type if supported, otherwise use the first default.
+  // Only the key uses the hardware type; cElemType remains the user request.
+  Type intrinsicCType = cElemType;
+  if (!supportedTypes.empty() &&
+      (supportedTypes.size() == 1 ||
+       !llvm::is_contained(supportedTypes, cElemType)))
+    intrinsicCType = supportedTypes.front();
+
+  return {version, mDim, nDim, aET.getTypeID(), bET.getTypeID(),
+          intrinsicCType.getTypeID()};
+}
+
+// Recover the selected hardware type in the caller's context, not the user's
+// requested type. The database stores TypeIDs and can be reused across contexts.
+Type getAccumulatorTypeForKey(const MfmaKey &key, MLIRContext *context) {
+  Builder b(context);
+  for (Type type : {Type(b.getF32Type()), Type(b.getF16Type()),
+                    Type(b.getBF16Type()), Type(b.getI32Type()),
+                    Type(b.getF64Type())})
+    if (type.getTypeID() == std::get<5>(key))
+      return type;
+  llvm_unreachable("unsupported MMAC accumulator type");
 }
 
 //===----------------------------------------------------------------------===//
 // MFMA intrinsic map
 //===----------------------------------------------------------------------===//
-
-using MfmaMapValue =
-    std::tuple<StringRef /*symbol*/, unsigned /*kDim*/, unsigned /*kBase*/>;
-using MfmaMap = llvm::DenseMap<MfmaKey, SmallVector<MfmaMapValue, 2>>;
-
-class MfmaDatabase {
-public:
-  static const MfmaMap &get(MLIRContext *context) {
-    static MfmaDatabase db(context);
-    return db.mfmaMap;
-  }
-
-private:
-  explicit MfmaDatabase(MLIRContext *context);
-
-  MfmaMap mfmaMap;
-};
 
 MfmaDatabase::MfmaDatabase(MLIRContext *context) {
 // Macro for defining MFMA intrinsics at a specific gfx version.
@@ -160,28 +201,25 @@ MfmaDatabase::MfmaDatabase(MLIRContext *context) {
   TRITON_MMAC_v(3, m, n, aET, bET, cET, symbol, k, kBase),                     \
       TRITON_MMAC_v(4, m, n, aET, bET, cET, symbol, k, kBase)
 
-#define TRITON_MMAC_v4_2case(m, n, aET, bET, cET, symbol1, k1, kBase1,         \
+#define TRITON_MMAC_v_2case(v, m, n, aET, bET, cET, symbol1, k1, kBase1,       \
                              symbol2, k2, kBase2)                              \
   {                                                                            \
-    /*key=*/{4, m, n, aET.getTypeID(), bET.getTypeID(), cET.getTypeID()},      \
+    /*key=*/{v, m, n, aET.getTypeID(), bET.getTypeID(), cET.getTypeID()},      \
     /*value=*/{                                                                \
       {ROCDL::symbol1::getOperationName(), k1, kBase1},                        \
       {ROCDL::symbol2::getOperationName(), k2, kBase2},                        \
     }                                                                          \
   }
 
-// f32 x8/x4 share one key; reuse v4_2case for version 4.
-#define TRITON_MMAC_v3to4_2case(m, n, aET, bET, cET, symbol1, k1, kBase1,      \
-                                symbol2, k2, kBase2)                           \
-  {                                                                            \
-    /*key=*/{3, m, n, aET.getTypeID(), bET.getTypeID(), cET.getTypeID()},      \
-    /*value=*/{                                                                \
-      {ROCDL::symbol1::getOperationName(), k1, kBase1},                        \
-      {ROCDL::symbol2::getOperationName(), k2, kBase2},                        \
-    }                                                                          \
-  },                                                                           \
-      TRITON_MMAC_v4_2case(m, n, aET, bET, cET, symbol1, k1, kBase1, symbol2,  \
-                           k2, kBase2)
+#define TRITON_MMAC_v4_2case(m, n, aET, bET, cET, symbol1, k1, kBase1,         \
+                             symbol2, k2, kBase2)                              \
+  TRITON_MMAC_v_2case(4, m, n, aET, bET, cET, symbol1, k1, kBase1, symbol2,    \
+                       k2, kBase2)
+
+#define TRITON_MMAC_v5_2case(m, n, aET, bET, cET, symbol1, k1, kBase1,         \
+                             symbol2, k2, kBase2)                              \
+  TRITON_MMAC_v_2case(5, m, n, aET, bET, cET, symbol1, k1, kBase1, symbol2,    \
+                       k2, kBase2)
 
   Builder b(context);
   auto f64T = b.getF64Type();
@@ -203,16 +241,35 @@ MfmaDatabase::MfmaDatabase(MLIRContext *context) {
       TRITON_MMAC_v3to4(16, 16, tf32T, tf32T, f32T, mmac_f32_16x16x8tf32, 8, 2),
       // f32 inputs
       // mmac_f32_16x16x8f32 & mmac_f32_16x16x4f32
-      TRITON_MMAC_v3to4_2case(16, 16, f32T, f32T, f32T, mmac_f32_16x16x8f32, 8,
-                              2, mmac_f32_16x16x4f32, 4, 1),
+      // K8 exposes LIT and LTS; K4 exposes only LTS. Keep capabilities
+      // alongside each instruction rather than inferring them from dtype.
+      {{3, 16, 16, f32T.getTypeID(), f32T.getTypeID(), f32T.getTypeID()},
+       {{ROCDL::mmac_f32_16x16x8f32::getOperationName(), 8, 2},
+        {ROCDL::mmac_f32_16x16x4f32::getOperationName(), 4, 1, false, true}}},
+      {{4, 16, 16, f32T.getTypeID(), f32T.getTypeID(), f32T.getTypeID()},
+       {{ROCDL::mmac_f32_16x16x8f32::getOperationName(), 8, 2},
+        {ROCDL::mmac_f32_16x16x4f32::getOperationName(), 4, 1, false, true}}},
 
       // f16 inputs
       // mmac_f32_16x16x16xf16
       TRITON_MMAC_v3to4(16, 16, f16T, f16T, f32T, mmac_f32_16x16x16f16, 16, 4),
+      // mmac_f16_16x16x16f16
+      TRITON_MMAC_v(4, 16, 16, f16T, f16T, f16T, mmac_f16_16x16x16f16, 16, 4),
+      // mmac_bf16_16x16x16f16
+      TRITON_MMAC_v(4, 16, 16, f16T, f16T, bf16T, mmac_bf16_16x16x16f16, 16, 4),
+
+      // f64 inputs
+      // mmac_f64_16x16x4f64
+      {{4, 16, 16, f64T.getTypeID(), f64T.getTypeID(), f64T.getTypeID()},
+       {{ROCDL::mmac_f64_16x16x4f64::getOperationName(), 4, 1, false, true}}},
 
       // bf16 inputs
       // mmac_f32_16x16x16xbf16
       TRITON_MMAC_v3to4(16, 16, bf16T, bf16T, f32T, mmac_f32_16x16x16bf16, 16, 4),
+      // mmac_f16_16x16x16bf16
+      TRITON_MMAC_v(4, 16, 16, bf16T, bf16T, f16T, mmac_f16_16x16x16bf16, 16, 4),
+      // mmac_bf16_16x16x16bf16
+      TRITON_MMAC_v(4, 16, 16, bf16T, bf16T, bf16T, mmac_bf16_16x16x16bf16, 16, 4),
 
       // int8 inputs
       // mmac_i32_16x16x32i8
@@ -237,8 +294,8 @@ MfmaDatabase::MfmaDatabase(MLIRContext *context) {
                           mmac_bf16_16x16x32_f8f6f4, 32, 8),
 
       // scaled fp4
-      TRITON_MMAC_v4_2case(16, 16, fp4T, fp4T, f32T, mmac_scale_f32_16x16x64_fp4, 64, 16,
-                          mmac_scale_f32_16x16x32_f8f6f4, 32, 8),
+      TRITON_MMAC_v5_2case(16, 16, fp4T, fp4T, f32T, mmac_scale_f32_16x16x64_fp4, 64, 16,
+                           mmac_scale_f32_16x16x32_f8f6f4, 32, 8),
   };
 #if 0
   mfmaMap = {
@@ -377,15 +434,17 @@ MfmaDatabase::MfmaDatabase(MLIRContext *context) {
 FailureOr<MfmaIntrinsic>
 MfmaIntrinsic::selectFor(Location loc, int version, unsigned mDim,
                          unsigned nDim, unsigned inputKDim, Type aElemType,
-                         Type bElemType, bool withScale, bool useTF32,
+                         Type bElemType, Type cElemType, bool withScale, bool useTF32,
                          HCUISAFeature features) {
   const MfmaMap &mfmaMap = MfmaDatabase::get(aElemType.getContext());
-  MfmaKey key = composeMfmaKeyFor(loc, version, mDim, nDim, aElemType,
-                                  bElemType, withScale, useTF32, features);
+  MfmaKey key =
+      composeMfmaKeyFor(loc, version, mDim, nDim, aElemType, bElemType,
+                        cElemType, withScale, useTF32, features);
 
   auto it = mfmaMap.find(key);
   if (it == mfmaMap.end())
     return failure();
+  Type intrinsicCType = getAccumulatorTypeForKey(key, aElemType.getContext());
 
   ArrayRef<MfmaMapValue> values = it->second;
   // No MMAC_F32_K8: only expose f32 x4. NONE keeps both for layout kDim match.
@@ -394,31 +453,48 @@ MfmaIntrinsic::selectFor(Location loc, int version, unsigned mDim,
       aElemType.isF32() && !useTF32)
     values = values.take_back(1);
 
+  // The FP4 key also represents mixed F8/F6/F4 operands. The packed FP4
+  // instruction only accepts FP4 on both sides; mixed formats must use the
+  // F8F6F4 instruction even when the input K could fit a larger FP4 tile.
+  if (withScale && (features & HCUISAFeature::MMAC_FP6FP4) &&
+      (!isa<Float4E2M1FNType>(aElemType) ||
+       !isa<Float4E2M1FNType>(bElemType))) {
+    while (!values.empty() && values.front().symbol.ends_with(".fp4"))
+      values = values.drop_front();
+    if (values.empty())
+      return failure();
+  }
+
   // If We have more than one instrinsics, prefer those with a larger K.
-  for (const auto [symbol, k, kBase] : llvm::drop_end(values)) {
+  for (const auto [symbol, k, kBase, supportsLit, supportsLts] :
+       llvm::drop_end(values)) {
     if (inputKDim >= k) {
-      return MfmaIntrinsic(symbol, mDim, nDim, k, kBase, aElemType, bElemType);
+      return MfmaIntrinsic(symbol, mDim, nDim, k, kBase, aElemType, bElemType,
+                           intrinsicCType, supportsLit, supportsLts);
     }
   }
 
   // We always have one choice--the only / smallest-K intrinsic.
-  auto [symbol, k, kBase] = values.back();
-  return MfmaIntrinsic(symbol, mDim, nDim, k, kBase, aElemType, bElemType);
+  auto [symbol, k, kBase, supportsLit, supportsLts] = values.back();
+  return MfmaIntrinsic(symbol, mDim, nDim, k, kBase, aElemType, bElemType,
+                       intrinsicCType, supportsLit, supportsLts);
 }
 
 FailureOr<MfmaIntrinsic> MfmaIntrinsic::get(Location loc, int version,
                                             unsigned mDim, unsigned nDim,
                                             unsigned kDim, Type aElemType,
-                                            Type bElemType, bool withScale,
+                                            Type bElemType, Type cElemType, bool withScale,
                                             bool useTF32,
                                             HCUISAFeature features) {
   const MfmaMap &mfmaMap = MfmaDatabase::get(aElemType.getContext());
-  MfmaKey key = composeMfmaKeyFor(loc, version, mDim, nDim, aElemType,
-                                  bElemType, withScale, useTF32, features);
+  MfmaKey key =
+      composeMfmaKeyFor(loc, version, mDim, nDim, aElemType, bElemType,
+                        cElemType, withScale, useTF32, features);
 
   auto it = mfmaMap.find(key);
   if (it == mfmaMap.end())
     return failure();
+  Type intrinsicCType = getAccumulatorTypeForKey(key, aElemType.getContext());
 
   ArrayRef<MfmaMapValue> values = it->second;
   if (features != HCUISAFeature::NONE &&
@@ -427,12 +503,13 @@ FailureOr<MfmaIntrinsic> MfmaIntrinsic::get(Location loc, int version,
     values = values.take_back(1);
 
   auto match = llvm::find_if(values, [&](const MfmaMapValue &val) {
-    return std::get<1>(val) == kDim;
+    return val.kDim == kDim;
   });
   if (match == values.end())
     return failure();
 
-  auto [symbol, k, kBase] = *match;
-  return MfmaIntrinsic(symbol, mDim, nDim, k, kBase, aElemType, bElemType);
+  auto [symbol, k, kBase, supportsLit, supportsLts] = *match;
+  return MfmaIntrinsic(symbol, mDim, nDim, k, kBase, aElemType, bElemType,
+                       intrinsicCType, supportsLit, supportsLts);
 }
 } // namespace mlir

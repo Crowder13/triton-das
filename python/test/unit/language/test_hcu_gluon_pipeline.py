@@ -8,6 +8,9 @@ from triton.experimental import gluon as g
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.amd.hcu import (
     MmacLayout,
+    ScaleLayout,
+    scale_write,
+    dot_scaled,
     matrix_store,
     matrix_load,
     MmacInterleave2Layout,
@@ -677,3 +680,70 @@ def test_native_interleave2_mls_panel(matrix, dtype):
     assert "matrix_load_64x16_b8" not in compiled.asm["amdgcn"]
     torch.testing.assert_close(out.cpu(), (a.float() @ b.float().T).bfloat16(), atol=0, rtol=0)
 
+
+
+@g.jit
+def explicit_mxfp8(A, B, SA, SB, C, B_BANK: gl.constexpr, SCALE_MODE: gl.constexpr = 2,
+                   M: gl.constexpr = 64, N: gl.constexpr = 64):
+    regs: gl.constexpr = gl.BlockedLayout([1, 4], [4, 16], [4, 1], [1, 0])
+    mma: gl.constexpr = gl.amd.AMDMFMALayout(
+        mmac_layout=gl.amd.MmacLayout.LIT, version=4, instr_shape=[16, 16, 32], warps_per_cta=[2, 2])
+    r = gl.arange(0, M, gl.SliceLayout(1, regs))
+    k = gl.arange(0, 256, gl.SliceLayout(0, regs))
+    s = gl.arange(0, 8, gl.SliceLayout(0, regs))
+    av = gl.load(A + r[:, None] * 256 + k[None, :])
+    rb = gl.arange(0, N, gl.SliceLayout(1, regs))
+    bv = gl.load(B + rb[:, None] * 256 + k[None, :])
+    a = gl.convert_layout(av, gl.DotOperandLayout(0, mma, 8))
+    b = gl.convert_layout(bv.T, gl.DotOperandLayout(1, mma, 8))
+    sa = gl.allocate_shared_memory(gl.uint8, [M, 8], gl.SwizzledSharedLayout(1, 1, 1, [1, 0]))
+    sb = gl.allocate_shared_memory(gl.uint8, [N, 8], gl.SwizzledSharedLayout(1, 1, 1, [1, 0]))
+    sa.store(gl.load(SA + r[:, None] * 8 + s[None, :]))
+    sb.store(gl.load(SB + rb[:, None] * 8 + s[None, :]))
+    gl.thread_barrier()
+    if SCALE_MODE == 0:
+        tile: gl.constexpr = (16, 4)
+        stride: gl.constexpr = 8
+    elif SCALE_MODE == 1:
+        tile: gl.constexpr = (16, 8)
+        stride: gl.constexpr = 8
+    else:
+        tile: gl.constexpr = (32, 8)
+        stride: gl.constexpr = 16
+    scale_a = scale_write(sa, ScaleLayout(tile, stride, 0))
+    scale_b = scale_write(sb, ScaleLayout(tile, stride, B_BANK))
+    gl.thread_barrier()
+    acc = gl.full([M, N], 0, gl.float32, mma)
+    acc = dot_scaled(a, scale_a, "e4m3", b, scale_b, "e4m3", acc)
+    c = gl.convert_layout(acc, regs)
+    n = gl.arange(0, N, gl.SliceLayout(0, regs))
+    gl.store(C + r[:, None] * N + n[None, :], c)
+
+
+@pytest.mark.parametrize("m,n", [(64, 64), (8, 64), (64, 8), (8, 8)])
+@pytest.mark.parametrize("scale_mode", [0, 1, 2])
+def test_hcu_pipeline_scale_dot(scale_mode, m, n):
+    require_hcu()
+    options = {"num_warps": 4, "num_stages": 1, "use_async_copy": True}
+    rng = torch.Generator(device="cpu").manual_seed(3101)
+    data = (torch.randint(-8, 9, (m, 256), generator=rng).float() / 2).to(torch.float8_e4m3fn)
+    b = (torch.randint(-8, 9, (n, 256), generator=rng).float() / 2).to(torch.float8_e4m3fn)
+    sa = torch.randint(125, 130, (m, 8), generator=rng, dtype=torch.uint8)
+    sb = torch.randint(125, 130, (n, 8), generator=rng, dtype=torch.uint8)
+    a_real = data.float() * torch.exp2(sa.float() - 127).repeat_interleave(32, dim=1)
+    b_real = b.float() * torch.exp2(sb.float() - 127).repeat_interleave(32, dim=1)
+    expected = a_real @ b_real.T
+    sentinel = torch.full_like(expected, float("nan"))
+    kernel = explicit_mxfp8
+    options.update(B_BANK=1, SCALE_MODE=scale_mode, M=m, N=n)
+    a, c = data.cuda(), sentinel.cuda()
+    if min(m, n) < 16:
+        with pytest.raises(triton.CompilationError, match="scale_write requires at least 16 logical M/N rows"):
+            kernel[(1,)](a, b.cuda(), sa.cuda(), sb.cuda(), c, **options)
+        return
+    compiled = kernel[(1,)](a, b.cuda(), sa.cuda(), sb.cuda(), c, **options)
+    torch.testing.assert_close(c.cpu(), expected, rtol=0, atol=0, equal_nan=True)
+    assert "amdg.scale_write" in compiled.asm["ttgir"]
+    assert "amdg.dot_scaled" in compiled.asm["ttgir"]
+    assert "ds_scale_copy_ds2buf" in compiled.asm["amdgcn"]
+    assert "v_mmac_scale" in compiled.asm["amdgcn"]

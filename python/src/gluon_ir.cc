@@ -1519,7 +1519,7 @@ void init_gluon_ir(py::module_ &m) {
                  .getResult(0);
            })
       .def("get_hcu_mmac_instruction",
-           [](GluonOpBuilder &self, Type a, Type b, Type, unsigned maxK,
+           [](GluonOpBuilder &self, Type a, Type b, Type c, unsigned maxK,
               std::vector<unsigned> tile, unsigned version, unsigned layout,
               const std::string &arch) {
              if (tile.size() != 2 || maxK == 0)
@@ -1533,11 +1533,18 @@ void init_gluon_ir(py::module_ &m) {
                throw py::value_error(
                    "target does not support native MMAC layout modifiers");
              auto instruction = MfmaIntrinsic::selectFor(
-                 self.getLastLoc(), version, tile[0], tile[1], maxK, a, b,
+                 self.getLastLoc(), version, tile[0], tile[1], maxK, a, b, c,
                  false, false, triton::HCU::deduceHCUISAFeature(arch));
              if (failed(instruction))
                throw py::value_error(
                    "no native MMAC instruction for the requested dtype/geometry");
+             bool lit = layout == 2 || layout == 4;
+             bool lts = layout == 3 || layout == 4;
+             if ((lit && !instruction->supportsMmacLit) ||
+                 (lts && !instruction->supportsMmacLts))
+               throw py::value_error(
+                   "selected native MMAC instruction does not support the "
+                   "requested layout");
              return std::make_tuple(
                  std::vector<unsigned>{instruction->mDim, instruction->nDim,
                                        instruction->kDim},
@@ -1647,6 +1654,48 @@ void init_gluon_ir(py::module_ &m) {
              enableHcuGluonInlining(self.getContext());
              self.create<ROCDL::HCUAbarrierInvOp>(id);
            })
+      .def("get_hcu_scale_layout",
+       [](GluonOpBuilder &self, std::vector<int64_t> blockShape,
+          int64_t rowStride, int64_t bankXor) -> Attribute {
+         auto layout = ttag::ScaleEncodingAttr::getChecked(
+               [&] { return emitError(self.getLastLoc()); }, self.getContext(),
+               llvm::ArrayRef<int64_t>(blockShape), rowStride, bankXor);
+         if (!layout)
+           throw py::value_error("invalid HCU Scale Buffer layout");
+         return layout;
+       })
+      .def("get_hcu_scale_mem_desc_ty",
+       [](GluonOpBuilder &self, std::vector<int64_t> shape,
+          Attribute layout) -> Type {
+         if (!isa<ttag::ScaleEncodingAttr>(layout))
+           throw py::value_error("expected an HCU Scale Buffer layout");
+         auto type = ttg::MemDescType::getChecked(
+               [&] { return emitError(self.getLastLoc()); }, shape,
+               self.getBuilder().getI8Type(), layout,
+               ttag::ScaleMemorySpaceAttr::get(self.getContext()),
+               /*mutableMemory=*/false);
+         if (!type)
+           throw py::value_error("invalid HCU Scale Buffer descriptor");
+         return type;
+       })
+      .def("create_hcu_scale_write",
+       [](GluonOpBuilder &self, Type resultType, Value src, Value pred,
+          int32_t mode) -> Value {
+         // An unconditional write must not acquire a predicated lifetime.
+         if (matchPattern(pred, m_One()))
+           pred = Value();
+         return self.create<ttag::ScaleWriteOp>(
+             resultType, src, pred, Value(),
+             self.getBuilder().getI32IntegerAttr(mode), IntegerAttr());
+       })
+      .def("create_hcu_dot_scaled",
+       [](GluonOpBuilder &self, Value a, Value b, Value acc, Value aScale,
+          Value bScale, tt::ScaleDotElemType aFormat,
+          tt::ScaleDotElemType bFormat, bool lhsKPack, bool rhsKPack) -> Value {
+         return self.create<ttag::DotScaledOp>(
+             acc.getType(), a, b, acc, aScale, bScale, aFormat, bFormat,
+             /*fastMath=*/false, lhsKPack, rhsKPack);
+       })
       .def("get_hcu_mls_shared_layout",
            [](GluonOpBuilder &self, unsigned opIdx, std::vector<unsigned> tile,
               unsigned bits, unsigned kind, unsigned alt, unsigned version,

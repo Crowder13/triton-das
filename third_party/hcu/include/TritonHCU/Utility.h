@@ -9,6 +9,10 @@
 
 #include <utility>
 
+namespace mlir {
+struct MfmaIntrinsic;
+} // namespace mlir
+
 namespace mlir::triton::HCU {
 
 gpu::MmacLayout getMmacLayoutDefault(llvm::StringRef archGen);
@@ -22,6 +26,10 @@ gpu::MmacLayout resolveMmacLayout(gpu::MmacLayout forcedOrDefault,
                                   bool logicalIsTransposed,
                                   bool supportMmacLayout,
                                   llvm::ArrayRef<unsigned> instrShape);
+
+// Diagnose layout bits that the selected instruction cannot represent.
+LogicalResult validateMmacLayout(Operation *op, gpu::MmacLayout layout,
+                                 const MfmaIntrinsic &intrinsic);
 
 FailureOr<std::pair<DotOpInterface, unsigned>>
 getDotOpIdxFromMatrixLoad(triton::MatrixLoadOp matrixOp);

@@ -7,6 +7,19 @@
 
 include "triton/Dialect/TritonGPU/IR/TritonGPUAttrBase.td"
 
+def MemDescEncodingInterface : AttrInterface<"MemDescEncodingInterface"> {
+  let cppNamespace = "::mlir::triton::gpu";
+  let description = [{Verify backend storage descriptors with a non-shared encoding.}];
+  let methods = [
+    InterfaceMethod<"Verify the shape, element type and memory space of a descriptor.",
+      "::mlir::LogicalResult", "verifyMemDesc",
+      (ins "::llvm::function_ref<::mlir::InFlightDiagnostic()>":$emitError,
+           "::llvm::ArrayRef<int64_t>":$shape, "::mlir::Type":$elementType,
+           "::mlir::Attribute":$memorySpace, "bool":$mutableMemory,
+           "::llvm::ArrayRef<int64_t>":$allocShape)>
+  ];
+}
+
 def LayoutEncodingTrait : AttrInterface<"LayoutEncodingTrait"> {
   let cppNamespace = "::mlir::triton::gpu";
   let description = [{

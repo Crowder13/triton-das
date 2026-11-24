@@ -17,6 +17,12 @@ bool filterAsyncLocalLoadsDependencies(Operation *op1, Operation *op2,
     return op->hasTrait<mlir::OpTrait::GlobalToLocalCopyTrait>();
   };
   auto isLocalLoadWithAsyncWaitToken = [](Operation *op) {
+    // Scale Buffer hazards are separate; this token orders the LDS read only.
+    if (auto write = dyn_cast<triton::amdgpu::ScaleWriteOp>(op)) {
+      Value token = write.getToken();
+      return token && isa_and_nonnull<triton::gpu::AsyncWaitOp,
+                                     triton::amdgpu::AsyncWaitOp>(token.getDefiningOp());
+    }
     auto localLoad = llvm::dyn_cast<triton::gpu::LocalLoadOp>(op);
     return localLoad && isSyncedViaAsyncWait(localLoad);
   };
@@ -36,7 +42,7 @@ bool filterAsyncLocalLoadsDependencies(Operation *op1, Operation *op2,
             })
         .Case<triton::amdgpu::AsyncTDMGatherOp>(
             [](auto op) -> SmallVector<Value> { return {op.getDst()}; })
-        .Case<triton::gpu::LocalLoadOp>(
+        .Case<triton::gpu::LocalLoadOp, triton::amdgpu::ScaleWriteOp>(
             [](auto op) -> SmallVector<Value> { return {op.getSrc()}; })
         .Default([](Operation *) { return SmallVector<Value>{}; });
   };

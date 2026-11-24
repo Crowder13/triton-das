@@ -204,7 +204,8 @@ def _mma_scaled(a, a_scale, a_format, b, b_scale, b_format, acc, scale_fn, seman
         scale_value = _unwrap_if_constexpr(scale)
         if scale_value is None:
             scale_dtype, scale_value = _get_default_scale_dtype_and_unit_value(op_idx)
-        elif isinstance(scale_value, int):
+        elif isinstance(scale_value, int) or (isinstance(scale_value, ttgl.tensor)
+                                              and scale_value.dtype.is_int()):
             scale_dtype = ttgl.uint8
         elif isinstance(scale_value, float):
             scale_dtype = ttgl.float8e4nv

@@ -16,6 +16,7 @@
 #include "triton/Dialect/Distributed/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "TritonHCU/RegisterPasses.h"
+#include "TritonHCUToLLVM/Passes.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonInstrument/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
@@ -145,6 +146,7 @@ inline void registerTritonDialects(mlir::DialectRegistry &registry) {
   mlir::registerConSanAMDHooks();
   // HCU passes
   mlir::registerTritonHCUPasses();
+  mlir::triton::HCU::registerTritonHCUToLLVMPasses();
 
   // NVWS passes
   mlir::triton::registerNVWSTransformsPasses();

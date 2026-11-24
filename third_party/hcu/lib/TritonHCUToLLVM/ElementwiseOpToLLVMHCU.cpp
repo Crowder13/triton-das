@@ -1,5 +1,6 @@
 #include "Dialect/TritonAMDGPU/IR/Dialect.h"
 #include "TritonAMDGPUToLLVM/GCNAsmFormat.h"
+#include "TritonAMDGPUToLLVM/TargetUtils.h"
 #include "third_party/amd/lib/TritonAMDGPUToLLVM/TargetInfo.h"
 #include "third_party/amd/lib/TritonAMDGPUToLLVM/Utility.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -351,6 +352,131 @@ HCU_cvtPkDowncastToFp8(Location loc, ConversionPatternRewriter &rewriter,
 //   return ret;
 // }
 
+// Convert Ocp Fp8/Bf8 <-> Fp16/Bf16/Fp32 via gfx946 V_CVT_SCALE_PK_* (E8M0 scale=1).
+// Guarded by HCUISAFeature::CVT_SCALE_PK. Prefer over non-scale CVT_FP8F32 when both exist.
+static Value hcuIdentityE8M0Scale(TritonLLVMOpBuilder &b) {
+  // E8M0: value = 2^(E-127); E=127 => scale 1.0. scale_sel picks byte 0.
+  return b.i32_val(0x7F);
+}
+
+// Pack up to 4 i8 fp8 values into one i32 (unused lanes zeroed).
+static Value packFp8BytesToI32(Location loc, ConversionPatternRewriter &rewriter,
+                               const SmallVector<Value> &v) {
+  assert(v.size() == 2 || v.size() == 4);
+  auto b = TritonLLVMOpBuilder(loc, rewriter);
+  auto fp8x4VecTy = vec_ty(i8_ty, 4);
+  Value fp8x4Vec = b.undef(fp8x4VecTy);
+  for (size_t i = 0; i < v.size(); ++i)
+    fp8x4Vec = b.insert_element(fp8x4VecTy, fp8x4Vec, v[i], b.i32_val(i));
+  for (size_t i = v.size(); i < 4; ++i)
+    fp8x4Vec =
+        b.insert_element(fp8x4VecTy, fp8x4Vec, b.i8_val(0), b.i32_val(i));
+  return b.bitcast(fp8x4Vec, i32_ty);
+}
+
+// ROCDL::HCUCvtScalePk{F16,Bf16,F32}{Fp8,Bf8}Op — fp8/bf8 -> f16/bf16/f32
+template <typename ConvertOp>
+static SmallVector<Value>
+hcuCvtScalePkUpcastFromFp8(Location loc, ConversionPatternRewriter &rewriter,
+                           const SmallVector<Value> &v, Type resElemTy,
+                           bool resAsI16) {
+  assert(v.size() == 2 || v.size() == 4);
+  auto b = TritonLLVMOpBuilder(loc, rewriter);
+  Value i32v = packFp8BytesToI32(loc, rewriter, v);
+  Value scale = hcuIdentityE8M0Scale(b);
+  Type laneTy = resAsI16 ? Type(i16_ty) : resElemTy;
+  Type resVecTy = vec_ty(laneTy, 2);
+
+  auto emitPair = [&](bool hiSel) {
+    // AMD-style ImmAttr selectors: srcLoHiSel, clamp, scaleSel
+    Value resVec = ConvertOp::create(
+        rewriter, loc, resVecTy, i32v, scale,
+        /*srcLoHiSel=*/hiSel, /*clamp=*/false, /*scaleSel=*/0);
+    Value e0 = b.extract_element(laneTy, resVec, b.i32_val(0));
+    Value e1 = b.extract_element(laneTy, resVec, b.i32_val(1));
+    if (resAsI16) {
+      e0 = b.bitcast(e0, resElemTy);
+      e1 = b.bitcast(e1, resElemTy);
+    }
+    return std::pair<Value, Value>{e0, e1};
+  };
+
+  SmallVector<Value> ret;
+  auto lo = emitPair(/*hiSel=*/false);
+  ret.push_back(lo.first);
+  ret.push_back(lo.second);
+  if (v.size() == 4) {
+    auto hi = emitPair(/*hiSel=*/true);
+    ret.push_back(hi.first);
+    ret.push_back(hi.second);
+  }
+  return ret;
+}
+
+// ROCDL::HCUCvtScalePk{Fp8,Bf8}{F16,Bf16}Op — f16/bf16 -> fp8/bf8
+template <typename ConvertOp>
+static SmallVector<Value>
+hcuCvtScalePkDowncastToFp8FromF16(Location loc,
+                                  ConversionPatternRewriter &rewriter,
+                                  const SmallVector<Value> &v, bool srcIsBf16) {
+  assert(v.size() == 2 || v.size() == 4);
+  auto b = TritonLLVMOpBuilder(loc, rewriter);
+  Type srcLaneTy = srcIsBf16 ? Type(i16_ty) : Type(f16_ty);
+  Type v2Ty = vec_ty(srcLaneTy, 2);
+  Value scale = hcuIdentityE8M0Scale(b);
+
+  auto packSrc = [&](Value a, Value c) {
+    Value ea = srcIsBf16 ? b.bitcast(a, i16_ty) : a;
+    Value ec = srcIsBf16 ? b.bitcast(c, i16_ty) : c;
+    Value srcVec = b.undef(v2Ty);
+    srcVec = b.insert_element(v2Ty, srcVec, ea, b.i32_val(0));
+    srcVec = b.insert_element(v2Ty, srcVec, ec, b.i32_val(1));
+    return srcVec;
+  };
+
+  Value dst = b.i32_val(0);
+  dst = ConvertOp::create(rewriter, loc, i32_ty, packSrc(v[0], v[1]), scale,
+                          dst, /*dstLoHiSel=*/false, /*scaleSel=*/0);
+  if (v.size() == 4) {
+    dst = ConvertOp::create(rewriter, loc, i32_ty, packSrc(v[2], v[3]), scale,
+                            dst, /*dstLoHiSel=*/true, /*scaleSel=*/0);
+  }
+
+  auto fp8x4VecTy = vec_ty(i8_ty, 4);
+  auto fp8x4Vec = b.bitcast(dst, fp8x4VecTy);
+  SmallVector<Value> ret(v.size());
+  for (size_t i = 0; i < v.size(); ++i)
+    ret[i] = b.extract_element(i8_ty, fp8x4Vec, b.i32_val(i));
+  return ret;
+}
+
+// ROCDL::HCUCvtScalePk{Fp8,Bf8}F32Op — f32 -> fp8/bf8. The intrinsic's tied
+// `old` operand preserves the half not selected by OPSEL[3].
+template <typename ConvertOp>
+static SmallVector<Value>
+hcuCvtScalePkDowncastToFp8FromF32(Location loc,
+                                  ConversionPatternRewriter &rewriter,
+                                  const SmallVector<Value> &v) {
+  assert(v.size() == 2 || v.size() == 4);
+  auto b = TritonLLVMOpBuilder(loc, rewriter);
+  Value scale = hcuIdentityE8M0Scale(b);
+
+  Value dst = ConvertOp::create(rewriter, loc, i32_ty, v[0], v[1], scale,
+                                b.i32_val(0), /*dstLoHiSel=*/false,
+                                /*scaleSel=*/0);
+  if (v.size() == 4) {
+    dst = ConvertOp::create(rewriter, loc, i32_ty, v[2], v[3], scale, dst,
+                            /*dstLoHiSel=*/true, /*scaleSel=*/0);
+  }
+
+  auto fp8x4VecTy = vec_ty(i8_ty, 4);
+  auto fp8x4Vec = b.bitcast(dst, fp8x4VecTy);
+  SmallVector<Value> ret(v.size());
+  for (size_t i = 0; i < v.size(); ++i)
+    ret[i] = b.extract_element(i8_ty, fp8x4Vec, b.i32_val(i));
+  return ret;
+}
+
 // Fp16 -> OCP Bf8 (RTNE)
 
 static SmallVector<Value>
@@ -401,16 +527,15 @@ Fp16_to_Fp8E5M2_RTNE_SW(Location loc, ConversionPatternRewriter &rewriter,
 static SmallVector<Value>
 Fp16_to_Fp8E5M2_RTNE_HW(Location loc, ConversionPatternRewriter &rewriter,
                         const SmallVector<Value> &v) {
-  assert(v.size() == 2);
-  // return cvtScalePkDowncastToFp8<ROCDL::CvtScaleF32PkBf8F16>(loc, rewriter,
-  //                                                            v[0], v[1]);
-  return {};
+  assert(v.size() == 2 || v.size() == 4);
+  return hcuCvtScalePkDowncastToFp8FromF16<ROCDL::HCUCvtScalePkBf8F16Op>(
+      loc, rewriter, v, /*srcIsBf16=*/false);
 }
 
-ConverterT Fp16_to_Fp8E5M2_RTNE(amdgpu::ISAFamily isaFamily, bool capFP8FP16) {
-  // return isaFamily == amdgpu::ISAFamily::CDNA4 ? Fp16_to_Fp8E5M2_RTNE_HW
-  //                                           : Fp16_to_Fp8E5M2_RTNE_SW;
-  return capFP8FP16 ? Fp16_to_Fp8E5M2_RTNE_HW : Fp16_to_Fp8E5M2_RTNE_SW;
+ConverterT Fp16_to_Fp8E5M2_RTNE(AMD::HCUISAFeature features) {
+  return features & AMD::HCUISAFeature::CVT_SCALE_PK
+             ? Fp16_to_Fp8E5M2_RTNE_HW
+             : Fp16_to_Fp8E5M2_RTNE_SW;
 }
 
 // Fp16 -> OCP Bf8 (RTZ)
@@ -721,16 +846,15 @@ Fp16_to_Fp8E4M3FN_RTNE_SW(Location loc, ConversionPatternRewriter &rewriter,
 static SmallVector<Value>
 Fp16_to_Fp8E4M3FN_RTNE_HW(Location loc, ConversionPatternRewriter &rewriter,
                           const SmallVector<Value> &v) {
-  assert(v.size() == 2);
-  // return cvtScalePkDowncastToFp8<ROCDL::CvtScaleF32PkFp8F16>(loc, rewriter,
-  //                                                            v[0], v[1]);
-  return {};
+  assert(v.size() == 2 || v.size() == 4);
+  return hcuCvtScalePkDowncastToFp8FromF16<ROCDL::HCUCvtScalePkFp8F16Op>(
+      loc, rewriter, v, /*srcIsBf16=*/false);
 }
 
-ConverterT Fp16_to_Fp8E4M3FN_RTNE(amdgpu::ISAFamily isaFamily, bool capFP8FP16) {
-  // return isaFamily == amdgpu::ISAFamily::CDNA4 ? Fp16_to_Fp8E4M3FN_RTNE_HW
-  //                                           : Fp16_to_Fp8E4M3FN_RTNE_SW;
-  return capFP8FP16 ? Fp16_to_Fp8E4M3FN_RTNE_HW : Fp16_to_Fp8E4M3FN_RTNE_SW;
+ConverterT Fp16_to_Fp8E4M3FN_RTNE(AMD::HCUISAFeature features) {
+  return features & AMD::HCUISAFeature::CVT_SCALE_PK
+             ? Fp16_to_Fp8E4M3FN_RTNE_HW
+             : Fp16_to_Fp8E4M3FN_RTNE_SW;
 }
 
 // Fp16 -> Fp32
@@ -822,25 +946,70 @@ static SmallVector<Value> cvtFp32ToFp8(Location loc,
 }
 
 // Convert OCP Fp8 to Fp32 on CDNA4
-static SmallVector<Value> Fp8E4M3FN_to_Fp32(Location loc,
-                                            ConversionPatternRewriter &rewriter,
-                                            const SmallVector<Value> &v) {
+static SmallVector<Value>
+Fp8E4M3FN_to_Fp32_ScalePk(Location loc, ConversionPatternRewriter &rewriter,
+                          const SmallVector<Value> &v) {
+  assert(v.size() == 2 || v.size() == 4);
+  return hcuCvtScalePkUpcastFromFp8<ROCDL::HCUCvtScalePkF32Fp8Op>(
+      loc, rewriter, v, f32_ty, /*resAsI16=*/false);
+}
+
+static SmallVector<Value> Fp8E4M3FN_to_Fp32_Pk(Location loc,
+                                               ConversionPatternRewriter &rewriter,
+                                               const SmallVector<Value> &v) {
   assert(v.size() == 2);
-  // return cvtScalePkUpcastFromFp8<ROCDL::CvtScale32PkF32Fp8>(loc, rewriter, v[0],
-  //                                                           v[1]);
   return HCU_cvtPkUpcastFromFp8<ROCDL::HCUCvtPkF32Fp8Op>(loc, rewriter, v[0],
-                                                  v[1]);
+                                                         v[1]);
+}
+
+static ConverterT Fp8E4M3FN_to_Fp32(AMD::HCUISAFeature features) {
+  // Prefer CVT_SCALE_PK; else non-scale CVT_FP8F32 pk.
+  // Neither: createDestOps uses an fp16 intermediate and must not call this.
+  // Assert only when the converter is invoked — getConversionFunc builds the
+  // full map eagerly (including unused entries), so a factory-time assert
+  // would abort gfx936 SW downcasts like f32->fp8e5 that never need this path.
+  if (features & AMD::HCUISAFeature::CVT_SCALE_PK)
+    return Fp8E4M3FN_to_Fp32_ScalePk;
+  if (features & AMD::HCUISAFeature::CVT_FP8F32)
+    return Fp8E4M3FN_to_Fp32_Pk;
+  return [](Location, ConversionPatternRewriter &,
+            const SmallVector<Value> &) -> SmallVector<Value> {
+    assert(false &&
+           "fp8e4m3fn->f32 without CVT_SCALE_PK/CVT_FP8F32 must use fp16 "
+           "intermediate");
+    return {};
+  };
 }
 
 // Convert OCP Bf8 to Fp32 on CDNA4
-static SmallVector<Value> Fp8E5M2_to_Fp32(Location loc,
-                                          ConversionPatternRewriter &rewriter,
-                                          const SmallVector<Value> &v) {
+static SmallVector<Value>
+Fp8E5M2_to_Fp32_ScalePk(Location loc, ConversionPatternRewriter &rewriter,
+                        const SmallVector<Value> &v) {
+  assert(v.size() == 2 || v.size() == 4);
+  return hcuCvtScalePkUpcastFromFp8<ROCDL::HCUCvtScalePkF32Bf8Op>(
+      loc, rewriter, v, f32_ty, /*resAsI16=*/false);
+}
+
+static SmallVector<Value> Fp8E5M2_to_Fp32_Pk(Location loc,
+                                             ConversionPatternRewriter &rewriter,
+                                             const SmallVector<Value> &v) {
   assert(v.size() == 2);
-  // return cvtScalePkUpcastFromFp8<ROCDL::CvtScale32PkF32Bf8>(loc, rewriter, v[0],
-  //                                                           v[1]);
   return HCU_cvtPkUpcastFromFp8<ROCDL::HCUCvtPkF32Bf8Op>(loc, rewriter, v[0],
                                                          v[1]);
+}
+
+static ConverterT Fp8E5M2_to_Fp32(AMD::HCUISAFeature features) {
+  if (features & AMD::HCUISAFeature::CVT_SCALE_PK)
+    return Fp8E5M2_to_Fp32_ScalePk;
+  if (features & AMD::HCUISAFeature::CVT_FP8F32)
+    return Fp8E5M2_to_Fp32_Pk;
+  return [](Location, ConversionPatternRewriter &,
+            const SmallVector<Value> &) -> SmallVector<Value> {
+    assert(false &&
+           "fp8e5m2->f32 without CVT_SCALE_PK/CVT_FP8F32 must use fp16 "
+           "intermediate");
+    return {};
+  };
 }
 
 // Fp32 -> OCP Fp8 (RTNZ)
@@ -855,18 +1024,29 @@ Fp32_to_Fp8E4M3FN_RTNE_SW(Location loc, ConversionPatternRewriter &rewriter,
 }
 
 // Convert Fp32 to OCP Fp8 on CDNA4
-static SmallVector<Value> Fp32_to_Fp8E4M3FN_RTNE_HW(Location loc,
-  ConversionPatternRewriter &rewriter,
-  const SmallVector<Value> &v) {
-assert(v.size() == 2);
-// return cvtScalePkDowncastToFp8<ROCDL::CvtScaleF32PkFp8F32>(loc, rewriter,
-//                                                            v[0], v[1]);
-return HCU_cvtPkDowncastToFp8<ROCDL::HCUCvtPkFp8F32Op>(loc, rewriter,
-               v[0], v[1]);
+static SmallVector<Value>
+Fp32_to_Fp8E4M3FN_RTNE_HW_ScalePk(Location loc,
+                                  ConversionPatternRewriter &rewriter,
+                                  const SmallVector<Value> &v) {
+  assert(v.size() == 2 || v.size() == 4);
+  return hcuCvtScalePkDowncastToFp8FromF32<ROCDL::HCUCvtScalePkFp8F32Op>(
+      loc, rewriter, v);
 }
 
-static ConverterT Fp32_to_Fp8E4M3FN_RTNE(amdgpu::ISAFamily isaFamily, bool capFP8F32) {
-  return capFP8F32 ? Fp32_to_Fp8E4M3FN_RTNE_HW : Fp32_to_Fp8E4M3FN_RTNE_SW;
+static SmallVector<Value>
+Fp32_to_Fp8E4M3FN_RTNE_HW_Pk(Location loc, ConversionPatternRewriter &rewriter,
+                             const SmallVector<Value> &v) {
+  assert(v.size() == 2);
+  return HCU_cvtPkDowncastToFp8<ROCDL::HCUCvtPkFp8F32Op>(loc, rewriter, v[0],
+                                                         v[1]);
+}
+
+static ConverterT Fp32_to_Fp8E4M3FN_RTNE(AMD::HCUISAFeature features) {
+  if (features & AMD::HCUISAFeature::CVT_SCALE_PK)
+    return Fp32_to_Fp8E4M3FN_RTNE_HW_ScalePk;
+  return features & AMD::HCUISAFeature::CVT_FP8F32
+             ? Fp32_to_Fp8E4M3FN_RTNE_HW_Pk
+             : Fp32_to_Fp8E4M3FN_RTNE_SW;
 }
 
 
@@ -949,17 +1129,28 @@ Fp32_to_Fp8E5M2_RTNE_SW(Location loc, ConversionPatternRewriter &rewriter,
 }
 
 static SmallVector<Value>
-Fp32_to_Fp8E5M2_RTNE_HW(Location loc, ConversionPatternRewriter &rewriter,
-                        const SmallVector<Value> &v) {
-  assert(v.size() == 2);
-  // return cvtScalePkDowncastToFp8<ROCDL::CvtScaleF32PkBf8F32>(loc, rewriter,
-  //                                                            v[0], v[1]);
-  return HCU_cvtPkDowncastToFp8<ROCDL::HCUCvtPkBf8F32Op>(loc, rewriter,
-                                                         v[0], v[1]);
+Fp32_to_Fp8E5M2_RTNE_HW_ScalePk(Location loc,
+                                ConversionPatternRewriter &rewriter,
+                                const SmallVector<Value> &v) {
+  assert(v.size() == 2 || v.size() == 4);
+  return hcuCvtScalePkDowncastToFp8FromF32<ROCDL::HCUCvtScalePkBf8F32Op>(
+      loc, rewriter, v);
 }
 
-static ConverterT Fp32_to_Fp8E5M2_RTNE(amdgpu::ISAFamily isaFamily, bool capFP8F32) {
-  return capFP8F32 ? Fp32_to_Fp8E5M2_RTNE_HW : Fp32_to_Fp8E5M2_RTNE_SW;
+static SmallVector<Value>
+Fp32_to_Fp8E5M2_RTNE_HW_Pk(Location loc, ConversionPatternRewriter &rewriter,
+                           const SmallVector<Value> &v) {
+  assert(v.size() == 2);
+  return HCU_cvtPkDowncastToFp8<ROCDL::HCUCvtPkBf8F32Op>(loc, rewriter, v[0],
+                                                         v[1]);
+}
+
+static ConverterT Fp32_to_Fp8E5M2_RTNE(AMD::HCUISAFeature features) {
+  if (features & AMD::HCUISAFeature::CVT_SCALE_PK)
+    return Fp32_to_Fp8E5M2_RTNE_HW_ScalePk;
+  return features & AMD::HCUISAFeature::CVT_FP8F32
+             ? Fp32_to_Fp8E5M2_RTNE_HW_Pk
+             : Fp32_to_Fp8E5M2_RTNE_SW;
 }
 
 // // Fp32 -> Nanoo Bf8 on CDNA3
@@ -1108,17 +1299,16 @@ Fp8E4M3FN_to_Fp16_SW(Location loc, ConversionPatternRewriter &rewriter,
 
 static SmallVector<Value>
 Fp8E4M3FN_to_Fp16_HW(Location loc, ConversionPatternRewriter &rewriter,
-                                          const SmallVector<Value> &v) {
-  assert(v.size() == 2);
-  // return cvtScalePkUpcastFromFp8<ROCDL::CvtScaleF32PkF16Fp8>(loc, rewriter,
-  //                                                            v[0], v[1]);
-  return {};
+                     const SmallVector<Value> &v) {
+  assert(v.size() == 2 || v.size() == 4);
+  return hcuCvtScalePkUpcastFromFp8<ROCDL::HCUCvtScalePkF16Fp8Op>(
+      loc, rewriter, v, f16_ty, /*resAsI16=*/false);
 }
 
-ConverterT Fp8E4M3FN_to_Fp16(amdgpu::ISAFamily isaFamily, bool capFP8FP16) {
-  // return isaFamily == amdgpu::ISAFamily::CDNA4 ? Fp8E4M3FN_to_Fp16_HW
-  //                                           : Fp8E4M3FN_to_Fp16_SW;
-  return capFP8FP16 ? Fp8E4M3FN_to_Fp16_HW : Fp8E4M3FN_to_Fp16_SW;
+ConverterT Fp8E4M3FN_to_Fp16(AMD::HCUISAFeature features) {
+  return features & AMD::HCUISAFeature::CVT_SCALE_PK
+             ? Fp8E4M3FN_to_Fp16_HW
+             : Fp8E4M3FN_to_Fp16_SW;
 }
 
 // Ocp Bf8->Fp16
@@ -1153,16 +1343,15 @@ Fp8E5M2_to_Fp16_SW(Location loc, ConversionPatternRewriter &rewriter,
 static SmallVector<Value>
 Fp8E5M2_to_Fp16_HW(Location loc, ConversionPatternRewriter &rewriter,
                    const SmallVector<Value> &v) {
-  assert(v.size() == 2);
-  // return cvtScalePkUpcastFromFp8<ROCDL::CvtScaleF32PkF16Bf8>(loc, rewriter,
-  //                                                            v[0], v[1]);
-  return {};
+  assert(v.size() == 2 || v.size() == 4);
+  return hcuCvtScalePkUpcastFromFp8<ROCDL::HCUCvtScalePkF16Bf8Op>(
+      loc, rewriter, v, f16_ty, /*resAsI16=*/false);
 }
 
-ConverterT Fp8E5M2_to_Fp16(amdgpu::ISAFamily isaFamily, bool capFP8FP16) {
-  // return isaFamily == amdgpu::ISAFamily::CDNA4 ? Fp8E5M2_to_Fp16_HW
-  //                                           : Fp8E5M2_to_Fp16_SW;
-  return capFP8FP16 ? Fp8E5M2_to_Fp16_HW : Fp8E5M2_to_Fp16_SW;
+ConverterT Fp8E5M2_to_Fp16(AMD::HCUISAFeature features) {
+  return features & AMD::HCUISAFeature::CVT_SCALE_PK
+             ? Fp8E5M2_to_Fp16_HW
+             : Fp8E5M2_to_Fp16_SW;
 }
 
 static SmallVector<Value>
@@ -1461,15 +1650,16 @@ Fp8E5M2_to_Bf16_SW(Location loc, ConversionPatternRewriter &rewriter,
 static SmallVector<Value>
 Fp8E5M2_to_Bf16_HW(Location loc, ConversionPatternRewriter &rewriter,
                    const SmallVector<Value> &v) {
-  assert(v.size() == 4);
-  // return cvtScalePkUpcastFromFp8<ROCDL::CvtScaleF32PkBf16Bf8Op>(loc, rewriter,
-  //                                                               v);
-  return {};
+  assert(v.size() == 2 || v.size() == 4);
+  return hcuCvtScalePkUpcastFromFp8<ROCDL::HCUCvtScalePkBf16Bf8Op>(
+      loc, rewriter, v, bf16_ty, /*resAsI16=*/true);
 }
 
-ConverterT Fp8E5M2_to_Bf16(amdgpu::ISAFamily isaFamily) {
-  return isaFamily == amdgpu::ISAFamily::CDNA4 ? Fp8E5M2_to_Bf16_HW
-                                            : Fp8E5M2_to_Bf16_SW;
+ConverterT Fp8E5M2_to_Bf16(AMD::HCUISAFeature features) {
+  // gfx946 maps to CDNA4 family but must not take AMD CDNA4 HW stubs.
+  return features & AMD::HCUISAFeature::CVT_SCALE_PK
+             ? Fp8E5M2_to_Bf16_HW
+             : Fp8E5M2_to_Bf16_SW;
 }
 
 // Bf16 -> OCP Bf8
@@ -1552,16 +1742,15 @@ Bf16_to_Fp8E5M2_SW(Location loc, ConversionPatternRewriter &rewriter,
 static SmallVector<Value>
 Bf16_to_Fp8E5M2_HW(Location loc, ConversionPatternRewriter &rewriter,
                    const SmallVector<Value> &v) {
-  assert(v.size() == 2);
-  // return cvtScalePkDowncastToFp8<ROCDL::CvtScaleF32PkBf8Bf16>(loc, rewriter,
-  //                                                             v[0], v[1]);
-  return {};
+  assert(v.size() == 2 || v.size() == 4);
+  return hcuCvtScalePkDowncastToFp8FromF16<ROCDL::HCUCvtScalePkBf8Bf16Op>(
+      loc, rewriter, v, /*srcIsBf16=*/true);
 }
 
-static ConverterT Bf16_to_Fp8E5M2(amdgpu::ISAFamily isaFamily, bool capFP8FP16) {
-  // return isaFamily == amdgpu::ISAFamily::CDNA4 ? Bf16_to_Fp8E5M2_HW
-  //                                           : Bf16_to_Fp8E5M2_SW;
-  return capFP8FP16 ? Bf16_to_Fp8E5M2_HW : Bf16_to_Fp8E5M2_SW;
+static ConverterT Bf16_to_Fp8E5M2(AMD::HCUISAFeature features) {
+  return features & AMD::HCUISAFeature::CVT_SCALE_PK
+             ? Bf16_to_Fp8E5M2_HW
+             : Bf16_to_Fp8E5M2_SW;
 }
 
 // Bf16 -> OCP Fp8 using RTNE
@@ -1580,15 +1769,15 @@ Bf16_to_Fp8E4M3FN_RTNE_SW(Location loc, ConversionPatternRewriter &rewriter,
 static SmallVector<Value>
 Bf16_to_Fp8E4M3FN_RTNE_HW(Location loc, ConversionPatternRewriter &rewriter,
                           const SmallVector<Value> &v) {
-  // assert(v.size() == 4);
-  // return cvtScalePkDowncastToFp8<ROCDL::CvtScaleF32PkFp8Bf16Op>(loc, rewriter,
-  //                                                               v);
-  return {};
+  assert(v.size() == 2 || v.size() == 4);
+  return hcuCvtScalePkDowncastToFp8FromF16<ROCDL::HCUCvtScalePkFp8Bf16Op>(
+      loc, rewriter, v, /*srcIsBf16=*/true);
 }
 
-ConverterT Bf16_to_Fp8E4M3FN(amdgpu::ISAFamily isaFamily, bool capFP8FP16) {
-  assert(capFP8FP16 == false && "need support new hw feature!");
-  return Bf16_to_Fp8E4M3FN_RTNE_SW;
+ConverterT Bf16_to_Fp8E4M3FN(AMD::HCUISAFeature features) {
+  return features & AMD::HCUISAFeature::CVT_SCALE_PK
+             ? Bf16_to_Fp8E4M3FN_RTNE_HW
+             : Bf16_to_Fp8E4M3FN_RTNE_SW;
 }
 
 // fp8e4m3fn to bf16
@@ -1630,16 +1819,15 @@ Fp8E4M3FN_to_Bf16_SW(Location loc, ConversionPatternRewriter &rewriter,
 static SmallVector<Value>
 Fp8E4M3FN_to_Bf16_HW(Location loc, ConversionPatternRewriter &rewriter,
                      const SmallVector<Value> &v) {
-  // assert(v.size() == 4);
-  // return cvtScalePkUpcastFromFp8<ROCDL::CvtScaleF32PkBf16Fp8Op>(loc, rewriter,
-  //                                                               v);
-  return {};
+  assert(v.size() == 2 || v.size() == 4);
+  return hcuCvtScalePkUpcastFromFp8<ROCDL::HCUCvtScalePkBf16Fp8Op>(
+      loc, rewriter, v, bf16_ty, /*resAsI16=*/true);
 }
 
-ConverterT Fp8E4M3FN_to_Bf16(amdgpu::ISAFamily isaFamily) {
-  // return isaFamily == amdgpu::ISAFamily::CDNA4 ? Fp8E4M3FN_to_Bf16_HW
-  //                                           : Fp8E4M3FN_to_Bf16_SW;
-  return Fp8E4M3FN_to_Bf16_SW;
+ConverterT Fp8E4M3FN_to_Bf16(AMD::HCUISAFeature features) {
+  return features & AMD::HCUISAFeature::CVT_SCALE_PK
+             ? Fp8E4M3FN_to_Bf16_HW
+             : Fp8E4M3FN_to_Bf16_SW;
 }
 
 // static ConverterT Fp8E4M3FNUZ_to_Bf16(amdgpu::ISAFamily isaFamily) {
@@ -1861,10 +2049,21 @@ struct ElementwiseOpConversionWithTargetInfoBase
       PatternBenefit benefit = patternBenefitDefault)
       : Base(typeConverter, axisAnalysisPass, benefit), isaFamily(isaFamily),
         gpuKind(gpuKind) {
-    capFP8F32 = gpuKind == llvm::AMDGPU::GPUKind::GK_GFX938 ||
-                gpuKind == llvm::AMDGPU::GPUKind::GK_GFX92A ||
-                gpuKind == llvm::AMDGPU::GPUKind::GK_GFX946;
-    capFP8FP16 = false;
+    features = AMD::HCUISAFeature::NONE;
+    switch (gpuKind) {
+    case llvm::AMDGPU::GPUKind::GK_GFX938:
+      features = AMD::deduceHCUISAFeature("gfx938");
+      break;
+    case llvm::AMDGPU::GPUKind::GK_GFX92A:
+      features = AMD::deduceHCUISAFeature("gfx92a");
+      break;
+    case llvm::AMDGPU::GPUKind::GK_GFX946:
+    case llvm::AMDGPU::GPUKind::GK_GFX948:
+      features = AMD::deduceHCUISAFeature("gfx946");
+      break;
+    default:
+      break;
+    }
     capBF16F32 = gpuKind == llvm::AMDGPU::GPUKind::GK_GFX938 ||
                  gpuKind == llvm::AMDGPU::GPUKind::GK_GFX92A ||
                  gpuKind == llvm::AMDGPU::GPUKind::GK_GFX946;
@@ -1874,10 +2073,8 @@ protected:
   amdgpu::ISAFamily isaFamily;
   llvm::AMDGPU::GPUKind gpuKind;
 
-  /* HCU only support fp8|bf8 <-> f32,
-   * not support fp8|bf8 <-> fp16|bf16 which is supported by CDNA4 */
-  bool capFP8F32;
-  bool capFP8FP16;
+  // gfx946 uses scale-pk conversions; gfx938 retains the non-scale pk path.
+  AMD::HCUISAFeature features;
   bool capBF16F32;
 };
 
@@ -1911,38 +2108,41 @@ struct FpToFpOpConversion
 
     auto undefRounding = static_cast<RoundingMode>(-1);
 
-    static DenseMap<std::tuple<TypeID, TypeID, RoundingMode>, ConverterT>
-        srcMap = {
+    // Not static: converters depend on per-instance HCU ISA features and
+    // isaFamily. A static map would freeze the first call's features and also
+    // force-evaluate every factory up front.
+    DenseMap<std::tuple<TypeID, TypeID, RoundingMode>, ConverterT> srcMap = {
             // F8 -> F16
             // {{F8E4M3FNUZTyID, F16TyID, undefRounding},
             //  Fp8E4M3FNUZ_to_Fp16(isaFamily)},
             {{F8E4M3FNTyID, F16TyID, undefRounding},
-             Fp8E4M3FN_to_Fp16(isaFamily, capFP8FP16)},
+             Fp8E4M3FN_to_Fp16(features)},
             // {{F8E5M2FNUZTyID, F16TyID, undefRounding},
             //  Fp8E5M2FNUZ_to_Fp16(isaFamily)},
-            {{F8E5M2TyID, F16TyID, undefRounding}, Fp8E5M2_to_Fp16(isaFamily, capFP8FP16)},
+            {{F8E5M2TyID, F16TyID, undefRounding}, Fp8E5M2_to_Fp16(features)},
             // F16 -> F8
             {{F16TyID, F8E4M3FNTyID, RoundingMode::RTNE},
-             Fp16_to_Fp8E4M3FN_RTNE(isaFamily, capFP8FP16)},
+             Fp16_to_Fp8E4M3FN_RTNE(features)},
             // {{F16TyID, F8E5M2FNUZTyID, RoundingMode::RTNE},
             //  Fp16_to_Fp8E5M2FNUZ(isaFamily)},
             // {{F16TyID, F8E4M3FNUZTyID, RoundingMode::RTNE},
             //  Fp16_to_Fp8E4M3FNUZ(isaFamily)},
             {{F16TyID, F8E5M2TyID, RoundingMode::RTNE},
-             Fp16_to_Fp8E5M2_RTNE(isaFamily, capFP8FP16)},
+             Fp16_to_Fp8E5M2_RTNE(features)},
             {{F16TyID, F8E5M2TyID, RoundingMode::RTZ}, Fp16_to_Fp8E5M2_RTZ},
             // F8 -> BF16
-            {{F8E5M2TyID, BF16TyID, undefRounding}, Fp8E5M2_to_Bf16(isaFamily)},
+            {{F8E5M2TyID, BF16TyID, undefRounding},
+             Fp8E5M2_to_Bf16(features)},
             // {{F8E5M2FNUZTyID, BF16TyID, undefRounding}, Fp8E5M2FNUZ_to_Bf16},
             {{F8E4M3FNTyID, BF16TyID, undefRounding},
-             Fp8E4M3FN_to_Bf16(isaFamily)},
+             Fp8E4M3FN_to_Bf16(features)},
             // {{F8E4M3FNUZTyID, BF16TyID, undefRounding},
             //  Fp8E4M3FNUZ_to_Bf16(isaFamily)},
             // BF16 -> F8
             {{BF16TyID, F8E5M2TyID, RoundingMode::RTNE},
-             Bf16_to_Fp8E5M2(isaFamily, capFP8FP16)},
+             Bf16_to_Fp8E5M2(features)},
             {{BF16TyID, F8E4M3FNTyID, RoundingMode::RTNE},
-             Bf16_to_Fp8E4M3FN(isaFamily, capFP8FP16)},
+             Bf16_to_Fp8E4M3FN(features)},
             // {{BF16TyID, F8E5M2FNUZTyID, RoundingMode::RTNE},
             //  Bf16_to_Fp8E5M2FNUZ},
             // {{BF16TyID, F8E4M3FNUZTyID, RoundingMode::RTNE},
@@ -1953,21 +2153,26 @@ struct FpToFpOpConversion
             // {{F32TyID, F8E5M2FNUZTyID, RoundingMode::RTNE},
             //  Fp32_to_Fp8E5M2FNUZ},
             {{F32TyID, F8E4M3FNTyID, RoundingMode::RTNE},
-             Fp32_to_Fp8E4M3FN_RTNE(isaFamily, capFP8F32)},
+             Fp32_to_Fp8E4M3FN_RTNE(features)},
             {{F32TyID, F8E5M2TyID, RoundingMode::RTNE},
-             Fp32_to_Fp8E5M2_RTNE(isaFamily, capFP8F32)},
+             Fp32_to_Fp8E5M2_RTNE(features)},
             {{F32TyID, F8E5M2TyID, RoundingMode::RTZ}, Fp32_to_Fp8E5M2_RTZ},
             // {{F8E4M3FNUZTyID, F32TyID, undefRounding}, Fp8E4M3FNUZ_to_Fp32},
             // {{F8E5M2FNUZTyID, F32TyID, undefRounding}, Fp8E5M2FNUZ_to_Fp32},
-            {{F8E4M3FNTyID, F32TyID, undefRounding}, Fp8E4M3FN_to_Fp32},
+            {{F8E4M3FNTyID, F32TyID, undefRounding},
+             Fp8E4M3FN_to_Fp32(features)},
             // Triton tags the fp8->f32 upcast with RTNE (e.g. promoting an fp8
-            // dot operand before f32 MMA on small-N shapes). The upcast is
-            // exact, so the same converter serves both keys; without the
-            // explicit RTNE entry legalization fails with "Unsupported
-            // conversion from 'f8E4M3FN' to 'f32' with rounding mode rtne".
-            {{F8E4M3FNTyID, F32TyID, RoundingMode::RTNE}, Fp8E4M3FN_to_Fp32},
-            {{F8E5M2TyID, F32TyID, undefRounding}, Fp8E5M2_to_Fp32},
-            {{F8E5M2TyID, F32TyID, RoundingMode::RTNE}, Fp8E5M2_to_Fp32},
+            // dot result before `o * scale`), while the entry above is keyed
+            // rounding-agnostic. The upcast is exact, so the same converter
+            // serves both keys; without the explicit RTNE entry the lookup
+            // misses and legalization fails with "Unsupported conversion from
+            // 'f8E4M3FN' to 'f32' with rounding mode rtne".
+            {{F8E4M3FNTyID, F32TyID, RoundingMode::RTNE},
+             Fp8E4M3FN_to_Fp32(features)},
+            {{F8E5M2TyID, F32TyID, undefRounding},
+             Fp8E5M2_to_Fp32(features)},
+            {{F8E5M2TyID, F32TyID, RoundingMode::RTNE},
+             Fp8E5M2_to_Fp32(features)},
             // F32 -> F16 with RTZ
             {{F32TyID, F16TyID, RoundingMode::RTZ}, convertFp32ToFp16RTZ},
         };
@@ -2035,27 +2240,47 @@ struct FpToFpOpConversion
     // numElements = 4 for conversions:
     // ocp bf8->bf16, or
     // ocp bf8->fp32/fp16 on non-CDNA4, or
-    // === ocp bf8 -> fp16 and non-capFP8FP16,  bf8 ->fp32 and non-capFP8F32, or
+    // === ocp bf8 -> fp16 and non-scalePkCvt,  bf8 ->fp32 and neither f32 HW, or
     // fp32/bf16/fp16->ocp bf8 on non-CDNA4
-    // === fp32->ocp bf8 and on-capFP8F32, bf16|fp16->ocp bf8 and on-capFP8FP16, or
+    // === fp32->ocp bf8 without f32 HW, bf16|fp16->ocp bf8 and without scalePkCvt, or
     // fp32/bf16/fp16->ocp bf8 (RTZ) on CDNA4
     size_t numElements = 2;
+    const bool hasCvtScalePk =
+        features & AMD::HCUISAFeature::CVT_SCALE_PK;
+    const bool hasFp8F32HW =
+        features & (AMD::HCUISAFeature::CVT_FP8F32 |
+                    AMD::HCUISAFeature::CVT_SCALE_PK);
+    if (hasCvtScalePk &&
+        (dstElementType.isF32() || dstElementType.isF16() ||
+         dstElementType.isBF16()) &&
+        llvm::isa<Float8E4M3FNType, Float8E5M2Type>(srcElementType)) {
+      numElements = 4;
+    }
     if ((llvm::isa<Float8E5M2Type>(srcElementType) && llvm::isa<BFloat16Type>(dstElementType)) ||
-        (llvm::isa<Float8E5M2Type>(srcElementType) && llvm::isa<Float16Type>(dstElementType) && !capFP8FP16) ||
-        (llvm::isa<Float8E5M2Type>(srcElementType) && llvm::isa<Float32Type>(dstElementType) && !capFP8F32)  ||
-        (llvm::isa<Float8E5M2Type>(dstElementType) && llvm::isa<Float32Type>(srcElementType) && !capFP8F32)  ||
+        (llvm::isa<Float8E5M2Type>(srcElementType) && llvm::isa<Float16Type>(dstElementType) && !hasCvtScalePk) ||
+        (llvm::isa<Float8E5M2Type>(srcElementType) && llvm::isa<Float32Type>(dstElementType) && !hasFp8F32HW)  ||
+        (llvm::isa<Float8E5M2Type>(dstElementType) && llvm::isa<Float32Type>(srcElementType) && !hasFp8F32HW)  ||
         (llvm::isa<Float8E5M2Type>(dstElementType) &&
-         llvm::isa<Float16Type, BFloat16Type>(srcElementType) && !capFP8FP16) ||
+         llvm::isa<Float16Type, BFloat16Type>(srcElementType) && !hasCvtScalePk) ||
         (llvm::isa<Float8E5M2Type>(dstElementType) && roundingMode != RoundingMode::RTNE &&
-         capFP8F32/* isaFamily == amdgpu::ISAFamily::CDNA4 */)) {
+         hasFp8F32HW)) {
       numElements = 4;
     }
 
-    // f32->fp8/bf8, if not nanoo fp8/bf8 on CDNA3 or ocp fp8/bf8 on CDNA4, is
-    // done in two steps: f32->fp16 with rtne and fp16->fp8/bf8 with rtne
+    // gfx946 CVT_SCALE_PK writes one 16-bit half at a time and preserves the
+    // other half through its tied `old` operand. Group f32 downcasts by four
+    // so the second conversion can consume the first conversion's result.
+    if (hasCvtScalePk && srcElementType.isF32() &&
+        llvm::isa<Float8E4M3FNType, Float8E5M2Type>(dstElementType) &&
+        roundingMode == RoundingMode::RTNE) {
+      numElements = 4;
+    }
+
+    // f32->fp8/bf8, if not nanoo fp8/bf8 on CDNA3 or ocp fp8/bf8 with HCU HW,
+    // is done in two steps: f32->fp16 with rtne and fp16->fp8/bf8 with rtne
     bool useFP16IntermediateSrc =
         srcElementType.isF32() &&
-        !(capFP8F32/* isaFamily == amdgpu::ISAFamily::CDNA4 */ &&
+        !(hasFp8F32HW &&
           (llvm::isa<Float8E4M3FNType, Float8E5M2Type>(dstElementType)) &&
           roundingMode == RoundingMode::RTNE) &&
         !(false/* isaFamily == amdgpu::ISAFamily::CDNA3 */ &&
@@ -2063,12 +2288,12 @@ struct FpToFpOpConversion
         !(isaFamily != amdgpu::ISAFamily::CDNA4 &&
           (llvm::isa<Float8E5M2Type, Float8E4M3FNType>(dstElementType)));
 
-    // fp8/bf8->f32, if not nanoo fp8/bf8 on CDNA3 or ocp fp8/bf8 on CDNA4, is
-    // done in two steps: fp8/bf8->fp16 and fp16->fp32
+    // fp8/bf8->f32, if not nanoo fp8/bf8 on CDNA3 or ocp fp8/bf8 on HCU with
+    // CVT_FP8F32 / CVT_SCALE_PK, is done in two steps: fp8/bf8->fp16 and fp16->fp32
     bool isDstFP32 = dstElementType.isF32();
     bool useFP16IntermediateDst =
         (isDstFP32 &&
-         !(capFP8F32/* isaFamily == amdgpu::ISAFamily::CDNA4 */ &&
+         !(hasFp8F32HW &&
            (llvm::isa<Float8E4M3FNType, Float8E5M2Type>(srcElementType))) &&
          !(false/* isaFamily == amdgpu::ISAFamily::CDNA3 */ &&
            (llvm::isa<Float8E4M3FNUZType, Float8E5M2FNUZType>(
@@ -2077,11 +2302,13 @@ struct FpToFpOpConversion
     Type srcType = useFP16IntermediateSrc ? f16_ty : srcElementType;
     Type dstType = useFP16IntermediateDst ? f16_ty : dstElementType;
 
-    // HCU Extension: fp16|bf16 -> fp8|bf8, if capFP8F32, use fp16|bf16 -> fp32 -> fp8|bf8,
-    // due to sw simulate not support denormal value currently.
-    bool hcuUseF32IntermediateSrc = capFP8F32 && llvm::isa<Float16Type, BFloat16Type>(srcElementType)
-            && llvm::isa<Float8E4M3FNType, Float8E5M2Type>(dstElementType)
-            && roundingMode == RoundingMode::RTNE;
+    // HCU Extension: without CVT_SCALE_PK, fp16|bf16 -> fp8|bf8 goes through
+    // f32 (HW pk or SW). With CVT_SCALE_PK (gfx946), use direct scale_pk HW.
+    bool hcuUseF32IntermediateSrc =
+        (features & AMD::HCUISAFeature::CVT_FP8F32) && !hasCvtScalePk &&
+        llvm::isa<Float16Type, BFloat16Type>(srcElementType) &&
+        llvm::isa<Float8E4M3FNType, Float8E5M2Type>(dstElementType) &&
+        roundingMode == RoundingMode::RTNE;
     if (hcuUseF32IntermediateSrc) {
       numElements = 2;
       srcType = f32_ty;

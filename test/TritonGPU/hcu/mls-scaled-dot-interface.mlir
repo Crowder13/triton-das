@@ -1,6 +1,7 @@
 // RUN: triton-opt %s --tritonhcu-mls-encoding-insertion | FileCheck %s --check-prefixes=COMMON,NUMERIC
-// MLS selection must work when this pass is the only pass responsible for
-// loading the AMD dialect. 3.9 has no tritonhcu-scale-pipeline pass.
+// RUN: triton-opt %s --tritonhcu-scale-pipeline --tritonhcu-mls-encoding-insertion | FileCheck %s --check-prefixes=COMMON,AMD
+// MLS selection must work with either scaled-dot form, including when this
+// pass is the only pass responsible for loading the AMD dialect.
 
 // COMMON-LABEL: tt.func public @scaled_mls
 // COMMON: tt.matrix_load

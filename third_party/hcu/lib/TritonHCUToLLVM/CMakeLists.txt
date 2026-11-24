@@ -6,9 +6,12 @@ set(TRITON_HCU_INCLUDE_DIRS
 
 add_triton_library(TritonHCUToLLVM
   TritonHCUToLLVM.cpp
+  AllocateScaleBuffer.cpp
+  ScaleMembar.cpp
   DotOpToLLVM/MMAC.cpp
   DotOpToLLVMHCU.cpp
   ElementwiseOpToLLVMHCU.cpp
+  Fp4ToFpOpToLLVM.cpp
   DsReadM.cpp
   BufferLdsLocalLoadLowering.cpp
   BufferLdsAddress.cpp
@@ -18,6 +21,7 @@ add_triton_library(TritonHCUToLLVM
 
   DEPENDS
   TritonHCUPassesIncGen
+  TritonHCUConversionPassIncGen
   TritonAMDGPUConversionPassIncGen
   LLVMIRIncGen
 

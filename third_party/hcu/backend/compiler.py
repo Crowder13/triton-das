@@ -656,7 +656,7 @@ class HIPBackend(BaseBackend):
 
         async_copy_single_buffer = options.async_copy_use_single_buffer and (options.num_stages == 2 and not global_prefetch)
         if not metadata.get("wasp_enabled", False) and not use_async_copy:
-            hcu.passes.ttgpuir.add_mls_stream_pipeline(pm, options.num_stages, global_prefetch, async_copy_single_buffer)
+            hcu.passes.ttgpuir.add_mls_stream_pipeline(pm, options.num_stages, global_prefetch, async_copy_single_buffer, bool(use_async_copy))
 
         # use_async_copy may arrive as an int (knobs/env parsing), and `0 and x`
         # returns 0 - an int, not a bool - which the add_pipeline binding rejects.
@@ -684,8 +684,10 @@ class HIPBackend(BaseBackend):
         # if options.schedule_hint.lower() != "none":
         #     for hint in options.schedule_hint.split(","):
         #         amd.passes.ttgpuir.insert_instruction_sched_hints(pm, hint)
+        if not metadata.get("wasp_enabled", False):
+            hcu.passes.ttgpuir.add_scale_pipeline(pm, use_async_copy)
+            passes.common.add_canonicalizer(pm)
         passes.ttgpuir.add_remove_layout_conversions(pm)
-
         hcu.passes.ttgpuir.add_mls_lowering_pass(pm)
 
         passes.ttgpuir.add_reduce_data_duplication(pm)
@@ -709,6 +711,9 @@ class HIPBackend(BaseBackend):
             passes.ttgpuir.add_optimize_dot_operands(pm, True)
             amd.passes.ttgpuir.add_hoist_layout_conversions(pm)
             hcu.passes.ttgpuir.add_consumer_pingpong(pm)
+            hcu.passes.ttgpuir.add_scale_pipeline(pm, use_async_copy)
+            passes.common.add_canonicalizer(pm)
+            passes.ttgpuir.add_remove_layout_conversions(pm)
 
         if knobs.amd.use_buffer_ops:
             amd.passes.ttgpuir.add_canonicalize_pointers(pm)
@@ -764,6 +769,11 @@ class HIPBackend(BaseBackend):
             hcu.passes.ttgpuir.add_optimize_partition_warps(
                 pm, metadata["wasp_wdra"])
             pm.run(mod, 'gluon_wasp_partitions')
+        pm = ir.pass_manager(mod.context)
+        pm.enable_debug()
+        hcu.passes.ttgpuir.add_scale_pipeline(pm, options.use_async_copy)
+        passes.common.add_canonicalizer(pm)
+        pm.run(mod, 'gluon_scale_pipeline')
         metadata["tensordesc_meta"] = mod.get_tensordesc_metadata()
         return mod
 
@@ -780,6 +790,7 @@ class HIPBackend(BaseBackend):
         passes.convert.add_index_to_llvmir(pm)
 
         amd.passes.ttgpuir.add_allocate_shared_memory(pm, options.arch)
+        hcu.passes.ttgpuir.add_allocate_scale_buffer(pm)
         # instrumentation point here so we can override IRs above (e.g., ttir and ttgir)
         if HIPBackend.instrumentation:
             HIPBackend.instrumentation.patch("ttgpuir_to_llvmir", pm, mod.context)
@@ -914,6 +925,9 @@ class HIPBackend(BaseBackend):
                 "amdgpu-max-memory-cluster-dwords",
                 str(options.max_memory_cluster_dwords),
             )
+        scale_buffer_size = src.get_int_attr("hcu.scale_buffer")
+        if scale_buffer_size is not None:
+            kernel_fn.add_fn_attr("hcu-scale-buffer-size", str(scale_buffer_size))
         if options.assume_no_nans:
             kernel_fn.add_fn_attr("no-nans-fp-math", "true")
         denormal_mode = "preserve-sign" if options.allow_flush_denorm else "ieee"

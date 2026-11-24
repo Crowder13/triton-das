@@ -137,6 +137,13 @@ unsigned getTotalElemsPerThread(Attribute layout, ArrayRef<int64_t> shape) {
 }
 
 unsigned getUniqueElemsPerThread(Attribute layout, ArrayRef<int64_t> shape) {
+  // Match the expanded register domain used by padded MLS dot operands.
+  SmallVector<int64_t> expandedShape;
+  if (auto dotLayout = dyn_cast<DotOperandEncodingAttr>(layout);
+      dotLayout && dotLayout.getMlsScaledExt() != 0) {
+    expandedShape = getMlsExpandedShape(dotLayout, shape, MlsTileKind::Elems);
+    shape = expandedShape;
+  }
   auto kReg = StringAttr::get(layout.getContext(), "register");
   auto strippedLayout =
       toLinearLayout(shape, layout).removeZeroBasesAlongDim(kReg);
@@ -1876,8 +1883,8 @@ LogicalResult AMDMfmaEncodingAttr::verify(
                        << nDim << ")";
   }
 
-  if (!(elementBitWidth == 32 || elementBitWidth == 64))
-    return emitError() << "elementBitWidth must be 32 or 64";
+  if (!(elementBitWidth == 16 || elementBitWidth == 32 || elementBitWidth == 64))
+    return emitError() << "elementBitWidth must be 16, 32, or 64";
 
   return success();
 }
