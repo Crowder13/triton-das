@@ -50,8 +50,20 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.targ
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx946", "ttg.threads-per-warp" = 64 : i32} {
   // CHECK-LABEL: @copy_16_i32_w4
   // CHECK: rocdl.raw.ptr.buffer.load.async.lds
-  tt.func public @copy_16_i32_w4(%base: !tt.ptr<i32>, %offset: tensor<16xi32, #blocked>, %dst: !ttg.memdesc<16xi32, #shared, #smem, mutable>) {
+  tt.func public @copy_16_i32_w4(%base: !tt.ptr<i32>, %offset: tensor<16xi32, #blocked>, %dst: !ttg.memdesc<16xi32, #shared, #smem, mutable>, %mask: tensor<16xi1, #blocked>) {
     %token = amdg.buffer_load_to_local %base[%offset] into %dst : !tt.ptr<i32>[tensor<16xi32, #blocked>] -> <16xi32, #shared, #smem, mutable>
+    // Both the load and the fallback store must exclude redundant lanes.
+    // CHECK: %[[ACTIVE:.*]] = llvm.and %{{.*}}, %{{.*}} : i1
+    // CHECK: %[[LOAD_PRED:.*]] = llvm.and %[[ACTIVE]], %{{.*}} : i1
+    // CHECK-NEXT: llvm.cond_br %[[LOAD_PRED]]
+    // CHECK: rocdl.raw.ptr.buffer.load.async.lds
+    // CHECK-NEXT: llvm.br ^[[AFTER:bb[0-9]+]]
+    // CHECK-NEXT: ^[[AFTER]]:
+    // CHECK: llvm.and %[[ACTIVE]],
+    // CHECK: llvm.cond_br
+    // CHECK: llvm.store
+    %other = arith.constant dense<0> : tensor<16xi32, #blocked>
+    %masked = amdg.buffer_load_to_local %base[%offset] mask=%mask other=%other into %dst : !tt.ptr<i32>[tensor<16xi32, #blocked>] tensor<16xi32, #blocked> -> <16xi32, #shared, #smem, mutable>
     tt.return
   }
 }

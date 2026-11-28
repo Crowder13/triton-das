@@ -574,7 +574,8 @@ struct DirectToLdsLoadConversionBase : public LoadStoreConversionBase {
                       const LLVMTypeConverter *typeConverter, VectorType vecTy,
                       Value mask, ArrayRef<Value> otherElems, Value shmemAddr,
                       Value laneId, bool requiresSrcPtrSwizzling,
-                      Value swizzleLaneOffset) const {
+                      Value swizzleLaneOffset,
+                      Value threadPred = Value()) const {
     TritonLLVMOpBuilder b(loc, rewriter);
     Value storeVal = packElementRangeIntoVector(rewriter, typeConverter, loc,
                                                 vecTy, otherElems, 0);
@@ -599,7 +600,10 @@ struct DirectToLdsLoadConversionBase : public LoadStoreConversionBase {
       mask = b.false_val();
     }
 
-    llStore(rewriter, loc, ldsAddr, storeVal, b.icmp_ne(mask, b.true_val()),
+    Value storePred = b.icmp_ne(mask, b.true_val());
+    if (threadPred)
+      storePred = b.and_(threadPred, storePred);
+    llStore(rewriter, loc, ldsAddr, storeVal, storePred,
             CacheModifier::NONE, targetInfo.requiresAliasInfoForAsyncOps());
   }
 };
@@ -1046,13 +1050,14 @@ struct BufferLoadToLocalOpConversion
       if (targetInfo.requiresAliasInfoForAsyncOps())
         AMD::addAsyncCopyAliasScope(bufferLoadToLds);
 
+      // Masked-out lanes skip the load but must still write other to LDS.
+      rewriter.setInsertionPointToStart(afterLoadBlock);
+
       if (hasOther) {
         emitOtherStore(rewriter, loc, this->getTypeConverter(), vecTy, maskElem,
                        otherElems, shmemAddr, laneId, requiresSrcPtrSwizzling,
-                       swizzleLaneOffset);
+                       swizzleLaneOffset, threadPred);
       }
-
-      rewriter.setInsertionPointToStart(afterLoadBlock);
 
       return {};
     };

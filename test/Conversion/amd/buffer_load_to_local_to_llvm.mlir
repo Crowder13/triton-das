@@ -265,24 +265,32 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
     // COMMON: rocdl.ds_bpermute
     // COMMON: rocdl.ballot
     // COMMON: rocdl.raw.ptr.buffer.load.async.lds
+    // COMMON-NEXT: llvm.br ^[[AFTER_LOAD0:bb[0-9]+]]
+    // COMMON-NEXT: ^[[AFTER_LOAD0]]:
     // COMMON: llvm.cond_br
     // COMMON: llvm.store
 
     // COMMON: rocdl.ds_bpermute
     // COMMON: rocdl.ballot
     // COMMON: rocdl.raw.ptr.buffer.load.async.lds
+    // COMMON-NEXT: llvm.br ^[[AFTER_LOAD1:bb[0-9]+]]
+    // COMMON-NEXT: ^[[AFTER_LOAD1]]:
     // COMMON: llvm.cond_br
     // COMMON: llvm.store
 
     // COMMON: rocdl.ds_bpermute
     // COMMON: rocdl.ballot
     // COMMON: rocdl.raw.ptr.buffer.load.async.lds
+    // COMMON-NEXT: llvm.br ^[[AFTER_LOAD2:bb[0-9]+]]
+    // COMMON-NEXT: ^[[AFTER_LOAD2]]:
     // COMMON: llvm.cond_br
     // COMMON: llvm.store
 
     // COMMON: rocdl.ds_bpermute
     // COMMON: rocdl.ballot
     // COMMON: rocdl.raw.ptr.buffer.load.async.lds
+    // COMMON-NEXT: llvm.br ^[[AFTER_LOAD3:bb[0-9]+]]
+    // COMMON-NEXT: ^[[AFTER_LOAD3]]:
     // COMMON: llvm.cond_br
     // COMMON: llvm.store
 

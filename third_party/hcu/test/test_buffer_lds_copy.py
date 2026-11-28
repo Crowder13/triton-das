@@ -378,3 +378,59 @@ def test_64bank_row_bit_swap_pipeline(monkeypatch, stages, pingpong):
     assert ("hcu.block_pingpong.applied" in text) is pingpong
     if not pingpong:
         assert re.search(rf"local_alloc : \(\) -> !ttg.memdesc<{stages - 1}x128x128x", text)
+
+
+@pytest.mark.parametrize("size,num_warps", [(64, 1), (16, 4)])
+@pytest.mark.parametrize("other", [0, 3])
+@pytest.mark.parametrize("valid", ["none", "half", "all"])
+def test_buffer_lds_masked_other(tmp_path, size, num_warps, other, valid):
+    """Explicit other must fill masked lanes without clobbering adjacent LDS."""
+    if not torch.cuda.is_available():
+        pytest.skip("HCU device required")
+    target = triton.runtime.driver.active.get_current_target()
+    if target.backend != "hip" or target.arch not in ("gfx936", "gfx938", "gfx946", "gfx948"):
+        pytest.skip("HCU BufferLds required")
+    cutoff = {"none": 0, "half": size // 2, "all": size}[valid]
+    other_literal = "0.000000e+00" if other == 0 else "3.000000e+00"
+    # Start at TTGIR: frontend folding of a zero other can bypass this path.
+    source = f"""
+#blocked = #ttg.blocked<{{sizePerThread = [1], threadsPerWarp = [64], warpsPerCTA = [{num_warps}], order = [0]}}>
+#shared = #ttg.swizzled_shared<{{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}}>
+#smem = #ttg.shared_memory
+module attributes {{"ttg.num-warps" = {num_warps} : i32, "ttg.num-ctas" = 1 : i32, "ttg.threads-per-warp" = 64 : i32, ttg.target = "hip:{target.arch}"}} {{
+  tt.func public @masked_other(%src: !tt.ptr<f32> {{tt.divisibility = 16 : i32}}, %out: !tt.ptr<f32> {{tt.divisibility = 16 : i32}}) {{
+    %i = tt.make_range {{start = 0 : i32, end = {size} : i32}} : tensor<{size}xi32, #blocked>
+    %j = tt.make_range {{start = 0 : i32, end = 64 : i32}} : tensor<64xi32, #blocked>
+    %limit = arith.constant dense<{cutoff}> : tensor<{size}xi32, #blocked>
+    %mask = arith.cmpi slt, %i, %limit : tensor<{size}xi32, #blocked>
+    %poison = arith.constant dense<-7.000000e+00> : tensor<64xf32, #blocked>
+    %other = arith.constant dense<{other_literal}> : tensor<{size}xf32, #blocked>
+    %lds = ttg.local_alloc %poison : (tensor<64xf32, #blocked>) -> !ttg.memdesc<64xf32, #shared, #smem, mutable>
+    %view = ttg.memdesc_subslice %lds[0] : !ttg.memdesc<64xf32, #shared, #smem, mutable> -> !ttg.memdesc<{size}xf32, #shared, #smem, mutable, 64>
+    ttg.barrier local
+    %token = amdg.buffer_load_to_local %src[%i] mask=%mask other=%other into %view : !tt.ptr<f32>[tensor<{size}xi32, #blocked>] tensor<{size}xf32, #blocked> -> <{size}xf32, #shared, #smem, mutable, 64>
+    %commit = ttg.async_commit_group tokens %token
+    %wait = ttg.async_wait %commit {{num = 0 : i32}}
+    ttg.barrier local
+    %v = ttg.local_load %lds token %wait : !ttg.memdesc<64xf32, #shared, #smem, mutable> -> tensor<64xf32, #blocked>
+    %base = tt.splat %out : !tt.ptr<f32> -> tensor<64x!tt.ptr<f32>, #blocked>
+    %ptrs = tt.addptr %base, %j : tensor<64x!tt.ptr<f32>, #blocked>, tensor<64xi32, #blocked>
+    tt.store %ptrs, %v : tensor<64x!tt.ptr<f32>, #blocked>
+    tt.return
+  }}
+}}
+"""
+    path = tmp_path / "masked_other.ttgir"
+    path.write_text(source)
+    kernel = triton.compile(str(path), options={"num_warps": num_warps, "num_stages": 1})
+    if cutoff:
+        assert "llvm.amdgcn.raw.ptr.buffer.load.async.lds" in kernel.asm["llir"]
+    src = torch.arange(1, 65, dtype=torch.float32, device="cuda")
+    out = torch.empty_like(src)
+    expected = torch.full((64,), -7.0)
+    expected[:cutoff] = torch.arange(1, cutoff + 1, dtype=torch.float32)
+    expected[cutoff:size] = other
+    for _ in range(3):
+        out.fill_(-99)
+        kernel[(1, 1, 1)](src, out)
+        torch.testing.assert_close(out.cpu(), expected, atol=0, rtol=0)
