@@ -759,6 +759,8 @@ static PyObject* launch(PyObject* self, PyObject* args) {{
   {newline.join(ptr_decls)}
   {newline.join(float_storage_decls)}
   _launch(gridX, gridY, gridZ, num_warps, num_ctas, launch_cooperative_grid, shared_memory, (hipStream_t)_stream, (hipFunction_t)_function, (hipDeviceptr_t)global_scratch, (hipDeviceptr_t)profile_scratch, xcd_metadata_obj == Py_None ? NULL : &xcd_metadata{', ' + ', '.join(internal_args_list) if len(internal_args_list) > 0 else ''});
+  if (PyErr_Occurred())
+    return NULL;
 
   if(launch_exit_hook != Py_None){{
     PyObject* ret = PyObject_CallOneArg(launch_exit_hook, launch_metadata);

@@ -1170,6 +1170,30 @@ bool cvtReordersRegisters(RankedTensorType srcTy, RankedTensorType dstTy) {
   return outDims.empty() || ArrayRef(outDims) == ArrayRef({kRegister});
 }
 
+bool isHCULegacyMmacToDotA(RankedTensorType srcTy, RankedTensorType dstTy) {
+  if (srcTy.getRank() != 2 || srcTy.getShape() != dstTy.getShape())
+    return false;
+  int bitwidth = getIntOrFloatOrPtrBitWidth(srcTy.getElementType());
+  if (bitwidth != 16 && bitwidth != 32)
+    return false;
+
+  auto srcMma = dyn_cast<AMDMfmaEncodingAttr>(srcTy.getEncoding());
+  auto dot = dyn_cast<DotOperandEncodingAttr>(dstTy.getEncoding());
+  if (!srcMma || !dot || dot.getOpIdx() != 0 || dot.getKWidth() != 4)
+    return false;
+  auto dstMma = dyn_cast<AMDMfmaEncodingAttr>(dot.getParent());
+  if (!dstMma)
+    return false;
+
+  auto isLegacy16 = [](AMDMfmaEncodingAttr mma) {
+    auto shape = mma.getInstrShape();
+    return mma.isHCUMmac() && mma.getMmacLayout() == MmacLayout::LEGACY &&
+           !mma.getIsTransposed() && shape.size() == 3 && shape[0] == 16 &&
+           shape[1] == 16;
+  };
+  return isLegacy16(srcMma) && isLegacy16(dstMma);
+}
+
 bool cvtNeedsWarpShuffle(triton::gpu::ConvertLayoutOp op) {
   bool forceWarpShuffle = op.getForceWarpShuffle();
   auto srcTy = op.getSrc().getType();
@@ -1195,8 +1219,9 @@ bool cvtNeedsWarpShuffle(triton::gpu::ConvertLayoutOp op) {
          "force_warp_shuffle requires a supported shuffle decomposition");
   return forceWarpShuffle ||
          (canShuffle &&
-          getWarpLayoutConvertDecomposition(srcLayout, dstLayout, 32)
-                  .mixedTranspositions.size() < 2);
+          (getWarpLayoutConvertDecomposition(srcLayout, dstLayout, 32)
+                   .mixedTranspositions.size() < 2 ||
+           isHCULegacyMmacToDotA(srcTy, dstTy)));
 }
 
 bool cvtNeedsSharedMemory(triton::gpu::ConvertLayoutOp op) {

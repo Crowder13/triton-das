@@ -29,6 +29,7 @@ class TranslatorTarget(str, Enum):
     GFX938 = "gfx938"
     GFX92A = "gfx92a"
     GFX946 = "gfx946"
+    GFX948 = "gfx948"
 
     @classmethod
     def _missing_(cls, value: object) -> "TranslatorTarget | None":
@@ -56,6 +57,7 @@ class TranslatorTarget(str, Enum):
             TranslatorTarget.GFX938,
             TranslatorTarget.GFX92A,
             TranslatorTarget.GFX946,
+            TranslatorTarget.GFX948,
         )
 
     @property

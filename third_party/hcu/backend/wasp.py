@@ -126,7 +126,7 @@ def configure_wasp(mod, metadata, options):
         if options.wasp_partition_regs is not None:
             raise ValueError("wasp_partition_regs requires a warp_specialize=True loop")
         return
-    if options.arch != "gfx946":
+    if options.arch not in ("gfx946", "gfx948"):
         raise ValueError(f"HCU WASP is not supported on {options.arch}")
     if options.num_stages not in (2, 4):
         raise ValueError("WASP requires num_stages in (2, 4)")

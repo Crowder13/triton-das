@@ -35,7 +35,7 @@ bool isZero(Value v) {
 
 bool isHcuBufferArch(llvm::StringRef arch) {
   return llvm::is_contained({"gfx926", "gfx928", "gfx936", "gfx938", "gfx92a",
-                             "gfx946"},
+                             "gfx946", "gfx948"},
                             arch);
 }
 

@@ -34,7 +34,7 @@ tma_dtypes = sorted(set(dtypes_with_bfloat16) - {"int64", "uint64", "float64"})
 _PROCESS_POOL = None
 
 # Hygon HCU arches (may share HIP test helpers with CDNA naming).
-HIP_HCU_ARCHS = {"gfx926", "gfx928", "gfx936", "gfx938", "gfx92a", "gfx946"}
+HIP_HCU_ARCHS = {"gfx926", "gfx928", "gfx936", "gfx938", "gfx92a", "gfx946", "gfx948"}
 
 
 def is_interpreter():

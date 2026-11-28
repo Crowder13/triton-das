@@ -2897,6 +2897,46 @@ struct TritonGPUDataPartition
     unsigned numConsumerGroups =
         topology ? topology->numConsumerGroups() : 2;
 
+    // Upstream canonicalization can express expand_dims as a reshape with
+    // linear encodings. Restore the explicit singleton axis so the partition
+    // analysis below can propagate dimensions as it does for expand_dims.
+    SmallVector<ReshapeOp> reshapes;
+    mod.walk([&](ReshapeOp op) { reshapes.push_back(op); });
+    for (ReshapeOp op : reshapes) {
+      auto srcType = op.getSrc().getType();
+      auto dstType = op.getType();
+      auto dstEncoding =
+          dyn_cast<DistributedEncodingTrait>(dstType.getEncoding());
+      if (!dstEncoding || dstType.getRank() != srcType.getRank() + 1)
+        continue;
+      for (unsigned axis = 0; axis < dstType.getRank(); ++axis) {
+        if (dstType.getShape()[axis] != 1)
+          continue;
+        SmallVector<int64_t> shape(dstType.getShape());
+        shape.erase(shape.begin() + axis);
+        if (ArrayRef<int64_t>(shape) != srcType.getShape())
+          continue;
+        OpBuilder builder(op);
+        auto sliceType = RankedTensorType::get(
+            shape, srcType.getElementType(),
+            SliceEncodingAttr::get(op.getContext(), axis, dstEncoding));
+        Value src = op.getSrc();
+        if (srcType != sliceType) {
+          auto cvt =
+              ConvertLayoutOp::create(builder, op.getLoc(), sliceType, src);
+          if (auto ids = op->getAttr("async_task_id"))
+            cvt->setAttr("async_task_id", ids);
+          src = cvt;
+        }
+        auto expand = ExpandDimsOp::create(builder, op.getLoc(), src, axis);
+        if (auto ids = op->getAttr("async_task_id"))
+          expand->setAttr("async_task_id", ids);
+        op.replaceAllUsesWith(expand.getResult());
+        op.erase();
+        break;
+      }
+    }
+
     WalkResult result = mod.walk([&](triton::FuncOp funcOp) {
       if (!doDataPartition(funcOp, numConsumerGroups))
         return WalkResult::interrupt();

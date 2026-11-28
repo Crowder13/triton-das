@@ -214,10 +214,12 @@ public:
                      Allocation::FuncAllocMapT *funcAllocMap,
                      Allocation *allocation,
                      AllocationAnalysisScratchSizeFn scratchSizeGetter,
-                     size_t partitionSize)
+                     size_t partitionSize,
+                     bool allocateWarpSpecializationState)
       : operation(operation), funcAllocMap(funcAllocMap),
         allocation(allocation), scratchSizeGetter(scratchSizeGetter),
-        partitionSize(partitionSize) {
+        partitionSize(partitionSize),
+        allocateWarpSpecializationState(allocateWarpSpecializationState) {
     run();
   }
 
@@ -323,11 +325,12 @@ private:
     }
     if (auto func = dyn_cast<FunctionOpInterface>(op)) {
       unsigned numWarpIndices = 0;
-      // Warp specialization communicates states over shared memory to each
-      // warp. Add space for an i8 for each warpgroup warp.
-      func.walk([&](gpu::WarpSpecializeOp op) {
-        numWarpIndices = std::max(numWarpIndices, op.getTotalPartitionWarps());
-      });
+      // Static backend dispatch does not use the generic per-warp state
+      // protocol. Explicit capture storage is allocated independently above.
+      if (allocateWarpSpecializationState)
+        func.walk([&](gpu::WarpSpecializeOp ws) {
+          numWarpIndices = std::max(numWarpIndices, ws.getTotalPartitionWarps());
+        });
       maybeAddScratchBuffer<BufferT::BufferKind::Scratch>(op, numWarpIndices);
       return;
     }
@@ -849,15 +852,27 @@ private:
   BufferRangeMapT bufferRange;
   AllocationAnalysisScratchSizeFn scratchSizeGetter;
   size_t partitionSize;
+  bool allocateWarpSpecializationState;
 };
 
 } // namespace triton
 
+size_t Allocation::getSharedMemorySizeExcluding(
+    ArrayRef<Operation *> owners) const {
+  size_t size = 0;
+  for (const auto &[id, buffer] : bufferSet)
+    if (!llvm::is_contained(owners, buffer.owner))
+      size = std::max(size, buffer.offset + buffer.size);
+  return size;
+}
+
 void Allocation::run(FuncAllocMapT &funcAllocMap,
                      triton::AllocationAnalysisScratchSizeFn scratchSizeGetter,
-                     size_t sharedMemoryPartitionSize) {
+                     size_t sharedMemoryPartitionSize,
+                     bool allocateWarpSpecializationState) {
   triton::AllocationAnalysis(getOperation(), &funcAllocMap, this,
-                             scratchSizeGetter, sharedMemoryPartitionSize);
+                             scratchSizeGetter, sharedMemoryPartitionSize,
+                             allocateWarpSpecializationState);
 }
 
 void Allocation::addPartitionBuffers(Value key, unsigned numPartitions,

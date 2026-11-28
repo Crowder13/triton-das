@@ -30,6 +30,7 @@ add_triton_library(TritonHCUTransforms
   MlsEncodingInsertion.cpp
   MlsStreamPipeline.cpp
   UTCWarmup.cpp
+  RewriteTensorDescriptorToMLS.cpp
   ScaleMemoryPlan.cpp
   ScalePipeline.cpp
   MlsLowering.cpp

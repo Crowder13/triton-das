@@ -1,4 +1,6 @@
+# Copyright contributors to the vLLM project
 # SPDX-License-Identifier: Apache-2.0
+# Derived from vLLM @ cb080f32 (vllm/model_executor/layers/quantization/awq_triton.py)
 import os
 import json
 import logging

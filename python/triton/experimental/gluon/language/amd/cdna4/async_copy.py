@@ -1,6 +1,6 @@
 from ..._core import ir, builtin, _unwrap_if_constexpr, _normalize_cache_policy
 from ..._semantic import _check
-from ..._layouts import DistributedLayout
+from ..._layouts import DistributedLayout, DistributedLinearLayout
 from ..cdna3 import _verify_buffer_ops
 
 __all__ = [
@@ -125,8 +125,8 @@ def buffer_load_to_shared(dest, ptr, offsets, mask=None, other=None, cache_modif
             swizzling on supporting targets. Direct buffer offsets do not infer
             this stride. Must be a compile-time integer from 1 to 8192.
     """
-    _check(isinstance(offsets.type.layout, DistributedLayout),
-           lambda: "expected offsets type layout to be a DistributedLayout")
+    _check(isinstance(offsets.type.layout, (DistributedLayout, DistributedLinearLayout)),
+           lambda: "expected offsets type layout to be a DistributedLayout or DistributedLinearLayout")
     _verify_buffer_ops(ptr, offsets, mask, other)
 
     mask = _unwrap_if_constexpr(mask)

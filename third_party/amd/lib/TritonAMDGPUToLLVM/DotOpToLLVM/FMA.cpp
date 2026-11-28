@@ -37,7 +37,7 @@ class AMDFMAVectorMultiplier : public FMAVectorMultiplier {
     if ((aElemTy.isF16() || aElemTy.isBF16()) && dElemTy.isF32()) {
       chosenOp.vectorSize = 2;
       chosenOp.outElemTy = f32_ty;
-      if (aElemTy.isBF16() && *arch == "gfx946") {
+      if (aElemTy.isBF16() && (*arch == "gfx946" || *arch == "gfx948")) {
         chosenOp.intrinsicName = "llvm.hcu.dot2.f32.bf16";
         chosenOp.additionalArgs = {b.i32_val(0), b.i32_val(3)};
         chosenOp.bitcastBF16OperandsToI16 = true;

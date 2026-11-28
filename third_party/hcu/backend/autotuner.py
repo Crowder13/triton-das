@@ -11,7 +11,9 @@ import triton
 import inspect
 from collections import defaultdict
 
-from ._utils import triton_version_float, get_cache_dir, get_dump_dir, get_override_dir, get_weak_fn_hash, get_triton_label, get_gpu_label
+from ._utils import (triton_version_float, get_cache_dir, get_dump_dir,
+                     get_override_dir, get_weak_fn_hash, get_triton_label,
+                     get_gpu_label, create_tuple)
 
 from pathlib import Path
 from collections import defaultdict, namedtuple
@@ -218,7 +220,7 @@ class Hcutuner(Autotuner):
                 # CompiledKernel no longer exposes perf_ir_path; the asm files
                 # live in the kernel cache directory.
                 asm_files = [Path(p) for c, p in compiled.metadata_group.items() if not c.endswith(".json")]
-                kernel_path = os.path.basename(os.path.dirname(str(asm_files[0])))
+                kernel_path = os.path.dirname(str(asm_files[0]))
             else:
                 kernel_path = os.path.basename(compiled.perf_ir_path)
             graph_step_cache[node_key] = {
@@ -254,7 +256,7 @@ class Hcutuner(Autotuner):
         data = cache_manager.get("config.json")
         if data:
             for k, v in data['configs'].items():
-                kt = _create_tuple(k)
+                kt = create_tuple(k)
                 kv = _create_config_args(v)
                 config = triton.Config(**kv)
                 self.cache[kt] = config
@@ -532,19 +534,6 @@ def _get_cache_hash(fn, param_hash, key_hash, configs_hash):
     """
     key = f"{get_triton_label()}-{get_weak_fn_hash(fn)}-{param_hash}-{key_hash}-{configs_hash}"
     return get_string_hash(key)
-
-
-def _create_tuple(k):
-    s = k[1:-1]
-    entries = s.split(", ")
-    ret = []
-    for e in entries:
-        if e[0] == "'" or e[0] == '"':
-            ret.append(e[1:-1])
-        else:
-            ret.append(eval(e))
-    ret_t = tuple(ret)
-    return ret_t
 
 
 __int_config_args__ = ["num_warps", "num_stages", "num_ctas"]

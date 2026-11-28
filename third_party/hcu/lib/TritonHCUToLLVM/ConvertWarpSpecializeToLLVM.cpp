@@ -1,20 +1,22 @@
-#include "third_party/amd/lib/TritonAMDGPUToLLVM/TargetInfo.h"
-#include <climits>
-#include <cstdlib>
+#include "TritonHCU/Passes.h"
+#include "TritonHCU/WaspSplitPlan.h"
 #include "mlir/Analysis/TopologicalSortUtils.h"
 #include "mlir/Conversion/GPUToROCDL/GPUToROCDLPass.h"
 #include "mlir/Dialect/AMDGPU/Utils/Chipset.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/Dominance.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+#include "third_party/amd/include/Dialect/TritonAMDGPU/IR/Dialect.h"
+#include "third_party/amd/lib/TritonAMDGPUToLLVM/TargetInfo.h"
 #include "triton/Conversion/TritonGPUToLLVM/Passes.h"
 #include "triton/Conversion/TritonGPUToLLVM/TypeConverter.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
-#include "TritonHCU/Passes.h"
-#include "TritonHCU/WaspSplitPlan.h"
-#include "third_party/amd/include/Dialect/TritonAMDGPU/IR/Dialect.h"
+#include <climits>
+#include <cstdlib>
 
 namespace mlir::triton {
 #define GEN_PASS_DEF_HCUCONVERTWARPSPECIALIZETOLLVM
@@ -35,8 +37,8 @@ static void convertOpTypes(Operation *op, const TypeConverter &typeConverter) {
   for (Value &operand : operands) {
     Type type = typeConverter.convertType(operand.getType());
     if (type != operand.getType()) {
-      operand =
-          UnrealizedConversionCastOp::create(b, b.getLoc(), type, operand).getResult(0);
+      operand = UnrealizedConversionCastOp::create(b, b.getLoc(), type, operand)
+                    .getResult(0);
     }
   }
   op->setOperands(operands);
@@ -46,7 +48,8 @@ static void convertOpTypes(Operation *op, const TypeConverter &typeConverter) {
     for (BlockArgument arg : llvm::to_vector(region.getArguments())) {
       Type type = typeConverter.convertType(arg.getType());
       BlockArgument newArg = region.addArgument(type, arg.getLoc());
-      auto cast = UnrealizedConversionCastOp::create(b, b.getLoc(), arg.getType(), newArg);
+      auto cast = UnrealizedConversionCastOp::create(b, b.getLoc(),
+                                                     arg.getType(), newArg);
       arg.replaceAllUsesWith(cast.getResult(0));
       region.eraseArgument(0);
     }
@@ -132,6 +135,8 @@ static void lowerHCUAbarrierArriveOp(ROCDL::HCUAbarrierArriveOp bar, unsigned ba
 
 static LogicalResult findTrivialSubcomputation(LLVM::LLVMFuncOp func,
                                                Value capture,
+                                               WarpSpecializeOp ws,
+                                               DominanceInfo &dominance,
                                                SetVector<Operation *> &ops) {
   SetVector<Value> worklist;
   worklist.insert(capture);
@@ -146,9 +151,15 @@ static LogicalResult findTrivialSubcomputation(LLVM::LLVMFuncOp func,
     }
 
     Operation *op = capture.getDefiningOp();
-    // Check if the defining op can be rematerialized. At the LLVM level,
-    // checking for pure is probably a good enough heuristic.
-    if (isPure(op)) {
+    // A division with a dynamic divisor is not speculatable in newer LLVM.
+    // It can still be duplicated here when the original division dominates
+    // the specialization: every execution reaching a partition has already
+    // executed it, with the same operands. The recursive walk only accepts
+    // kernel arguments and rematerializable computations, not loop-carried
+    // block arguments or memory reads. This introduces no new division path.
+    bool dominatingDivision = isa<LLVM::SDivOp, LLVM::UDivOp>(op) &&
+                              dominance.dominates(op, ws.getOperation());
+    if (isPure(op) || dominatingDivision) {
       ops.insert(op);
       worklist.insert(op->operand_begin(), op->operand_end());
       continue;
@@ -157,59 +168,148 @@ static LogicalResult findTrivialSubcomputation(LLVM::LLVMFuncOp func,
     return failure();
   }
 
-  // Cap the number of ops that can be rematerialized.
-  // FIXME: This is arbitrary. Maybe use as a autotune parameter.
-  //return success(ops.size() <= 16);
   return success();
 }
 
+static bool isKernelArgument(Value value, LLVM::LLVMFuncOp func) {
+  auto arg = dyn_cast<BlockArgument>(value);
+  return arg && arg.getOwner() == &func.getBody().front();
+}
+
 static void elideTrivialCaptures(LLVM::LLVMFuncOp func,
-                                 ArrayRef<WarpSpecializeOp> wsOps) {
-  // The goal is to completely eliminate captures by hoisting or rematerializing
-  // computations. We could minimize captures by rematerializing
-  // subcomputations, but that is much more complicated. Prefer rematerializing
-  // because that reduces liveranges. If subgraphs are duplicated more than
-  // once, we will rely on CSE to clean them up.
-  SetVector<Operation *> subgraph;
-  for (WarpSpecializeOp wsOp : wsOps) {
-    auto partOp = wsOp.getPartitionOp();
-    llvm::BitVector toErase(partOp.getNumOperands());
-    for (auto [i, capture] :
-         llvm::enumerate(partOp.getExplicitCaptures())) {
-      subgraph.clear();
-      if (failed(findTrivialSubcomputation(func, capture, subgraph))) {
-        auto partitions = wsOp.getPartitionRegions();
-        if (llvm::any_of(llvm::drop_begin(partitions), [&](Region *region) {
-              return !region->getArgument(i).use_empty();
-            }))
-          continue;
-        partitions.front()->getArgument(i).replaceAllUsesWith(capture);
-        toErase.set(i);
+                                 ArrayRef<WarpSpecializeOp> wsOps,
+                                 DominanceInfo &dominance) {
+  for (WarpSpecializeOp ws : wsOps) {
+    auto partOp = ws.getPartitionOp();
+    SmallVector<Value> captures(partOp.getExplicitCaptures());
+    llvm::BitVector toErase(captures.size());
+    DenseMap<Value, unsigned> argumentCaptures;
+    for (auto [i, capture] : llvm::enumerate(captures))
+      if (isKernelArgument(capture, func))
+        argumentCaptures.try_emplace(capture, i);
+
+    for (auto [i, capture] : llvm::enumerate(captures)) {
+      if (isKernelArgument(capture, func))
         continue;
-      }
-      toErase.set(i);
+      SetVector<Operation *> subgraph;
+      if (failed(findTrivialSubcomputation(func, capture, ws, dominance,
+                                           subgraph)))
+        continue;
       subgraph = topologicalSort(subgraph);
 
-      for (Region *region : wsOp.getPartitionRegions()) {
+      // Partitions are isolated from above. Keep kernel arguments explicit
+      // while rematerializing expressions. The static dispatcher will forward
+      // these ABI arguments directly when it inlines the partitions.
+      for (Operation *op : subgraph) {
+        for (Value operand : op->getOperands()) {
+          if (!isKernelArgument(operand, func) ||
+              argumentCaptures.count(operand))
+            continue;
+          unsigned index = partOp.getNumOperands();
+          argumentCaptures.try_emplace(operand, index);
+          partOp->insertOperands(index, operand);
+          for (Region *region : ws.getPartitionRegions())
+            region->addArgument(operand.getType(), operand.getLoc());
+        }
+      }
+
+      for (Region *region : ws.getPartitionRegions()) {
         OpBuilder b(region);
         IRMapping mapping;
-        for (Operation *op : subgraph) {
+        for (auto [arg, index] : argumentCaptures)
+          mapping.map(arg, region->getArgument(index));
+        for (Operation *op : subgraph)
           b.clone(*op, mapping);
-        }
-        Value remat = capture;
-        if (!subgraph.empty()) {
-          unsigned resultIdx = cast<OpResult>(capture).getResultNumber();
-          remat = mapping.lookup(subgraph.back())->getResult(resultIdx);
-        }
-        region->getArgument(i).replaceAllUsesWith(remat);
+        region->getArgument(i).replaceAllUsesWith(mapping.lookup(capture));
       }
+      toErase.set(i);
     }
 
+    toErase.resize(partOp.getNumOperands());
     partOp->eraseOperands(toErase);
-    for (Region *region : wsOp.getPartitionRegions()) {
+    for (Region *region : ws.getPartitionRegions())
       region->front().eraseArguments(toErase);
-    }
   }
+}
+
+static bool needsWaspCaptureStorage(WarpSpecializeOp ws, unsigned index) {
+  Value capture = ws.getPartitionOp().getOperand(index);
+  if (auto arg = dyn_cast<BlockArgument>(capture))
+    if (auto func = dyn_cast<LLVM::LLVMFuncOp>(arg.getOwner()->getParentOp()))
+      if (arg.getOwner() == &func.getBody().front())
+        return false;
+  // The producer already has the original value; no transfer is required
+  // when none of the consumer partitions uses it.
+  return llvm::any_of(
+      llvm::drop_begin(ws.getPartitionRegions()),
+      [&](Region *region) { return !region->getArgument(index).use_empty(); });
+}
+
+static LogicalResult
+convertWaspCaptureTypes(ModuleOp mod, const AMD::TargetInfo &targetInfo) {
+  LowerToLLVMOptions options(mod.getContext());
+  options.overrideIndexBitwidth(32);
+  TritonGPUToLLVMTypeConverter typeConverter(mod.getContext(), options,
+                                             targetInfo);
+  mod.walk([&](Operation *op) {
+    if (isa<WarpSpecializeOp, WarpSpecializePartitionsOp, WarpYieldOp>(op))
+      convertOpTypes(op, typeConverter);
+  });
+  RewritePatternSet patterns(mod.getContext());
+  UnrealizedConversionCastOp::getCanonicalizationPatterns(patterns,
+                                                          mod.getContext());
+  return applyPatternsGreedily(mod, std::move(patterns));
+}
+
+static LogicalResult reclaimWaspCaptureStorage(ModuleOp mod) {
+  auto extents =
+      mod->getAttrOfType<DictionaryAttr>("hcu.wasp_non_capture_shared");
+  if (!extents)
+    return success();
+
+  // Allocation happened before type conversion. Reclaim only completely
+  // eliminated capture transfers. Kernel ABI arguments need no LDS. Keep
+  // the original reservation for surviving captures, and preserve every
+  // other allocation's assigned address and
+  // extent, including buffers which reuse the same storage at other times.
+  uint64_t shared = 0;
+  for (auto func : mod.getOps<LLVM::LLVMFuncOp>()) {
+    auto extent = extents.getAs<IntegerAttr>(func.getSymName());
+    if (!extent) {
+      if (func.isExternal())
+        continue;
+      func.emitError("missing HCU WASP non-capture LDS extent");
+      return failure();
+    }
+    uint64_t functionShared = extent.getInt();
+    WalkResult result = func.walk([&](WarpSpecializeOp ws) {
+      auto size = ws->getAttrOfType<IntegerAttr>("allocation.size");
+      auto offset = ws->getAttrOfType<IntegerAttr>("allocation.offset");
+      bool needsCaptureStorage = llvm::any_of(
+          llvm::seq<unsigned>(ws.getPartitionOp().getNumOperands()),
+          [&](unsigned index) { return needsWaspCaptureStorage(ws, index); });
+      if (!needsCaptureStorage) {
+        ws->removeAttr("allocation.size");
+        ws->removeAttr("allocation.offset");
+        return WalkResult::advance();
+      }
+      if (!size || !offset) {
+        ws.emitError("missing LDS allocation for surviving WASP captures");
+        return WalkResult::interrupt();
+      }
+      functionShared =
+          std::max<uint64_t>(functionShared, offset.getInt() + size.getInt());
+      return WalkResult::advance();
+    });
+    if (result.wasInterrupted())
+      return failure();
+    shared = std::max(shared, functionShared);
+  }
+  mod->setAttr(
+      "ttg.shared",
+      IntegerAttr::get(IntegerType::get(mod.getContext(), 32), shared));
+  mod->removeAttr("hcu.wasp_non_capture_shared");
+  return success();
 }
 
 //===----------------------------------------------------------------------===//
@@ -414,10 +514,23 @@ static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
   if (failed(rewriteWarpGroupBarriers(func, wsOps, defaultNumWarps,
                                      topology->getTotalConsumerWarps())))
     return failure();
-
-  // Attempt to elide captures of trivial computations by hoisting them into the
-  // header or rematerializing them into each partition.
-  elideTrivialCaptures(func, wsOps);
+  // Kernel parameters are available to every partition through the ABI.
+  // Remove their explicit captures here, immediately before flattening the
+  // isolated regions, so each preceding pass still produces valid SSA IR.
+  for (WarpSpecializeOp ws : wsOps) {
+    auto partOp = ws.getPartitionOp();
+    llvm::BitVector toErase(partOp.getNumOperands());
+    for (auto [i, capture] : llvm::enumerate(partOp.getExplicitCaptures())) {
+      if (needsWaspCaptureStorage(ws, i))
+        continue;
+      for (Region *region : ws.getPartitionRegions())
+        region->getArgument(i).replaceAllUsesWith(capture);
+      toErase.set(i);
+    }
+    partOp->eraseOperands(toErase);
+    for (Region *region : ws.getPartitionRegions())
+      region->front().eraseArguments(toErase);
+  }
 
   MLIRContext *ctx = func.getContext();
   TritonLLVMIRRewriter b(func.getLoc(), ctx);
@@ -643,22 +756,26 @@ struct HCUConvertWarpSpecializeToLLVM
     ModuleOp mod = getOperation();
 
     AMD::TargetInfo targetInfo(this->arch.getValue());
-    if (targetInfo.getGPUKind() != llvm::AMDGPU::GK_GFX946) {
+    if (targetInfo.getGPUKind() != llvm::AMDGPU::GK_GFX946 &&
+        targetInfo.getGPUKind() != llvm::AMDGPU::GK_GFX948) {
       mod.emitError("wasp unsupported target: '") << this->arch.getValue() << "'";
       return signalPassFailure();
     }
 
-    // Convert types and cleanup unrealized conversions.
+    // Prepare and rematerialize captures before lowering the static dispatch.
+    if (failed(convertWaspCaptureTypes(mod, targetInfo)))
+      return signalPassFailure();
     mlir::LowerToLLVMOptions option(&getContext());
     option.overrideIndexBitwidth(32);
     TritonGPUToLLVMTypeConverter typeConverter(&getContext(), option, targetInfo);
-    mod.walk([&](Operation *op) {
-      if (isa<WarpSpecializeOp, WarpSpecializePartitionsOp, WarpYieldOp>(op))
-        convertOpTypes(op, typeConverter);
-    });
-    RewritePatternSet patterns(&getContext());
-    UnrealizedConversionCastOp::getCanonicalizationPatterns(patterns, &getContext());
-    if (failed(applyPatternsGreedily(mod, std::move(patterns))))
+
+    for (auto func : mod.getOps<LLVM::LLVMFuncOp>()) {
+      SmallVector<WarpSpecializeOp> wsOps;
+      func.walk([&](WarpSpecializeOp ws) { wsOps.push_back(ws); });
+      DominanceInfo dominance(func);
+      elideTrivialCaptures(func, wsOps, dominance);
+    }
+    if (failed(reclaimWaspCaptureStorage(mod)))
       return signalPassFailure();
 
     SmallVector<LLVM::LLVMFuncOp> kernels;

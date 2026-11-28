@@ -21,6 +21,11 @@
 
 namespace py = nanobind;
 
+namespace mlir::triton::gpu {
+std::unique_ptr<::mlir::Pass>
+createTritonGPURemoveLayoutConversionsEnhanced(bool enhance);
+}
+
 namespace {
 
 void init_triton_analysis(py::module_ &m) {
@@ -81,10 +86,16 @@ void init_triton_passes_ttgpuir(py::module_ &m) {
   ADD_PASS_OPTION_WRAPPER_1("add_f32_dot_tc", createTritonGPUF32DotTC, bool);
   ADD_PASS_OPTION_WRAPPER_1("add_optimize_dot_operands",
                             createTritonGPUOptimizeDotOperands, bool);
-  ADD_PASS_WRAPPER_0("add_remove_layout_conversions",
-                     createTritonGPURemoveLayoutConversions);
-  ADD_PASS_OPTION_WRAPPER_1("add_remove_layout_conversions",
-                            createTritonGPURemoveLayoutConversions, bool);
+  m.def(
+      "add_remove_layout_conversions",
+      [](mlir::PassManager &pm, bool enhance) {
+        if (enhance)
+          pm.addPass(mlir::triton::gpu::
+                         createTritonGPURemoveLayoutConversionsEnhanced(true));
+        else
+          pm.addPass(mlir::triton::gpu::createTritonGPURemoveLayoutConversions());
+      },
+      py::arg("pm"), py::arg("enable_rlc_enhance") = false);
   ADD_PASS_WRAPPER_0("add_reduce_data_duplication",
                      createTritonGPUReduceDataDuplication);
   ADD_PASS_WRAPPER_0("add_allocate_warp_groups",

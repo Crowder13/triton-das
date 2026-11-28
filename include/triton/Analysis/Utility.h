@@ -268,6 +268,10 @@ bool cvtReordersRegisters(RankedTensorType srcTy, RankedTensorType dstTy);
 // explicitly forced to use warp shuffles.
 bool cvtNeedsWarpShuffle(triton::gpu::ConvertLayoutOp op);
 
+// True for the HCU LEGACY MMAC accumulator-to-dot-A conversion used by a
+// chained dot. This conversion has a dedicated warp-shuffle lowering.
+bool isHCULegacyMmacToDotA(RankedTensorType srcTy, RankedTensorType dstTy);
+
 // The conversion requires data exchange through shared memory.
 bool cvtNeedsSharedMemory(triton::gpu::ConvertLayoutOp op);
 

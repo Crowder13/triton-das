@@ -103,3 +103,18 @@ def _get_rocm_version():
 def get_runtime_label():
     assert torch.version.hip is not None
     return f"rocm_{_get_rocm_version()}"
+
+
+def create_tuple(k):
+    s = k[1:-1]
+    entries = s.split(", ")
+    ret = []
+    for entry in entries:
+        if entry and entry[0] in ("'", '"'):
+            ret.append(entry[1:-1])
+        else:
+            try:
+                ret.append(eval(entry))
+            except ValueError:
+                ret.append(eval(str(entry)))
+    return tuple(ret)

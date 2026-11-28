@@ -23,7 +23,11 @@ def _convert_loop(source, scales, output, tiles, SCALED: tl.constexpr,
         values = next_values
 
 
-@pytest.mark.skipif(not is_hip_hcu(), reason="requires a supported HCU target")
+# The 3.9 CDNA helpers exclude HCU; gfx926 was also excluded in 3.6.
+@pytest.mark.skipif(
+    not is_hip_hcu() or triton.runtime.driver.active.get_current_target().arch == "gfx926",
+    reason="requires a supported HCU CDNA target",
+)
 @pytest.mark.parametrize("source_dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
 @pytest.mark.parametrize("destination_dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("block", [64, 128, 256, 512])
@@ -51,13 +55,7 @@ def test_fp8_loop_carriers(source_dtype, destination_dtype, block, scaled, monke
             kernel = triton.jit(_convert_loop.fn)
             kernel[(1,)](device_source, device_scales, output, scales.numel(), scaled, block, num_warps=1)
             actual = output.cpu()
-            # HCU's fp8 conversion does not reproduce IEEE Inf/NaN encodings
-            # (e4m3fn 0x7F, e5m2 0x7C-0x7F), so special-value lanes cannot be
-            # compared against PyTorch. The bit-exact packing comparison below
-            # still covers them.
-            compare = torch.isfinite(expected)
-            torch.testing.assert_close(actual[compare], expected[compare],
-                                       rtol=0, atol=0, equal_nan=True)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
             results.append(actual)
     storage_dtype = torch.int32 if destination_dtype == torch.float32 else torch.int16
     assert torch.equal(results[0].view(storage_dtype), results[1].view(storage_dtype))

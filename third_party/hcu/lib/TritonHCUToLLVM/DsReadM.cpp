@@ -322,6 +322,18 @@ emitB16Reads(Location loc, RewriterBase &rewriter, TritonLLVMOpBuilder &b,
 
   Value colInQuad = b.and_(laneId, b.i32_val(3)); // c = lane & 3
   if (plan.panelMajor) {
+    // Panel-major physical addressing:
+    //   k_addr = lane >> 2
+    //   c       = lane & 3
+    //   phase   = (k_addr >> 1) & 1
+    //   vaddr_elem = warpN * BK * 32 + k_addr * 32 + ((c ^ phase) * 8)
+    //
+    // The VGPR address selects this warp's first physical [BK,32] panel.
+    // kTile and nPanel select later K16 tiles and N32 panel groups through the
+    // instruction immediate, avoiding repeated per-instruction VGPR address
+    // arithmetic:
+    //   offset_bytes =
+    //       (kTile * 16 * 32 + nPanel * warpsN * BK * 32) * sizeof(b16)
     Value kAddr = b.lshr(laneId, b.i32_val(2));
     Value phase = b.and_(b.lshr(kAddr, b.i32_val(1)), b.i32_val(1));
     Value nGroup = b.xor_(colInQuad, phase);
@@ -329,13 +341,16 @@ emitB16Reads(Location loc, RewriterBase &rewriter, TritonLLVMOpBuilder &b,
         b.add(b.add(b.mul(kAddr, b.i32_val(plan.ldsBn)),
                     b.mul(nGroup, b.i32_val(8))),
               b.mul(warpId, b.i32_val(plan.ldsBk * plan.ldsBn)));
-    Value loadAddress = b.gep(smemPtrTy, elemTy, smemBase, vaddrElem);
+    Value loadAddress = b.gep(smemPtrTy, elemTy, smemBase, vaddrElem,
+                              LLVM::GEPNoWrapFlags::inbounds);
+
     for (unsigned nPanel = 0; nPanel < plan.nPanels; ++nPanel) {
       for (unsigned kTile = 0; kTile < plan.kTiles; ++kTile) {
         int64_t offsetBytes =
             (static_cast<int64_t>(kTile) * 16 * plan.ldsBn +
              static_cast<int64_t>(nPanel) * plan.warpsN * plan.ldsBk *
-                 plan.ldsBn) * 2;
+                 plan.ldsBn) *
+            2;
         Value dsValue = createDsReadM32x16B16(
             loc, rewriter, vecTy, loadAddress, b.i32_val(offsetBytes));
         SmallVector<Value> elems;
@@ -347,25 +362,35 @@ emitB16Reads(Location loc, RewriterBase &rewriter, TritonLLVMOpBuilder &b,
     return elemsByKTile;
   }
 
+  // Flat [BK,BN] addressing:
+  //   k_addr = (lane >> 2) + kTile * 16
+  //   c       = lane & 3
+  //   panel   = nPanel * warpsN + warpN
+  //   n0      = panel * 32 + c * 8
+  //
+  // For shared {vec=8, perPhase=2, maxPhase=2, order=[1,0]}:
+  //   phase         = (k_addr >> 1) & 1
+  //   swizzled_n    = ((n0 / 8) ^ phase) * 8
+  //   vaddr_elem    = k_addr * BN + swizzled_n
+  //
+  // Both displacements are compile-time constants (phase is kTile-
+  // independent; nPanel enters n0/8 in multiples of 4, commuting with the
+  // bit-0 XOR), so they go in the byte immediate, like the panel path.
+  Value kAddr = b.lshr(laneId, b.i32_val(2));
+  Value phase = b.and_(b.lshr(kAddr, b.i32_val(1)), b.i32_val(1));
+  Value nGroup = b.xor_(b.add(b.mul(warpId, b.i32_val(4)), colInQuad), phase);
+  Value vaddrElem =
+      b.add(b.mul(kAddr, b.i32_val(plan.bn)), b.mul(nGroup, b.i32_val(8)));
+  Value loadAddress = b.gep(smemPtrTy, elemTy, smemBase, vaddrElem,
+                            LLVM::GEPNoWrapFlags::inbounds);
+
   for (unsigned nPanel = 0; nPanel < plan.nPanels; ++nPanel) {
     for (unsigned kTile = 0; kTile < plan.kTiles; ++kTile) {
-      // k_addr = (lane >> 2) + kTile * 16
-      Value kAddr =
-          b.add(b.lshr(laneId, b.i32_val(2)), b.i32_val(kTile * 16));
-      // phase = (k_addr / 2) % 2
-      Value phase = b.and_(b.lshr(kAddr, b.i32_val(1)), b.i32_val(1));
-      // nGroup = (panel * 4 + c) ^ phase, panel = nPanel * warpsN + warpN
-      Value nPanelBase = b.mul(b.i32_val(nPanel * plan.warpsN), b.i32_val(4));
-      Value nGroup = b.xor_(
-          b.add(b.add(nPanelBase, b.mul(warpId, b.i32_val(4))), colInQuad),
-          phase);
-      // vaddr_half = k_addr * BN + nGroup * 8
-      Value vaddrElem =
-          b.add(b.mul(kAddr, b.i32_val(plan.bn)), b.mul(nGroup, b.i32_val(8)));
-
-      Value loadAddress = b.gep(smemPtrTy, elemTy, smemBase, vaddrElem);
+      int64_t offsetBytes = (static_cast<int64_t>(kTile) * 16 * plan.bn +
+                             static_cast<int64_t>(nPanel) * plan.warpsN * 32) *
+                            2;
       Value dsValue = createDsReadM32x16B16(loc, rewriter, vecTy, loadAddress,
-                                            b.i32_val(0));
+                                            b.i32_val(offsetBytes));
 
       SmallVector<Value> elems;
       for (int i = 0; i < 8; ++i)
@@ -400,25 +425,47 @@ emitB16Reads(Location loc, RewriterBase &rewriter, TritonLLVMOpBuilder &b,
 SmallVector<SmallVector<Value>>
 emitB8Reads(Location loc, RewriterBase &rewriter, TritonLLVMOpBuilder &b,
             Type smemPtrTy, Type elemTy, Value smemBase, Value laneId,
-            Value warpId, const DsReadMPlan &plan) {
+            Value warpNonK, const DsReadMPlan &plan) {
   SmallVector<SmallVector<Value>> elemsByPanel;
   Value colInPair = b.and_(laneId, b.i32_val(1)); // c = lane & 1
   Type vecTy = vec_ty(rewriter.getI32Type(), 4);
+
   if (plan.panelMajor) {
+    // Panel-major physical addressing:
+    //   k_addr = lane >> 1
+    //   c       = lane & 1
+    //   phase   = (k_addr / perPhase) & 1; perPhase=1 (32 banks), 8 (64)
+    //   panel   = nPanel * warpsN + warpNonK
+    //   physical_k = k_addr ^ (panel & 3)
+    //   vaddr_elem = warpNonK * BK * 32 + physical_k * 32
+    //              + ((c ^ phase) * 16)
+    //
+    // maxPhase=2 keeps the N XOR within the two 16-byte groups of this warp's
+    // physical N32 panel. The panel-dependent K skew matches the store layout
+    // and rotates adjacent panels onto disjoint banks. kTile and nPanel select
+    // later K32 tiles and N32 panel groups through the byte-unit immediate:
+    //   offset_bytes = kTile * 32 * 32 + nPanel * warpsN * BK * 32
     Value kAddr = b.lshr(laneId, b.i32_val(1));
     // perPhase=1 on 32 banks, 8 on 64 banks: K bit 3 supplies the N16 bank bit.
     Value phase =
         b.and_(b.udiv(kAddr, b.i32_val(plan.perPhase)), b.i32_val(1));
     Value nGroup = b.xor_(colInPair, phase);
+
     for (unsigned nPanel = 0; nPanel < plan.nPanels; ++nPanel) {
-      Value panelId = b.add(warpId, b.i32_val(nPanel * plan.warpsN));
+      // The panel layout XORs panel-id bits [1:0] into the physical K row to
+      // make N-contiguous vector stores bank-disjoint across four panels.
+      // Undo that skew in the matrix-read address.  nPanel selects a later
+      // group of warpsN panels through the immediate below, so include it when
+      // forming the full logical panel id.
+      Value panelId = b.add(warpNonK, b.i32_val(nPanel * plan.warpsN));
       Value panelK = b.and_(panelId, b.i32_val(3));
       Value physicalK = b.xor_(kAddr, panelK);
       Value vaddrElem =
           b.add(b.add(b.mul(physicalK, b.i32_val(plan.ldsBn)),
                       b.mul(nGroup, b.i32_val(16))),
-                b.mul(warpId, b.i32_val(plan.ldsBk * plan.ldsBn)));
-      Value loadAddress = b.gep(smemPtrTy, elemTy, smemBase, vaddrElem);
+                b.mul(warpNonK, b.i32_val(plan.ldsBk * plan.ldsBn)));
+      Value loadAddress = b.gep(smemPtrTy, elemTy, smemBase, vaddrElem,
+                                LLVM::GEPNoWrapFlags::inbounds);
       for (unsigned kTile = 0; kTile < plan.kTiles; ++kTile) {
         int64_t offsetBytes =
             static_cast<int64_t>(kTile) * 32 * plan.ldsBn +
@@ -426,6 +473,7 @@ emitB8Reads(Location loc, RewriterBase &rewriter, TritonLLVMOpBuilder &b,
                 plan.ldsBn;
         Value dsValue = createDsReadM32x32B8(
             loc, rewriter, vecTy, loadAddress, b.i32_val(offsetBytes));
+
         SmallVector<Value> regs;
         for (int i = 0; i < 4; ++i)
           regs.push_back(
@@ -440,25 +488,36 @@ emitB8Reads(Location loc, RewriterBase &rewriter, TritonLLVMOpBuilder &b,
     return elemsByPanel;
   }
 
+  // Flat [BK,BN] addressing:
+  //   k_addr = (lane >> 1) + kTile * 32
+  //   c       = lane & 1
+  //   panel   = nPanel * warpsN + warpNonK
+  //   n0      = panel * 32 + c * 16
+  //
+  // For shared {vec=16, perPhase=1, maxPhase=min(4, BN/16), order=[1,0]}:
+  //   phase         = k_addr % maxPhase
+  //   swizzled_n    = ((n0 / 16) ^ phase) * 16
+  //   vaddr_elem    = k_addr * BN + swizzled_n
+  //
+  // maxPhase divides 32, so phase is kTile-independent and the kTile offset
+  // goes in the byte immediate. nPanel cannot be hoisted: it enters n0/16 in
+  // multiples of 2, which the phase XOR may flip, so each panel group keeps
+  // its own VGPR address (same split as the b8 panel path).
+  Value kAddr = b.lshr(laneId, b.i32_val(1));
+  Value phase = b.urem(kAddr, b.i32_val(plan.maxPhase));
   for (unsigned nPanel = 0; nPanel < plan.nPanels; ++nPanel) {
+    Value nPanelBase = b.mul(b.i32_val(nPanel * plan.warpsN), b.i32_val(2));
+    Value nGroup = b.xor_(
+        b.add(b.add(nPanelBase, b.mul(warpNonK, b.i32_val(2))), colInPair),
+        phase);
+    Value vaddrElem = b.add(b.mul(kAddr, b.i32_val(plan.bn)),
+                            b.mul(nGroup, b.i32_val(16)));
+    Value loadAddress = b.gep(smemPtrTy, elemTy, smemBase, vaddrElem,
+                              LLVM::GEPNoWrapFlags::inbounds);
     for (unsigned kTile = 0; kTile < plan.kTiles; ++kTile) {
-      // k_addr = (lane >> 1) + kTile * 32
-      Value kAddr =
-          b.add(b.lshr(laneId, b.i32_val(1)), b.i32_val(kTile * 32));
-      // phase = k_addr % maxPhase
-      Value phase = b.urem(kAddr, b.i32_val(plan.maxPhase));
-      // nGroup = (panel * 2 + c) ^ phase, panel = nPanel * warpsN + warpN
-      Value nPanelBase = b.mul(b.i32_val(nPanel * plan.warpsN), b.i32_val(2));
-      Value nGroup = b.xor_(
-          b.add(b.add(nPanelBase, b.mul(warpId, b.i32_val(2))), colInPair),
-          phase);
-      // vaddr_i8 = k_addr * BN + nGroup * 16
-      Value vaddrElem = b.add(b.mul(kAddr, b.i32_val(plan.bn)),
-                              b.mul(nGroup, b.i32_val(16)));
-
-      Value loadAddress = b.gep(smemPtrTy, elemTy, smemBase, vaddrElem);
-      Value dsValue = createDsReadM32x32B8(loc, rewriter, vecTy, loadAddress,
-                                           b.i32_val(0));
+      Value dsValue = createDsReadM32x32B8(
+          loc, rewriter, vecTy, loadAddress,
+          b.i32_val(static_cast<int64_t>(kTile) * 32 * plan.bn));
 
       SmallVector<Value> regs;
       for (int i = 0; i < 4; ++i)

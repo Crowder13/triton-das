@@ -113,9 +113,8 @@ class HIPOptions:
     #                 Kernel library. Note, this variant requires the use of buffer load/store ops
     #                 and a special software pipelining style - i.e., 1x LDS and 1x register
     #                 prefetch buffers for each GEMM tile.
-    # attention: enables a bunch of optimizations for attention kernels, including:
-    #            - iglp 2 and sched.barrier around it
-    #            - sink-insts-to-avoid-spills flag to avoid register spills
+    # attention: accepted for compatibility. Upstream #10529 removed the old
+    #            instruction-scheduling hint passes; this variant has no effect.
     # memory-bound-attention: enables custom scheduling strategy in llvm backend,
     #            This option targets special FA variant, which is memory bound and
     #            has a lot of elementwise operations from fused operand dequantizations.
@@ -203,7 +202,7 @@ class HIPBackend(BaseBackend):
         super().__init__(target)
         assert isinstance(target.arch, str)
         self.binary_ext = "hsaco"
-        self.is_hcu = target.arch in ('gfx926', 'gfx928', 'gfx936', 'gfx938', 'gfx92a', 'gfx946')
+        self.is_hcu = target.arch in ('gfx926', 'gfx928', 'gfx936', 'gfx938', 'gfx92a', 'gfx946', 'gfx948')
 
     def get_target_name(self, options) -> str:
         return f"hip:{options.arch}"
@@ -282,6 +281,12 @@ class HIPBackend(BaseBackend):
             HIPOptions.block_pingpong_async_local_prefetch)
         _validate_prefetch_distances(global_distance, lds_distance)
 
+        cluster = int(args.get("enable_v_mmac_cluster", 0))
+        if cluster not in (0, 1, 2):
+            raise ValueError(
+                f"enable_v_mmac_cluster must be 0, 1, or 2; got {cluster}")
+        args["enable_v_mmac_cluster"] = cluster
+
         if "wasp_partition_warps" in opts:
             args["wasp_partition_warps"] = opts["wasp_partition_warps"]
         wasp.check_options(args)
@@ -320,6 +325,8 @@ class HIPBackend(BaseBackend):
         if t.numel() == 0:
             return 0
 
+        if t.is_contiguous():
+            return t.numel() * t.element_size()
         offset = sum((size_i - 1) * stride_i for size_i, stride_i in zip(t.shape, t.stride()))
         elements = offset + 1
         return elements * t.element_size()
@@ -474,6 +481,9 @@ class HIPBackend(BaseBackend):
             "gfx946": [
                         "-mllvm=-support-512-vgprs=true",
                       ],
+            "gfx948": [
+                        "-mllvm=-support-512-vgprs=true",
+                      ],
             "gfx92a": [
                         "-mllvm=-support-512-vgprs=true",
                       ],
@@ -484,13 +494,7 @@ class HIPBackend(BaseBackend):
             raise ValueError(f"Unknown arch: {options.arch}")
 
         if options.arch != "gfx928":
-            # s_barrier not include s_waitcnt vmcnt(0), if not use this, compiler will auto insert s_waitcnt vmcnt(0) with s_barrier
-            # The deployed PMD/gem5 clang (1464499b74) predates this flag and rejects
-            # it as an unknown argument, aborting the amdgcn stage. Skip it on PMD;
-            # the s_barrier waitcnt behavior is not modeled by PMD anyway.
-            if not os.environ.get("PMD_PATH"):
-                options_args.append("-mllvm=-amdgpu-disable-backoff-barrier=false")
-
+            options_args.append("-mllvm=-amdgpu-disable-backoff-barrier=false")
 
         version_args = {
             "18": [
@@ -531,7 +535,7 @@ class HIPBackend(BaseBackend):
             else:
                 options_args.append("-mllvm=-amdgpu-enable-max-ilp-scheduling-strategy=true")
 
-        if options.arch == "gfx946" and not options.hcu_use_gfx946_sched_model_v2:
+        if options.arch in ("gfx946", "gfx948") and not options.hcu_use_gfx946_sched_model_v2:
             options_args.append("-mllvm=-hcu-use-gfx946-sched-model-v2=false")
 
         # TEMP: DTK aillvm rejects amdgpuX.Y-amd-amdhsa from get_target_triple();
@@ -565,6 +569,7 @@ class HIPBackend(BaseBackend):
         passes.common.add_inliner(pm)
         # Triton 3.8: add_rewrite_tensor_pointer removed from ttir bindings.
         # passes.ttir.add_rewrite_tensor_pointer(pm)
+        hcu.passes.ttir.add_rewrite_tensor_descriptor_to_mls(pm, options.arch)
         passes.ttir.add_rewrite_tensor_descriptor_to_pointer(pm)
         passes.common.add_canonicalizer(pm)
         passes.ttir.add_combine(pm)
@@ -604,7 +609,7 @@ class HIPBackend(BaseBackend):
             hcu.passes.ttgpuir.add_utc_warmup(pm)
         passes.ttgpuir.add_coalesce(pm)
         passes.ttgpuir.add_f32_dot_tc(pm, emuTF32)
-        passes.ttgpuir.add_remove_layout_conversions(pm)
+        passes.ttgpuir.add_remove_layout_conversions(pm, knobs.amd.rlc_enhance)
         passes.ttgpuir.add_optimize_thread_locality(pm)
         if metadata.get("wasp_enabled", False):
             hcu.passes.ttgpuir.add_prepare_wasp_split_plan(pm, 2)
@@ -625,7 +630,7 @@ class HIPBackend(BaseBackend):
                     pm, options.block_pingpong_async_global_prefetch,
                     options.block_pingpong_async_local_prefetch)
             hcu.passes.ttgpuir.add_select_buffer_lds_config(pm)
-        passes.ttgpuir.add_remove_layout_conversions(pm)
+        passes.ttgpuir.add_remove_layout_conversions(pm, knobs.amd.rlc_enhance)
         # Triton 3.8 upstream AMD always runs add_optimize_epilogue; HCU keeps it
         # configurable via knobs.amd.optimize_epilogue / OPTIMIZE_EPILOGUE.
         if options.optimize_epilogue:
@@ -633,7 +638,7 @@ class HIPBackend(BaseBackend):
         amd.passes.ttgpuir.add_optimize_dot_operands(pm, options.arch)
 
         hcu.passes.ttgpuir.add_mls_encoding_insertion(pm)
-        passes.ttgpuir.add_remove_layout_conversions(pm)
+        passes.ttgpuir.add_remove_layout_conversions(pm, knobs.amd.rlc_enhance)
 
         amd.passes.ttgpuir.add_hoist_layout_conversions(pm)
         amd.passes.ttgpuir.add_sink_layout_conversions(pm)
@@ -687,20 +692,16 @@ class HIPBackend(BaseBackend):
         if enable_generic_async_pipeline:
             amd.passes.ttgpuir.add_coalesce_async_copy(pm, options.arch)
         passes.common.add_canonicalizer(pm)
-        # Triton 3.8: insert_instruction_sched_hints removed from amd bindings.
-        # if options.schedule_hint.lower() != "none":
-        #     for hint in options.schedule_hint.split(","):
-        #         amd.passes.ttgpuir.insert_instruction_sched_hints(pm, hint)
         if not metadata.get("wasp_enabled", False):
             hcu.passes.ttgpuir.add_scale_pipeline(pm, use_async_copy)
             passes.common.add_canonicalizer(pm)
-        passes.ttgpuir.add_remove_layout_conversions(pm)
+        passes.ttgpuir.add_remove_layout_conversions(pm, knobs.amd.rlc_enhance)
         hcu.passes.ttgpuir.add_mls_lowering_pass(pm)
 
         passes.ttgpuir.add_reduce_data_duplication(pm)
         if is_in_thread_transpose_enabled(options.arch):
             amd.passes.ttgpuir.add_in_thread_transpose(pm)
-            passes.ttgpuir.add_remove_layout_conversions(pm)
+            passes.ttgpuir.add_remove_layout_conversions(pm, knobs.amd.rlc_enhance)
         if not metadata.get("wasp_enabled", False):
             amd.passes.ttgpuir.add_move_up_prologue_loads(pm)
         if use_block_pingpong:
@@ -712,7 +713,7 @@ class HIPBackend(BaseBackend):
             passes.ttgpuir.add_warp_specialize_hcu(
                 pm, options.num_stages, metadata["wasp_wdra"])
             hcu.passes.ttgpuir.add_accelerate_matmul(pm, options.arch, options.matrix_instr_nonkdim, options.kpack, options.mmac_layout_force)
-            passes.ttgpuir.add_remove_layout_conversions(pm)
+            passes.ttgpuir.add_remove_layout_conversions(pm, knobs.amd.rlc_enhance)
             if options.optimize_epilogue:
                 amd.passes.ttgpuir.add_optimize_epilogue(pm)
             passes.ttgpuir.add_optimize_dot_operands(pm, True)
@@ -720,7 +721,7 @@ class HIPBackend(BaseBackend):
             hcu.passes.ttgpuir.add_consumer_pingpong(pm)
             hcu.passes.ttgpuir.add_scale_pipeline(pm, use_async_copy)
             passes.common.add_canonicalizer(pm)
-            passes.ttgpuir.add_remove_layout_conversions(pm)
+            passes.ttgpuir.add_remove_layout_conversions(pm, knobs.amd.rlc_enhance)
 
         if knobs.amd.use_buffer_ops:
             amd.passes.ttgpuir.add_canonicalize_pointers(pm)
@@ -743,7 +744,7 @@ class HIPBackend(BaseBackend):
                     hcu.passes.ttgpuir.add_schedule_buffer_to_lds(
                         pm, options.block_pingpong_async_local_prefetch)
                 passes.common.add_canonicalizer(pm)
-                passes.ttgpuir.add_remove_layout_conversions(pm)
+                passes.ttgpuir.add_remove_layout_conversions(pm, knobs.amd.rlc_enhance)
 
         amd.passes.ttgpuir.add_fold_true_cmpi(pm)
         amd.passes.ttgpuir.add_prepare_if_combining(pm)
@@ -838,10 +839,6 @@ class HIPBackend(BaseBackend):
             passes.common.add_cse(pm)
             passes.common.add_symbol_dce(pm)
 
-        # Triton 3.8: lower_instruction_sched_hints removed from amd bindings.
-        # if options.schedule_hint.lower() != "none":
-        #     amd.passes.ttgpuir.lower_instruction_sched_hints(pm, options.arch, options.num_stages)
-
         # This can not be moved below the di_scope pass
         if HIPBackend.instrumentation:
             HIPBackend.instrumentation.patch("llvmir_to_llvm", pm, mod.context)
@@ -906,6 +903,12 @@ class HIPBackend(BaseBackend):
         # If wdra is enabled, this attribute is required by the LLVM backend.
         if metadata.get("wasp_wdra", False):
             kernel_fn.add_fn_attr("hcu-wdra-waves-per-tg", str(total_num_warps))
+        mmac_cluster = int(options.enable_v_mmac_cluster)
+        if mmac_cluster >= 1:
+            kernel_fn.add_fn_attr("hcu-enable-v-mmac-cluster", "true")
+        if mmac_cluster >= 2:
+            kernel_fn.add_fn_attr(
+                "hcu-enable-v-mmac-cluster-cross-region-analysis", "true")
         kernel_fn.set_calling_conv(amd.CALLING_CONV_AMDGPU_KERNEL)
         flat_work_group_size = total_num_warps * options.warp_size
         kernel_fn.add_fn_attr(

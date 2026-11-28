@@ -63,7 +63,7 @@ def _lower(tmp_path, source):
     # A source-tree executable can be selected without installing its wheel.
     if os.environ.get("TRITON_OPT"):
         result = subprocess.run(
-            [os.environ["TRITON_OPT"], str(path), "--allocate-shared-memory",
+            [os.environ["TRITON_OPT"], str(path), "--allocate-amdgpu-shared-memory=arch=gfx946",
              "--convert-triton-hcu-to-llvm=arch=gfx946", "--canonicalize", "--cse"],
             check=True, capture_output=True, text=True,
         )
@@ -76,7 +76,7 @@ def _lower(tmp_path, source):
     libtriton.hcu.load_dialects(context)
     module = ir.parse_mlir_module(str(path), context)
     pm = ir.pass_manager(context)
-    libtriton.amd.passes.ttgpuir.add_allocate_shared_memory(pm)
+    libtriton.amd.passes.ttgpuir.add_allocate_shared_memory(pm, "gfx946")
     libtriton.hcu.passes.ttgpuir.add_to_llvmir(pm, "gfx946", False)
     libtriton.passes.common.add_canonicalizer(pm)
     libtriton.passes.common.add_cse(pm)

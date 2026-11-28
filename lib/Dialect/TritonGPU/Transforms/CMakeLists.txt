@@ -26,6 +26,7 @@ add_triton_library(TritonGPUTransforms
   Pipeliner/AbarrierIdManager.cpp
   Prefetch.cpp
   RemoveLayoutConversions.cpp
+  RemoveLayoutConversionsEnhanced.cpp
   ReorderInstructions.cpp
   CoalesceAsyncCopy.cpp
   ConvertLayoutThroughShared.cpp

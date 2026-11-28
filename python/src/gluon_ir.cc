@@ -294,6 +294,22 @@ py::object layoutToGluon(Attribute layout, bool isRubin = false) {
     return layouts.SharedLinearLayout(
         toStdVector(ll.getBases().lookup(kOffset)),
         toStdVector(ll.getBases().lookup(kBlock)), sharedLl.getAlignment());
+  } else if (auto bufferLds =
+                 dyn_cast<ttg::HCUBufferLdsSharedEncodingAttr>(layout)) {
+    return py::module_::import_("triton.experimental.gluon.language.amd.hcu")
+        .attr("BufferLdsSharedLayout")(
+            layoutToGluon(bufferLds.getLinearComponent(), isRubin),
+            bufferLds.getElementBytes(), bufferLds.getContiguousDim(),
+            bufferLds.getRows(), bufferLds.getRowBytes(), bufferLds.getWaves(),
+            bufferLds.getCopyBytesPerLane(), bufferLds.getRowsPerChunk(),
+            bufferLds.getWrapCount(), bufferLds.getWrapStepBytes(),
+            bufferLds.getWavesPerRowGroup(), bufferLds.getTransferMajor(),
+            bufferLds.getRowBitSwap());
+  } else if (auto scale = dyn_cast<ttag::ScaleEncodingAttr>(layout)) {
+    return py::module_::import_("triton.experimental.gluon.language.amd.hcu")
+        .attr("ScaleLayout")(
+            toStdVector(scale.getBlockShape()), scale.getRowStride(),
+            scale.getBankXor());
   } else if (auto autoEnc = dyn_cast<gluon::AutoEncodingAttr>(layout)) {
     return layouts.AutoLayout();
   } else if (auto autoEnc = dyn_cast<gluon::CoalescedEncodingAttr>(layout)) {
@@ -1678,6 +1694,25 @@ void init_gluon_ir(py::module_ &m) {
            throw py::value_error("invalid HCU Scale Buffer descriptor");
          return type;
        })
+      .def("get_hcu_buffer_lds_shared_layout",
+       [](GluonOpBuilder &self, Attribute linear, unsigned elementBytes,
+          unsigned contiguousDim, unsigned rows, unsigned rowBytes,
+          unsigned waves, unsigned copyBytesPerLane, unsigned rowsPerChunk,
+          unsigned wrapCount, unsigned wrapStepBytes,
+          unsigned wavesPerRowGroup, bool transferMajor,
+          unsigned rowBitSwap) -> Attribute {
+         auto component = dyn_cast<ttg::SharedLinearEncodingAttr>(linear);
+         if (!component)
+           throw std::invalid_argument("expected a shared linear component");
+         auto layout = ttg::HCUBufferLdsSharedEncodingAttr::getChecked(
+             [&] { return emitError(self.getLastLoc()); }, self.getContext(),
+             component, elementBytes, contiguousDim, rows, rowBytes, waves,
+             copyBytesPerLane, rowsPerChunk, wrapCount, wrapStepBytes,
+             wavesPerRowGroup, transferMajor, rowBitSwap);
+         if (!layout)
+           throw std::invalid_argument("invalid buffer-to-LDS placement");
+         return layout;
+       })
       .def("create_hcu_scale_write",
        [](GluonOpBuilder &self, Type resultType, Value src, Value pred,
           int32_t mode) -> Value {
@@ -1695,6 +1730,13 @@ void init_gluon_ir(py::module_ &m) {
          return self.create<ttag::DotScaledOp>(
              acc.getType(), a, b, acc, aScale, bScale, aFormat, bFormat,
              /*fastMath=*/false, lhsKPack, rhsKPack);
+       })
+      .def("create_hcu_packed_fp32_scale_fma",
+       [](GluonOpBuilder &self, Value dot, Value aScale, Value bScale,
+          Value accumulator) -> Value {
+         return self.create<ttag::HCUPackedScaleFmaOp>(
+                    dot.getType(), dot, aScale, bScale, accumulator)
+             .getResult();
        })
       .def("get_hcu_mls_shared_layout",
            [](GluonOpBuilder &self, unsigned opIdx, std::vector<unsigned> tile,

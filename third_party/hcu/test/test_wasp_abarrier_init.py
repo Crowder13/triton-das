@@ -73,9 +73,9 @@ def check_init_handoff(llir, producer_waves):
 def test_wasp_single_wave_abarrier_init(monkeypatch, waves, wdra):
     monkeypatch.setenv("AMDGCN_USE_BUFFER_OPS", "1")
     options = dict(
-        num_warps=4,
+        num_warps=waves[0],
         num_stages=2,
-        use_async_copy=False,
+        use_async_copy=True,
         wasp_partition_warps=waves,
         wasp_wdra=wdra,
         optimize_epilogue=False,
@@ -95,3 +95,4 @@ def test_wasp_single_wave_abarrier_init(monkeypatch, waves, wdra):
         target=GPUTarget("hip", "gfx946", 64), options=options
     )
     check_init_handoff(compiled.asm["llir"], waves[0])
+    assert "buffer_load_" in compiled.asm["amdgcn"]

@@ -12,14 +12,6 @@ from triton.backends.hcu.jit import (
 )
 from triton.runtime.jit import JITFunction
 
-# NOTE: the saved-kernel cache file is a flat {kernel_key: kernel_path} JSON
-# object here, and kernel keys are the str() of a tuple whose dtype entries are
-# themselves strings, i.e. "('torch.float32', 4, ...)".
-# The 3.6 branch wraps the mapping in a {'cache': ...} object and round-trips
-# the tuple through eval() instead; that representation belongs to the Cython
-# binder rewrite and is not ported yet.
-
-
 @pytest.mark.parametrize('device', ['cuda'])
 def test_fast_jit(device):
 
@@ -52,12 +44,12 @@ def test_fast_jit(device):
     assert os.path.isfile(fpath)
 
     with open(fpath) as fp:
-        data = json.load(fp)
+        data = json.load(fp)['cache']
 
     keys = list(data.keys())
     assert len(keys) == 1
 
-    assert keys[0] == "('torch.float32', 'torch.float32', 'torch.float32', 4, 4)"
+    assert keys[0] == "(torch.float32, torch.float32, torch.float32, 4, 4)"
 
     out2 = torch.zeros_like(out)
     # launch kernel with triton.jit
@@ -98,20 +90,15 @@ def test_jit_key(monkeypatch, device, kwargs):
     assert os.path.isfile(fpath)
 
     with open(fpath) as fp:
-        data = json.load(fp)
+        data = json.load(fp)['cache']
 
     keys = list(data.keys())
     assert len(keys) == 1
 
-    # Launch-time options must stay in the key, otherwise kernels compiled with
-    # different num_warps would share one saved kernel. Defaulted constexpr
-    # params are not passed by the caller and therefore do not appear here.
-    expected_key = {
-        0: "('torch.float32', 'torch.float32', 'torch.float32', 4)",
-        1: "('torch.float32', 'torch.float32', 'torch.float32', 4, 'BLOCK_SIZE=4')",
-        2: "('torch.float32', 'torch.float32', 'torch.float32', 4, 'BLOCK_SIZE=4', 'num_warps=2')",
-    }[len(kwargs)]
-    assert keys[0] == expected_key
+    if len(kwargs) > 1:
+        assert keys[0] == "(torch.float32, torch.float32, torch.float32, 4, 4, 'num_warps=2')"
+    else:
+        assert keys[0] == "(torch.float32, torch.float32, torch.float32, 4, 4)"
 
 
 @pytest.mark.parametrize('device', ['cuda'])
@@ -147,12 +134,13 @@ def test_jit_custom_key(device, key):
     assert os.path.isfile(fpath)
 
     with open(fpath) as fp:
-        data = json.load(fp)
+        data = json.load(fp)['cache']
 
     keys = list(data.keys())
     assert len(keys) == 1
 
     assert keys[0] == "(4, 4)"
+
 
 
 @pytest.mark.parametrize('device', ['cuda'])
@@ -313,17 +301,6 @@ def test_fast_jit_err_json_file(device):
     triton.testing.assert_close(out, x + y)
 
 
-# Auto do-not-specialize is not ported yet: it lives in 3.6 commits
-# ddfe08bf9e ("[FastJit] Optimize the performance of launching the kernel") and
-# 4dbc14ad96 ("[FastJIT] Do not cache DNS args"), which also bring the Cython
-# binder. Remove these skips once those land, and restore the `_dns_set`,
-# `_dns_value_history` and TRITON_AUTO_DNS_THRESHOLD assertions.
-_DNS_NOT_PORTED = pytest.mark.skip(
-    reason="auto do-not-specialize (TRITON_AUTO_DNS_THRESHOLD) is not ported to "
-           "the 3.9 branch yet; see 3.6 commits ddfe08bf9e / 4dbc14ad96")
-
-
-@_DNS_NOT_PORTED
 @pytest.mark.parametrize('device', ['cuda'])
 def test_fast_jit_auto_do_not_specialize(monkeypatch, device):
 
@@ -390,7 +367,6 @@ def test_fast_jit_auto_do_not_specialize(monkeypatch, device):
     assert kernels == new_kernels
 
 
-@_DNS_NOT_PORTED
 @pytest.mark.parametrize('device', ['cuda'])
 def test_fast_jit_autotune(monkeypatch, device):
     configs = [triton.Config(kwargs={'BLOCK_SIZE': 8}), triton.Config(kwargs={'BLOCK_SIZE': 16})]
@@ -410,6 +386,7 @@ def test_fast_jit_autotune(monkeypatch, device):
         fn[grid](src, N)
         triton.testing.assert_close(src, torch.ones_like(src))
     assert len(fn.fn._dns_set) == 0
+
 
     monkeypatch.setenv("TRITON_HCUTUNE", "1")
     fn = triton.autotune(configs=configs, key=['N'], restore_value=['src'])(

@@ -29,6 +29,80 @@ using ConverterT = std::function<SmallVector<Value>(
     Location, ConversionPatternRewriter &, const SmallVector<Value> &)>;
 
 namespace {
+struct PackedScaleFmaConversion
+    : ConvertOpToLLVMPattern<triton::amdgpu::HCUPackedScaleFmaOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(triton::amdgpu::HCUPackedScaleFmaOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto loc = op.getLoc();
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    auto dot = unpackLLElements(loc, adaptor.getDot(), rewriter);
+    auto scale = unpackLLElements(loc, adaptor.getAScale(), rewriter);
+    auto accumulator =
+        unpackLLElements(loc, adaptor.getAccumulator(), rewriter);
+    if (dot.empty() || dot.size() % 2 || dot.size() > 64)
+      return op.emitOpError(
+          "requires an even number of FP32 elements per thread, at most 64");
+    unsigned count = dot.size() / 2;
+    auto pair = [&](Value low, Value high) -> Value {
+      Value v = b.undef(vec_ty(rewriter.getF32Type(), 2));
+      v = b.insert_element(v, low, b.i32_val(0));
+      if (high)
+        v = b.insert_element(v, high, b.i32_val(1));
+      return LLVM::BitcastOp::create(rewriter, loc, rewriter.getI64Type(), v);
+    };
+    Value bScale = pair(adaptor.getBScale(), {});
+    SmallVector<Value> inputs;
+    for (unsigned i = 0; i < count; ++i)
+      inputs.push_back(pair(scale[2 * i], scale[2 * i + 1]));
+    inputs.append(count, bScale);
+    for (unsigned i = 0; i < count; ++i)
+      inputs.push_back(pair(accumulator[2 * i], accumulator[2 * i + 1]));
+    for (unsigned i = 0; i < count; ++i)
+      inputs.push_back(pair(dot[2 * i], dot[2 * i + 1]));
+
+    std::string code, constraints;
+    for (unsigned i = 0; i < 2 * count; ++i)
+      constraints += i ? ",=&v" : "=&v";
+    for (unsigned i = 0; i < 2 * count; ++i)
+      constraints += ",v";
+    for (unsigned i = 0; i < 2 * count; ++i)
+      constraints += "," + std::to_string(i);
+    for (unsigned i = 0; i < count; ++i)
+      code += "v_pk_mul_f32 $" + std::to_string(count + i) + ", $" +
+              std::to_string(count + i) + ", $" +
+              std::to_string(2 * count + i) + "\n\t";
+    for (unsigned i = 0; i < count; ++i)
+      code += "v_pk_fma_f32 $" + std::to_string(i) + ", $" +
+              std::to_string(count + i) + ", $" +
+              std::to_string(3 * count + i) + ", $" + std::to_string(i) +
+              " op_sel_hi:[1,0,1]\n\t";
+    SmallVector<Type> types(2 * count, rewriter.getI64Type());
+    Value packed = LLVM::InlineAsmOp::create(
+                       rewriter, loc,
+                       LLVM::LLVMStructType::getLiteral(op.getContext(), types),
+                       inputs, code, constraints, false, false,
+                       LLVM::TailCallKind::None,
+                       LLVM::AsmDialectAttr::get(op.getContext(),
+                                                 LLVM::AsmDialect::AD_ATT),
+                       ArrayAttr())
+                       ->getResult(0);
+    SmallVector<Value> values;
+    for (unsigned i = 0; i < count; ++i) {
+      Value v = LLVM::BitcastOp::create(
+          rewriter, loc, vec_ty(rewriter.getF32Type(), 2),
+          b.extract_val(packed, i));
+      values.push_back(b.extract_element(v, b.i32_val(0)));
+      values.push_back(b.extract_element(v, b.i32_val(1)));
+    }
+    rewriter.replaceOp(op, packLLElements(loc, getTypeConverter(), values,
+                                          rewriter, op.getResult().getType()));
+    return success();
+  }
+};
+
 // ---------------------------------------------------------------------------
 // HCU
 
@@ -1417,6 +1491,29 @@ Fp32_to_Fp8E5M2_RTZ(Location loc, ConversionPatternRewriter &rewriter,
   return Fp16_to_Fp8E5M2_RTZ(loc, rewriter, vec);
 }
 
+static SmallVector<Value>
+convertFp32ToBf16PairRTNE(Location loc, ConversionPatternRewriter &rewriter,
+                          Value v0, Value v1) {
+  auto b = TritonLLVMOpBuilder(loc, rewriter);
+  // Match the scalar software RTNE and canonical NaN (0x7fff), but retain
+  // the rounded bits in the upper half for direct pair packing.
+  auto roundToBf16Bits = [&](Value v) {
+    Value bits = b.bitcast(v, i32_ty);
+    Value lsb = b.and_(i32_ty, b.lshr(i32_ty, bits, b.i32_val(16)), b.i32_val(1));
+    Value rounded = b.add(b.add(bits, lsb), b.i32_val(0x7FFF));
+    return b.select(checkIsNan(b, v), b.i32_val(0x7FFF0000), rounded);
+  };
+  Value lo = roundToBf16Bits(v0);
+  Value hi = roundToBf16Bits(v1);
+  // Extract bytes 2/3 from each rounded value directly, rather than shifting
+  // each value by 16 and then packing its low half. No lane exchange is needed.
+  // permute expands the nibble selector 0x7632 to byte selector 0x07060302.
+  Value packed = LLVM::AMD::permute(loc, rewriter, hi, lo, b.i32_val(0x7632));
+  Value pair = b.bitcast(packed, vec_ty(bf16_ty, 2));
+  return {b.extract_element(bf16_ty, pair, b.i32_val(0)),
+          b.extract_element(bf16_ty, pair, b.i32_val(1))};
+}
+
 static Value convertBf16ToFp32(Location loc,
                                ConversionPatternRewriter &rewriter,
                                const Value &v, bool capBF16F32) {
@@ -2069,7 +2166,36 @@ struct ElementwiseOpConversionWithTargetInfoBase
     }
     capBF16F32 = gpuKind == llvm::AMDGPU::GPUKind::GK_GFX938 ||
                  gpuKind == llvm::AMDGPU::GPUKind::GK_GFX92A ||
-                 gpuKind == llvm::AMDGPU::GPUKind::GK_GFX946;
+                 gpuKind == llvm::AMDGPU::GPUKind::GK_GFX946 ||
+                 gpuKind == llvm::AMDGPU::GPUKind::GK_GFX948;
+  }
+
+  // Packed F32 arithmetic on supported HCU targets.
+  bool supportsPkF32() const {
+    return llvm::is_contained(
+        {llvm::AMDGPU::GPUKind::GK_GFX936, llvm::AMDGPU::GPUKind::GK_GFX938,
+         llvm::AMDGPU::GPUKind::GK_GFX92A, llvm::AMDGPU::GPUKind::GK_GFX946,
+         llvm::AMDGPU::GPUKind::GK_GFX948},
+        gpuKind);
+  }
+
+  // Packed BF16 arithmetic on supported HCU targets.
+  bool supportsPkBF16() const {
+    return llvm::is_contained({llvm::AMDGPU::GPUKind::GK_GFX938,
+                               llvm::AMDGPU::GPUKind::GK_GFX946,
+                               llvm::AMDGPU::GPUKind::GK_GFX948},
+                              gpuKind);
+  }
+
+  // Packed BF16 minimum/maximum also supports gfx936.
+  bool supportsPkBF16MinMax() const {
+    return supportsPkBF16() || gpuKind == llvm::AMDGPU::GPUKind::GK_GFX936;
+  }
+
+  bool canUsePackedElementwise(Type elemTy, size_t numOperands) const {
+    return numOperands >= 2 &&
+           ((elemTy.isF32() && supportsPkF32()) || elemTy.isF16() ||
+            (elemTy.isBF16() && supportsPkBF16()));
   }
 
 protected:
@@ -2217,6 +2343,10 @@ struct FpToFpOpConversion
     if (srcElementType.isF32() && dstElementType.isBF16()) {
       assert(roundingMode.has_value() &&
              "rounding mode must be specified for fp32->bf16 conversion");
+      if (!capBF16F32 && roundingMode == RoundingMode::RTNE &&
+          operands.size() >= 2)
+        return convertFp32ToBf16PairRTNE(loc, rewriter, operands[0][0],
+                                         operands[1][0]);
       SmallVector<Value> outVals;
       outVals.reserve(operands[0].size());
       for (Value v : operands[0]) {
@@ -2396,7 +2526,27 @@ struct FpToFpOpConversion
 // HCU code end
 // ---------------------------------------------------------------------------
 
-
+// Pair adjacent per-thread elements, exposing packed ALU to instruction
+// selection. BF16 and F16 use one 32-bit register; F32 uses a 64-bit register
+// pair.
+template <typename OP>
+static SmallVector<Value> EmitPackedDualFloatElementwiseOp(
+    Location loc, ConversionPatternRewriter &rewriter,
+    MultipleOperandsRange operands, Type elemTy, bool negateRhs = false) {
+  auto b = TritonLLVMOpBuilder(loc, rewriter);
+  Type pairTy = vec_ty(elemTy, 2);
+  Value va = b.undef(pairTy);
+  va = b.insert_element(pairTy, va, operands[0][0], b.i32_val(0));
+  va = b.insert_element(pairTy, va, operands[1][0], b.i32_val(1));
+  Value vc = b.undef(pairTy);
+  vc = b.insert_element(pairTy, vc, operands[0][1], b.i32_val(0));
+  vc = b.insert_element(pairTy, vc, operands[1][1], b.i32_val(1));
+  if (negateRhs)
+    vc = LLVM::FNegOp::create(rewriter, loc, pairTy, vc);
+  Value res = OP::create(rewriter, loc, pairTy, va, vc);
+  return {b.extract_element(elemTy, res, b.i32_val(0)),
+          b.extract_element(elemTy, res, b.i32_val(1))};
+}
 
 template <typename OP>
 Value EmitDualBF16ElementwiseOp(Location loc,
@@ -2413,9 +2563,8 @@ Value EmitDualBF16ElementwiseOp(Location loc,
 struct FDivOpConversion
     : ElementwiseOpConversionWithTargetInfoBase<arith::DivFOp,
                                                 FDivOpConversion> {
-  using Base =
-      ElementwiseOpConversionWithTargetInfoBase<arith::DivFOp,
-                                                FDivOpConversion>;
+  using Base = ElementwiseOpConversionWithTargetInfoBase<arith::DivFOp,
+                                                         FDivOpConversion>;
   using Base::Base;
   using OpAdaptor = typename Base::OpAdaptor;
 
@@ -2424,17 +2573,16 @@ struct FDivOpConversion
                                    Type elemTy, MultipleOperandsRange operands,
                                    Location loc) const {
 
-      return {LLVM::FDivOp::create(rewriter, loc, elemTy, operands[0][0],
-                                   operands[0][1])};
+    return {LLVM::FDivOp::create(rewriter, loc, elemTy, operands[0][0],
+                                 operands[0][1])};
   }
 };
 
 struct FMulOpConversion
     : ElementwiseOpConversionWithTargetInfoBase<arith::MulFOp,
                                                 FMulOpConversion> {
-  using Base =
-      ElementwiseOpConversionWithTargetInfoBase<arith::MulFOp,
-                                                FMulOpConversion>;
+  using Base = ElementwiseOpConversionWithTargetInfoBase<arith::MulFOp,
+                                                         FMulOpConversion>;
   using Base::Base;
   using OpAdaptor = typename Base::OpAdaptor;
 
@@ -2444,22 +2592,25 @@ struct FMulOpConversion
                                    Location loc) const {
     auto lhsElemTy = getElementTypeOrSelf(op.getLhs());
     auto rhsElemTy = getElementTypeOrSelf(op.getRhs());
-    if (lhsElemTy.isBF16() && rhsElemTy.isBF16()) {
+    const bool isBf16Op = lhsElemTy.isBF16() && rhsElemTy.isBF16();
+    if (isBf16Op && !(supportsPkBF16() && operands.size() >= 2)) {
       return {EmitDualBF16ElementwiseOp<LLVM::FMulOp>(loc, rewriter, operands,
                                                       capBF16F32)};
-    } else {
-      return {LLVM::FMulOp::create(rewriter, loc, elemTy, operands[0][0],
-                                   operands[0][1])};
     }
+    if (canUsePackedElementwise(elemTy, operands.size())) {
+      return EmitPackedDualFloatElementwiseOp<LLVM::FMulOp>(loc, rewriter,
+                                                            operands, elemTy);
+    }
+    return {LLVM::FMulOp::create(rewriter, loc, elemTy, operands[0][0],
+                                 operands[0][1])};
   }
 };
 
 struct FAddOpConversion
     : ElementwiseOpConversionWithTargetInfoBase<arith::AddFOp,
                                                 FAddOpConversion> {
-  using Base =
-      ElementwiseOpConversionWithTargetInfoBase<arith::AddFOp,
-                                                FAddOpConversion>;
+  using Base = ElementwiseOpConversionWithTargetInfoBase<arith::AddFOp,
+                                                         FAddOpConversion>;
   using Base::Base;
   using OpAdaptor = typename Base::OpAdaptor;
 
@@ -2469,22 +2620,25 @@ struct FAddOpConversion
                                    Location loc) const {
     auto lhsElemTy = getElementTypeOrSelf(op.getLhs());
     auto rhsElemTy = getElementTypeOrSelf(op.getRhs());
-    if (lhsElemTy.isBF16() && rhsElemTy.isBF16()) {
+    const bool isBf16Op = lhsElemTy.isBF16() && rhsElemTy.isBF16();
+    if (isBf16Op && !(supportsPkBF16() && operands.size() >= 2)) {
       return {EmitDualBF16ElementwiseOp<LLVM::FAddOp>(loc, rewriter, operands,
                                                       capBF16F32)};
-    } else {
-      return {LLVM::FAddOp::create(rewriter, loc, elemTy, operands[0][0],
-                                   operands[0][1])};
     }
+    if (canUsePackedElementwise(elemTy, operands.size())) {
+      return EmitPackedDualFloatElementwiseOp<LLVM::FAddOp>(loc, rewriter,
+                                                            operands, elemTy);
+    }
+    return {LLVM::FAddOp::create(rewriter, loc, elemTy, operands[0][0],
+                                 operands[0][1])};
   }
 };
 
 struct FSubOpConversion
     : ElementwiseOpConversionWithTargetInfoBase<arith::SubFOp,
                                                 FSubOpConversion> {
-  using Base =
-      ElementwiseOpConversionWithTargetInfoBase<arith::SubFOp,
-                                                FSubOpConversion>;
+  using Base = ElementwiseOpConversionWithTargetInfoBase<arith::SubFOp,
+                                                         FSubOpConversion>;
   using Base::Base;
   using OpAdaptor = typename Base::OpAdaptor;
 
@@ -2494,13 +2648,105 @@ struct FSubOpConversion
                                    Location loc) const {
     auto lhsElemTy = getElementTypeOrSelf(op.getLhs());
     auto rhsElemTy = getElementTypeOrSelf(op.getRhs());
-    if (lhsElemTy.isBF16() && rhsElemTy.isBF16()) {
+    const bool isBf16Op = lhsElemTy.isBF16() && rhsElemTy.isBF16();
+    if (isBf16Op && !(supportsPkBF16() && operands.size() >= 2)) {
       return {EmitDualBF16ElementwiseOp<LLVM::FSubOp>(loc, rewriter, operands,
                                                       capBF16F32)};
-    } else {
-      return {LLVM::FSubOp::create(rewriter, loc, elemTy, operands[0][0],
-                                   operands[0][1])};
     }
+    if (isBf16Op) {
+      // gfx938/gfx946 have packed BF16 add but no packed BF16 sub opcode.
+      // Negating the packed RHS preserves exact a - b behavior.
+      return EmitPackedDualFloatElementwiseOp<LLVM::FAddOp>(
+          loc, rewriter, operands, elemTy, /*negateRhs=*/true);
+    }
+    if (canUsePackedElementwise(elemTy, operands.size())) {
+      return EmitPackedDualFloatElementwiseOp<LLVM::FSubOp>(loc, rewriter,
+                                                            operands, elemTy);
+    }
+    return {LLVM::FSubOp::create(rewriter, loc, elemTy, operands[0][0],
+                                 operands[0][1])};
+  }
+};
+
+// Destination LLVM op for the packed/scalar min/max conversions.
+template <typename OpTy> struct MinMaxDestOp;
+template <> struct MinMaxDestOp<arith::MinimumFOp> {
+  using Type = LLVM::MinimumOp;
+};
+template <> struct MinMaxDestOp<arith::MaximumFOp> {
+  using Type = LLVM::MaximumOp;
+};
+template <> struct MinMaxDestOp<arith::MinNumFOp> {
+  using Type = LLVM::MinNumOp;
+};
+template <> struct MinMaxDestOp<arith::MaxNumFOp> {
+  using Type = LLVM::MaxNumOp;
+};
+
+template <typename OpTy>
+struct MinMaxOpConversion
+    : ElementwiseOpConversionWithTargetInfoBase<OpTy,
+                                                MinMaxOpConversion<OpTy>> {
+  using Base =
+      ElementwiseOpConversionWithTargetInfoBase<OpTy, MinMaxOpConversion<OpTy>>;
+  using Base::Base;
+  using OpAdaptor = typename Base::OpAdaptor;
+
+  using DestOp = typename MinMaxDestOp<OpTy>::Type;
+
+  bool canUsePackedMinMax(Type elemTy, size_t numOperands) const {
+    return numOperands >= 2 &&
+           ((elemTy.isF32() && this->supportsPkF32()) || elemTy.isF16() ||
+            (elemTy.isBF16() && this->supportsPkBF16MinMax()));
+  }
+
+  SmallVector<Value> createDestOps(OpTy op, OpAdaptor adaptor,
+                                   ConversionPatternRewriter &rewriter,
+                                   Type elemTy, MultipleOperandsRange operands,
+                                   Location loc) const {
+    // Pair adjacent per-thread elements and let instruction selection pick the
+    // packed op (v_pk_min/max_*). The destination op preserves the NaN
+    // semantics: fminimum/fmaximum propagate NaN, fminnum/fmaxnum do not.
+    if (canUsePackedMinMax(elemTy, operands.size())) {
+      return EmitPackedDualFloatElementwiseOp<DestOp>(loc, rewriter, operands,
+                                                      elemTy);
+    }
+    return {
+        DestOp::create(rewriter, loc, elemTy, operands[0][0], operands[0][1])};
+  }
+};
+
+struct FmaOpConversion
+    : ElementwiseOpConversionWithTargetInfoBase<math::FmaOp, FmaOpConversion> {
+  using Base =
+      ElementwiseOpConversionWithTargetInfoBase<math::FmaOp, FmaOpConversion>;
+  using Base::Base;
+  using OpAdaptor = typename Base::OpAdaptor;
+
+  SmallVector<Value> createDestOps(math::FmaOp op, OpAdaptor adaptor,
+                                   ConversionPatternRewriter &rewriter,
+                                   Type elemTy, MultipleOperandsRange operands,
+                                   Location loc) const {
+    auto aTy = getElementTypeOrSelf(op.getA());
+    auto bTy = getElementTypeOrSelf(op.getB());
+    auto cTy = getElementTypeOrSelf(op.getC());
+    if (aTy == bTy && aTy == cTy &&
+        canUsePackedElementwise(aTy, operands.size())) {
+      // Select packed FMA while preserving a single rounding per lane.
+      auto b = TritonLLVMOpBuilder(loc, rewriter);
+      Type pairTy = vec_ty(elemTy, 2);
+      auto pack2 = [&](int opIdx) {
+        Value v = b.undef(pairTy);
+        v = b.insert_element(pairTy, v, operands[0][opIdx], b.i32_val(0));
+        v = b.insert_element(pairTy, v, operands[1][opIdx], b.i32_val(1));
+        return v;
+      };
+      Value res = LLVM::FMAOp::create(rewriter, loc, pairTy, pack2(0), pack2(1),
+                                      pack2(2));
+      return {b.extract_element(elemTy, res, b.i32_val(0)),
+              b.extract_element(elemTy, res, b.i32_val(1))};
+    }
+    return {};
   }
 };
 
@@ -2627,6 +2873,9 @@ struct TruncFOpConversion
     if (outElemTy.isBF16()) {
       auto inElemTy = getElementTypeOrSelf(op.getIn());
       if (inElemTy.isF32()) {
+        if (!capBF16F32 && operands.size() >= 2)
+          return convertFp32ToBf16PairRTNE(loc, rewriter, operands[0][0],
+                                           operands[1][0]);
         return {convertFp32ToBf16(loc, rewriter, operands[0][0],
                                   RoundingMode::RTNE, capBF16F32)};
       }
@@ -2876,16 +3125,19 @@ void populateElementwiseOpToLLVMPatterns(
     ModuleAxisInfoAnalysis &axisInfoAnalysis, ModuleAllocation &allocation,
     const AMD::TargetInfo &targetInfo, PatternBenefit benefit) {
 
+  patterns.add<PackedScaleFmaConversion>(
+      typeConverter, PatternBenefit(benefit.getBenefit() + 1));
+
   // fmin (return NaN if either op is NaN)
-  patterns.add<mlir::triton::gpu::ElementwiseOpConversion<
-      arith::MinimumFOp, LLVM::MinimumOp>>(
+  patterns.add<mlir::triton::gpu::ElementwiseOpConversion<arith::MinimumFOp,
+                                                          LLVM::MinimumOp>>(
       typeConverter, axisInfoAnalysis, benefit);
   // fmax (return NaN if either op is NaN)
-  patterns.add<mlir::triton::gpu::ElementwiseOpConversion<
-      arith::MaximumFOp, LLVM::MaximumOp>>(
+  patterns.add<mlir::triton::gpu::ElementwiseOpConversion<arith::MaximumFOp,
+                                                          LLVM::MaximumOp>>(
       typeConverter, axisInfoAnalysis, benefit);
-  patterns.add<mlir::triton::gpu::ElementwiseOpConversion<
-      triton::PreciseDivFOp, LLVM::FDivOp>>(
+  patterns.add<mlir::triton::gpu::ElementwiseOpConversion<triton::PreciseDivFOp,
+                                                          LLVM::FDivOp>>(
       typeConverter, axisInfoAnalysis, benefit);
   patterns.add<mlir::triton::gpu::ElementwiseToIntrinsicOpConversion<
       triton::ApproxDivFOp>>(typeConverter, axisInfoAnalysis,
@@ -2897,12 +3149,31 @@ void populateElementwiseOpToLLVMPatterns(
   patterns.add<FSubOpConversion>(typeConverter, axisInfoAnalysis,
                                  targetInfo.getISAFamily(),
                                  targetInfo.getGPUKind(), benefit);
+  // Override the generic min/max patterns: pair adjacent per-thread lanes
+  // to expose the packed ALU to instruction selection.
+  patterns.add<MinMaxOpConversion<arith::MinimumFOp>>(
+      typeConverter, axisInfoAnalysis, targetInfo.getISAFamily(),
+      targetInfo.getGPUKind(), PatternBenefit(benefit.getBenefit() + 1));
+  patterns.add<MinMaxOpConversion<arith::MaximumFOp>>(
+      typeConverter, axisInfoAnalysis, targetInfo.getISAFamily(),
+      targetInfo.getGPUKind(), PatternBenefit(benefit.getBenefit() + 1));
+  patterns.add<MinMaxOpConversion<arith::MinNumFOp>>(
+      typeConverter, axisInfoAnalysis, targetInfo.getISAFamily(),
+      targetInfo.getGPUKind(), PatternBenefit(benefit.getBenefit() + 1));
+  patterns.add<MinMaxOpConversion<arith::MaxNumFOp>>(
+      typeConverter, axisInfoAnalysis, targetInfo.getISAFamily(),
+      targetInfo.getGPUKind(), PatternBenefit(benefit.getBenefit() + 1));
   patterns.add<FAddOpConversion>(typeConverter, axisInfoAnalysis,
                                  targetInfo.getISAFamily(),
                                  targetInfo.getGPUKind(), benefit);
   patterns.add<FMulOpConversion>(typeConverter, axisInfoAnalysis,
                                  targetInfo.getISAFamily(),
                                  targetInfo.getGPUKind(), benefit);
+
+  // Override the generic FMA pattern registered below.
+  patterns.add<FmaOpConversion>(
+      typeConverter, axisInfoAnalysis, targetInfo.getISAFamily(),
+      targetInfo.getGPUKind(), PatternBenefit(benefit.getBenefit() + 1));
 
   patterns.add<ExtFOpConversion>(typeConverter, axisInfoAnalysis,
                                  targetInfo.getISAFamily(),

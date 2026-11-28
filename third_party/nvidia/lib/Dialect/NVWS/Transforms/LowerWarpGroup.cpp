@@ -24,6 +24,7 @@
 #include "mlir/Analysis/TopologicalSortUtils.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/AttrTypeSubElements.h"
+#include "mlir/IR/Dominance.h"
 #include "mlir/IR/Location.h"
 #include "mlir/IR/Value.h"
 #include "mlir/Support/LogicalResult.h"
@@ -107,6 +108,9 @@ class LowerWarpGroup : public OpRewritePattern<WarpGroupOp> {
     }
 
     SetVector<Operation *> opsToClone;
+    auto module = warpGroupOp->getParentOfType<ModuleOp>();
+    bool hcuWasp = module->hasAttr("hcu.wasp_partition_warps");
+    DominanceInfo dominance(module);
     std::queue<Value> que;
     for (auto capture : captures) {
       que.push(capture);
@@ -117,7 +121,18 @@ class LowerWarpGroup : public OpRewritePattern<WarpGroupOp> {
       // Rematerialize constants and also pure tensor ops to get around the
       // restriction below on capturing tensors.
       Operation *defOp = capture.getDefiningOp();
-      if (!isa<BlockArgument>(capture) && defOp && isPure(defOp) &&
+      // Newer MLIR makes integer division/remainder conditionally
+      // speculatable. HCU can still rematerialize a dominating tensor
+      // computation: its operands and logical elements are unchanged, and
+      // reaching this warp group already required the original computation.
+      // Keep the generic backend's speculation policy unchanged.
+      bool dominatingHcuDivision =
+          hcuWasp && defOp &&
+          isa<arith::DivSIOp, arith::DivUIOp, arith::RemSIOp,
+              arith::RemUIOp>(defOp) &&
+          dominance.dominates(defOp, warpGroupOp.getOperation());
+      if (!isa<BlockArgument>(capture) && defOp &&
+          (isPure(defOp) || dominatingHcuDivision) &&
           (defOp->hasTrait<OpTrait::ConstantLike>() ||
            isa<RankedTensorType>(capture.getType()))) {
         for (auto operand : defOp->getOperands()) {

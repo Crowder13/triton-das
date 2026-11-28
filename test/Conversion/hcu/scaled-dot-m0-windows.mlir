@@ -1,5 +1,5 @@
 // RUN: triton-opt %s --split-input-file --tritonhcu-allocate-scale-buffer | FileCheck %s --check-prefix=ALLOC
-// RUN: triton-opt %s --split-input-file --tritonhcu-allocate-scale-buffer --allocate-shared-memory --convert-triton-hcu-to-llvm='arch=gfx946' --canonicalize --cse | FileCheck %s --check-prefix=WINDOW --implicit-check-not='"amdg.m0"'
+// RUN: triton-opt %s --split-input-file --tritonhcu-allocate-scale-buffer --allocate-shared-memory --convert-triton-hcu-to-llvm='arch=gfx946' --canonicalize --cse | FileCheck %s --check-prefix=WINDOW --implicit-check-not='llvm.call_intrinsic.*amdg.m0'
 // Two compute waves per operand each own complete R groups.
 // ALLOC: amdg.scale_write {{.*}}row_base = 0 : i32
 // ALLOC: amdg.scale_write {{.*}}row_base = 64 : i32

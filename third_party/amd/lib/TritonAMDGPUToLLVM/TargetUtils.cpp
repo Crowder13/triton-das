@@ -146,6 +146,7 @@ bool supportsBufferCacheSwizzle(llvm::StringRef arch) {
       "gfx938", // nmz
       "gfx92a", // yueying
       "gfx946", // matches isHcuBufferArch()
+      "gfx948",
   };
   for (llvm::StringRef supported : kCacheSwizzleArchs)
     if (arch == supported)
@@ -161,7 +162,7 @@ bool supports32KiBCacheSwizzle(llvm::StringRef arch) {
   // in different L1 sets, and a read can observe stale data after a write.
   // Only use this mode when changing the base also makes the old and new
   // request VA ranges disjoint.
-  return arch == "gfx938" || arch == "gfx946";
+  return arch == "gfx938" || arch == "gfx946" || arch == "gfx948";
 }
 
 static int64_t roundUpLegacyCacheSwizzleStrideBytes(int64_t strideBytes) {

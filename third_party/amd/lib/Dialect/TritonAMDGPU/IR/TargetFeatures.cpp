@@ -94,8 +94,8 @@ ISAFamily TargetFeatures::getISAFamily() const {
       return ISAFamily::CDNA3; // gfx938 nmz
     if (minor == 2 && patch == 10)
       return ISAFamily::CDNA3; // gfx92a yueying
-    if (minor == 4 && patch == 6)
-      return ISAFamily::CDNA4; // gfx946 sb
+    if (minor == 4 && (patch == 6 || patch == 8))
+      return ISAFamily::CDNA4; // gfx946 sb / gfx948
   }
 
   // RDNA ISA cases.
@@ -113,6 +113,7 @@ ISAFamily TargetFeatures::getISAFamily() const {
 static bool isHCUGfxArch(StringRef arch) {
   static constexpr llvm::StringRef kHCUArchs[] = {
       "gfx926", "gfx928", "gfx936", "gfx938", "gfx92a", "gfx946",
+      "gfx948",
   };
   for (llvm::StringRef a : kHCUArchs)
     if (arch == a)

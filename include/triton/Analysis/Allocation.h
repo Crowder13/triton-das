@@ -98,7 +98,8 @@ public:
   ///        in bytes. A value of 0 means shared memory is not partitioned.
   void run(FuncAllocMapT &funcAllocMap,
            triton::AllocationAnalysisScratchSizeFn scratchSizeGetter,
-           size_t sharedMemoryPartitionSize = 0);
+           size_t sharedMemoryPartitionSize = 0,
+           bool allocateWarpSpecializationState = true);
 
   /// Returns the operation this analysis was constructed from.
   Operation *getOperation() const { return operation; }
@@ -179,6 +180,10 @@ public:
 
   /// Returns the size of total shared memory allocated
   size_t getSharedMemorySize() const { return sharedMemorySize; }
+
+  /// Returns the high-water mark of buffers not owned by the given operations,
+  /// retaining their assigned offsets and any overlapping allocations.
+  size_t getSharedMemorySizeExcluding(ArrayRef<Operation *> owners) const;
 
   /// Returns mapping from operation to list of live LDS buffers
   std::map<Operation *, SmallVector<BufferId>> getLiveBuffers();
@@ -284,7 +289,8 @@ public:
   ModuleAllocation(ModuleOp moduleOp,
                    triton::AllocationAnalysisScratchSizeFn scratchSizeGetter =
                        triton::defaultAllocationAnalysisScratchSizeFn,
-                   size_t sharedMemoryPartitionSize = 0)
+                   size_t sharedMemoryPartitionSize = 0,
+                   bool allocateWarpSpecializationState = true)
       : triton::CallGraph<Allocation>(moduleOp) {
     walk<WalkOrder::PreOrder, WalkOrder::PostOrder>(
         // Pre-order edge walk callback
@@ -294,7 +300,8 @@ public:
           auto [iter, inserted] = funcMap.try_emplace(funcOp, funcOp);
           if (inserted)
             iter->second.run(funcMap, scratchSizeGetter,
-                             sharedMemoryPartitionSize);
+                             sharedMemoryPartitionSize,
+                             allocateWarpSpecializationState);
         });
   }
 

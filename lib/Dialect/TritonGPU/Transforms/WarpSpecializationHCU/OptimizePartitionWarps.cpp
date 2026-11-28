@@ -462,8 +462,8 @@ static LogicalResult optimizePartitionNumWarps(ModuleAxisInfoAnalysis &axisInfo,
   }
   if (wdraEnabled && !mod->hasAttr("hcu.wasp_partition_regs")) {
     auto arch = getAMDArch(mod);
-    if (!arch || *arch != "gfx946")
-      return wsOp.emitError("HCU WDRA requires gfx946");
+    if (!arch)
+      return wsOp.emitError("WDRA requires a hip target in ttg.target");
     unsigned producers = topology->numLoadGroups();
     auto partitions = wsOp.getPartitionRegions();
     for (unsigned index = 0; index < producers; ++index)

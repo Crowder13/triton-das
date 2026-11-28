@@ -1,8 +1,10 @@
 """Experimental HCU matrix transfer and explicit pipeline primitives."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from .._layouts import MmacLayout
-from triton.experimental.gluon.language._layouts import SharedLayout, DistributedLayout
+from triton.experimental.gluon.language._layouts import (
+    SharedLayout, DistributedLayout, SharedLinearLayout, DistributedLinearLayout,
+)
 from triton.experimental.gluon.language._core import builtin, _unwrap_if_constexpr
 from triton.language.core import constexpr_type
 from triton.experimental.gluon import language as gl
@@ -50,6 +52,69 @@ class MlsSharedLayout(SharedLayout):
         return "HCUMLS_" + str(
             (self.op_idx, self.tile, self.bits, self.kind, self.alt, self.version, self.order)
         ).replace(" ", "")
+
+
+@dataclass(frozen=True)
+class BufferLdsSharedLayout(SharedLayout):
+    """Physical buffer-to-LDS placement and its producer ownership mapping."""
+
+    linear_component: SharedLinearLayout
+    element_bytes: int
+    contiguous_dim: int
+    rows: int
+    row_bytes: int
+    waves: int
+    copy_bytes_per_lane: int
+    rows_per_chunk: int
+    wrap_count: int
+    wrap_step_bytes: int
+    waves_per_row_group: int = 0
+    transfer_major: bool = False
+    row_bit_swap: int = 0
+
+    def __post_init__(self):
+        for field in fields(self):
+            object.__setattr__(self, field.name, _unwrap_if_constexpr(getattr(self, field.name)))
+        if not isinstance(self.linear_component, SharedLinearLayout):
+            raise ValueError("linear_component must be a SharedLinearLayout")
+        if any(len(basis) != 2 for basis in self.linear_component.offset_bases):
+            raise ValueError("BufferLdsSharedLayout requires a rank-two linear component")
+        if any(len(basis) != 2 for basis in self.linear_component.block_bases):
+            raise ValueError("BufferLdsSharedLayout requires rank-two block bases")
+        for field in fields(self):
+            if field.name in ("linear_component", "transfer_major"):
+                continue
+            value = getattr(self, field.name)
+            if type(value) is not int or not 0 <= value <= 0xffffffff:
+                raise ValueError(f"{field.name} must be a compile-time unsigned 32-bit integer")
+        if type(self.transfer_major) is not bool:
+            raise ValueError("transfer_major must be a compile-time bool")
+
+    def _to_ir(self, builder):
+        self.producer_layout()
+        return builder.get_hcu_buffer_lds_shared_layout(
+            self.linear_component._to_ir(builder), self.element_bytes,
+            self.contiguous_dim, self.rows, self.row_bytes, self.waves,
+            self.copy_bytes_per_lane, self.rows_per_chunk, self.wrap_count,
+            self.wrap_step_bytes, self.waves_per_row_group,
+            self.transfer_major, self.row_bit_swap)
+
+    def mangle(self):
+        values = "_".join(str(getattr(self, field.name)) for field in fields(self)
+                           if field.name != "linear_component")
+        return f"HCUBufferLds_{self.linear_component.mangle()}_{values}"
+
+    def producer_layout(self):
+        from triton._C.libtriton import hcu
+        result = hcu.get_buffer_lds_producer_layout(
+            self.linear_component.offset_bases,
+            self.linear_component.block_bases,
+            self.linear_component.alignment,
+            self.element_bytes, self.contiguous_dim, self.rows, self.row_bytes,
+            self.waves, self.copy_bytes_per_lane, self.rows_per_chunk,
+            self.wrap_count, self.wrap_step_bytes, self.waves_per_row_group,
+            self.transfer_major, self.row_bit_swap)
+        return DistributedLinearLayout(*result)
 
 
 @builtin
@@ -555,3 +620,19 @@ def dot_scaled(a, a_scale, a_format, b, b_scale, b_format, acc, lhs_k_pack=True,
     handle = _semantic.builder.create_hcu_dot_scaled(a.handle, b.handle, acc.handle, a_scale.handle, b_scale.handle,
                                                   a_format, b_format, lhs_k_pack, rhs_k_pack)
     return gl.tensor(handle, acc.type)
+
+
+@builtin
+def packed_scale_fma(dot, a_scale, b_scale, accumulator, _semantic=None):
+    """Compute a separately rounded packed FP32 scale multiply followed by FMA."""
+    dot, a_scale, accumulator = _semantic.broadcast_tensors(dot, a_scale, accumulator)
+    b_scale = _semantic.to_tensor(b_scale)
+    if any(x.dtype != gl.float32 for x in (dot, a_scale, b_scale, accumulator)):
+        raise ValueError("packed_scale_fma requires FP32 operands")
+    if b_scale.type.is_block():
+        raise ValueError("b_scale must be a scalar per thread")
+    if dot.type != a_scale.type or dot.type != accumulator.type:
+        raise ValueError("dot, a_scale and accumulator must have the same layout")
+    handle = _semantic.builder.create_hcu_packed_fp32_scale_fma(
+        dot.handle, a_scale.handle, b_scale.handle, accumulator.handle)
+    return gl.tensor(handle, dot.type)

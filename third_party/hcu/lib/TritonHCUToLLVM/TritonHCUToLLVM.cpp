@@ -6,11 +6,11 @@
 #include "TritonAMDGPUToLLVM/Passes.h"
 #include "TritonAMDGPUToLLVM/MembarUtility.h"
 
+#include "Analysis/AMDGPUAllocation.h"
 #include "AsyncUtility.h"
 #include "PatternTritonGPUOpToLLVM.h"
 #include "TargetInfo.h"
 #include "TritonAMDGPUToLLVM/UniformityAnalysis.h"
-#include "llvm/ADT/DenseSet.h"
 #include "mlir/Analysis/DataFlow/ConstantPropagationAnalysis.h"
 #include "mlir/Analysis/DataFlow/DeadCodeAnalysis.h"
 #include "mlir/Analysis/DataFlowFramework.h"
@@ -30,12 +30,14 @@
 #include "third_party/amd/include/Dialect/TritonAMDGPU/IR/Dialect.h"
 #include "triton/Analysis/Allocation.h"
 #include "triton/Analysis/Membar.h"
+#include "triton/Conversion/TritonGPUToLLVM/AllocateSharedMemoryUtility.h"
 #include "triton/Conversion/TritonGPUToLLVM/PatternTritonGPUOpToLLVM.h"
 #include "triton/Conversion/TritonGPUToLLVM/TypeConverter.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
+#include "llvm/ADT/DenseSet.h"
 
 namespace mlir::triton {
 #define GEN_PASS_DEF_CONVERTTRITONHCUTOLLVM
@@ -70,6 +72,9 @@ void populateBufferLdsLocalLoadPatterns(LLVMTypeConverter &typeConverter,
                                         RewritePatternSet &patterns,
                                         const AMD::TargetInfo &targetInfo,
                                         PatternBenefit benefit);
+void populateConvertLayoutOpToLLVMPatterns(
+    LLVMTypeConverter &typeConverter, const AMD::TargetInfo &targetInfo,
+    RewritePatternSet &patterns, PatternBenefit benefit);
 } // namespace mlir::triton::HCU
 
 namespace mlir::triton::AMD {
@@ -255,7 +260,56 @@ struct ConvertTritonHCUToLLVM
     int threadsPerWarp = triton::gpu::TritonGPUDialect::getThreadsPerWarp(mod);
 
     // Allocate shared memory and set barrier
-    ModuleAllocation allocation(mod);
+    bool hasWarpSpecialization = false;
+    bool staticWarpDispatch = true;
+    mod.walk([&](triton::gpu::WarpSpecializeOp ws) {
+      hasWarpSpecialization = true;
+      if (targetInfo.getGPUKind() != llvm::AMDGPU::GK_GFX946 &&
+          targetInfo.getGPUKind() != llvm::AMDGPU::GK_GFX948)
+        staticWarpDispatch = false;
+      if (!HCU::WaspTopology::get(ws.getPartitionNumWarpsAttr()))
+        staticWarpDispatch = false;
+      if (ws.getNumResults() ||
+          !llvm::hasSingleElement(ws.getDefaultRegion().front()) ||
+          !isa<triton::gpu::WarpYieldOp>(
+              ws.getDefaultRegion().front().front()))
+        staticWarpDispatch = false;
+    });
+    // Partial conversion pipelines can retain a generic default region.
+    // Only static HCU dispatch can omit its generic worker-state allocation;
+    // the dispatch pass validates unsupported topologies when it runs.
+    staticWarpDispatch &= hasWarpSpecialization;
+    auto scratchSize = [&](Operation *op) {
+      if (staticWarpDispatch)
+        return AMD::AMDAllocationAnalysisScratchSizeFn(op, targetInfo);
+      return defaultAllocationAnalysisScratchSizeFn(op);
+    };
+    ModuleAllocation allocation(
+        mod, scratchSize,
+        staticWarpDispatch ? targetInfo.getSharedMemoryPartitionSize() : 0,
+        /*allocateWarpSpecializationState=*/!staticWarpDispatch);
+    if (staticWarpDispatch) {
+      // The early AMD allocator reserves generic worker state. Static HCU
+      // dispatch does not use that protocol. Reattach the final allocation
+      // after HCU preparation, preserving real capture transfers until the
+      // WASP pass can rematerialize them at LLVM level.
+      SmallVector<NamedAttribute> extents;
+      mod.walk([&](FunctionOpInterface func) {
+        func->removeAttr("allocation.offset");
+        SmallVector<Operation *> captures;
+        func.walk(
+            [&](triton::gpu::WarpSpecializeOp ws) { captures.push_back(ws); });
+        size_t extent =
+            allocation.getFuncData(func)->getSharedMemorySizeExcluding(
+                captures);
+        extents.emplace_back(
+            StringAttr::get(context, func.getName()),
+            IntegerAttr::get(IntegerType::get(context, 64), extent));
+      });
+      triton::gpu::attachAllocationSizeAndOffsetAttr(mod, allocation);
+      mod->setAttr("hcu.wasp_non_capture_shared",
+                   DictionaryAttr::get(context, extents));
+    }
 
     if (targetInfo.requiresAliasInfoForAsyncOps())
       AMD::annotateLocalLoadsSyncedViaAsyncWait(mod);
@@ -336,6 +390,8 @@ struct ConvertTritonHCUToLLVM
       populateFunc(typeConverter, patterns, targetInfo, benefit);
     };
 
+    HCU::populateConvertLayoutOpToLLVMPatterns(typeConverter, targetInfo,
+                                               patterns, HCUBenefit);
     AMD::populateConvertLayoutOpToLLVMPatterns(typeConverter, targetInfo,
                                                patterns, AMDBenefit);
     mlir::triton::populateConvertLayoutOpToLLVMPatterns(

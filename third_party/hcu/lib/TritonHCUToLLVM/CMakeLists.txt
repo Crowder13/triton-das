@@ -18,6 +18,7 @@ add_triton_library(TritonHCUToLLVM
   MlsOpToLLVM.cpp
   WaitCntHCUUtility.cpp
   ConvertWarpSpecializeToLLVM.cpp
+  ConvertLayoutOpToLLVM.cpp
 
   DEPENDS
   TritonHCUPassesIncGen

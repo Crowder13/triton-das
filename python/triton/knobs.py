@@ -519,6 +519,8 @@ class nvidia_knobs(base_knobs):
 
 
 class amd_knobs(base_knobs):
+    # Optional HCU layout-conversion-removal enhancement; keep 3.9 default off.
+    rlc_enhance: env_bool = env_bool("TRITON_HCU_RLC_ENHANCE", False)
     codegen_path: env_opt_str = env_opt_str("TRITON_AMD_CODEGEN_PATH")
     use_buffer_ops: env_bool = env_bool("AMDGCN_USE_BUFFER_OPS", True)
     # Note: This requires use_buffer_ops be true to have any effect
