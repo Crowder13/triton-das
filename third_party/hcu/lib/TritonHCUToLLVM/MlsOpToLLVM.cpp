@@ -437,7 +437,9 @@ struct MLSMatrixLoadToLocalOpConversion
                                               ldInBlkOffCoordMappings);
       bool groupPaddingInY = !mlOffsInY;
 
-      for (auto &ldstInBlkGroup : ldstInBlkMappings) {
+      // Reverse insertion order avoids SGPR spills seen with forward emission.
+      // DenseMap iteration depends on Value addresses and can change SGPR spills.
+      for (auto &ldstInBlkGroup : llvm::reverse(ldstInBlkMappings)) {
         Value ldInBlkOff64 = ldstInBlkGroup.first;
 
         // global mem address calc
@@ -609,7 +611,7 @@ private:
    * For each vector, share same rsrc desc with ldOffValue, but has different ldOffConst offset & stOffValue.
    * key: ldOffValue, value: std::pair<ldOffConst, stOffValue>
    **/
-  DenseMap<Value, SmallVector<std::pair<unsigned, Value>>>
+  llvm::MapVector<Value, SmallVector<std::pair<unsigned, Value>>>
   computeMatrixLoadStoreOffsetsWithMlOffs(Location loc, RewriterBase &rewriter,
                                 const MlsInsn &mlsInsn,
                                 const MlsEncodingAttr &blockLayout,
@@ -714,7 +716,7 @@ private:
       }
     }
 
-    DenseMap<Value, SmallVector<std::pair<unsigned, Value>>> loadStoreOffsetsMap;
+    llvm::MapVector<Value, SmallVector<std::pair<unsigned, Value>>> loadStoreOffsetsMap;
     for (auto &group : loadStoreOffsets) {
       Value ldOffV = std::get<0>(group[0]);
       auto &curMap = loadStoreOffsetsMap[ldOffV];
