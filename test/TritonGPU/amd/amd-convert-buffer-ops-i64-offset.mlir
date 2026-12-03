@@ -26,6 +26,38 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.targ
 
 // -----
 
+// A non-negative base pointer does not make byte offsets beyond 4 GiB safe.
+// The element offsets fit in 32 bits, but multiplying by sizeof(f16) wraps.
+
+#blocked_large = #ttg.blocked<{sizePerThread = [4], threadsPerWarp = [64], warpsPerCTA = [1], order = [0]}>
+
+// CHECK-LABEL: @i64_offset_beyond_4gb_nonnegative_base
+module attributes {"ttg.num-warps" = 1 : i32, ttg.target = "hip:gfx942", "ttg.threads-per-warp" = 64 : i32} {
+  tt.func @i64_offset_beyond_4gb_nonnegative_base(%arg0: !tt.ptr<f16>) {
+    %zero = arith.constant 0 : i64
+    %addr = tt.ptr_to_int %arg0 : !tt.ptr<f16> -> i64
+    %nonnegative = arith.cmpi sge, %addr, %zero : i64
+    llvm.intr.assume %nonnegative : i1
+    %range = tt.make_range {end = 256 : i32, start = 0 : i32} : tensor<256xi32, #blocked_large>
+    %range_ext = arith.extsi %range : tensor<256xi32, #blocked_large> to tensor<256xi64, #blocked_large>
+    %start = arith.constant dense<2147483648> : tensor<256xi64, #blocked_large>
+    %offset = arith.addi %range_ext, %start : tensor<256xi64, #blocked_large>
+    %base = tt.splat %arg0 : !tt.ptr<f16> -> tensor<256x!tt.ptr<f16>, #blocked_large>
+    %ptr = tt.addptr %base, %offset : tensor<256x!tt.ptr<f16>, #blocked_large>, tensor<256xi64, #blocked_large>
+    // CHECK-NOT: arith.trunci
+    // CHECK-NOT: amdg.buffer_load
+    // CHECK: tt.load
+    %val = tt.load %ptr : tensor<256x!tt.ptr<f16>, #blocked_large>
+    // CHECK-NOT: arith.trunci
+    // CHECK-NOT: amdg.buffer_store
+    // CHECK: tt.store
+    tt.store %ptr, %val : tensor<256x!tt.ptr<f16>, #blocked_large>
+    tt.return
+  }
+}
+
+// -----
+
 // Test that i64 offset loads are NOT converted when the offset may be negative.
 
 #blocked1 = #ttg.blocked<{sizePerThread = [4], threadsPerWarp = [64], warpsPerCTA = [1], order = [0]}>

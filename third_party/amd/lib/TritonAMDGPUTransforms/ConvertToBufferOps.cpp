@@ -447,8 +447,9 @@ bool canUseBufferOps(Value ptr,
     isSafe = verifyNonNegativeExpr(offset, assumptions);
   }
 
-  // Note: seeem unnecessary to check this here. current reserve this feature and need remove in future ?
-  if (!isSafe &&
+  // Preserve the legacy i32 assumption fallback. A non-negative base pointer
+  // does not prove that an i64 offset fits in the buffer's 32-bit byte offset.
+  if (!isSafe && ofstBit == 32 &&
       isFuncArgPtrWithNonNegativeAssumption(maybeSplatOp.getSrc(), assumptions))
     isSafe = true;
 
