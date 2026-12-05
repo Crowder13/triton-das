@@ -7,10 +7,36 @@
 
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Interfaces/ControlFlowInterfaces.h"
+#include "llvm/ADT/DenseSet.h"
 
 namespace ttng = mlir::triton::nvidia_gpu;
 
 namespace mlir {
+
+bool isInAbarrierSeqInterval(Operation *op) {
+  SmallVector<Operation *> pending;
+  DenseSet<Operation *> visited;
+  auto enqueuePrevious = [&](Operation *current) {
+    if (Operation *previous = current->getPrevNode())
+      pending.push_back(previous);
+    else
+      for (Block *predecessor : current->getBlock()->getPredecessors())
+        pending.push_back(predecessor->getTerminator());
+  };
+  enqueuePrevious(op);
+  while (!pending.empty()) {
+    Operation *current = pending.pop_back_val();
+    if (!visited.insert(current).second)
+      continue;
+    // Match native boundaries without an HCU/ROCDL dependency in shared analysis.
+    StringRef name = current->getName().getStringRef();
+    if (name == "rocdl.hcu.s.abarrier.seq")
+      return true;
+    if (name != "rocdl.hcu.s.abarrier.arrive")
+      enqueuePrevious(current);
+  }
+  return false;
+}
 
 AllocationSlice::AllocationSlice(Value value,
                                  Interval<size_t> allocationInterval,
@@ -268,6 +294,10 @@ triton::BarrierStages MembarAnalysis::getBarrierStages(Operation *op) {
 
 void MembarAnalysis::update(Operation *op, MembarInfo *membarInfo,
                             FuncMapT *funcMap, OpBuilder *builder) {
+  // The kernel owns all dependencies inside seq/arrive. Preserve outside history.
+  if (isInAbarrierSeqInterval(op))
+    return;
+
   // A later CTA-wide synchronization can also synchronize this wait, provided
   // no memory is accessed before reaching it.
   if (auto wgWait = dyn_cast<ttng::WarpGroupDotWaitOp>(op)) {

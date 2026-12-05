@@ -55,6 +55,9 @@ class ScaleMembarAnalysis : public triton::PostOrderFunctionAnalysis<MembarInfo>
 private:
   void update(Operation *op, MembarInfo *info,
               FuncMapT *funcBlockInfoMap, OpBuilder *builder) override {
+    if (isInAbarrierSeqInterval(op))
+      return;
+
     auto *blockInfo = &info->pending;
     if (isScalePublicationBarrier(op)) {
       info->sync();
@@ -130,6 +133,8 @@ void addLocalBarrierForScaleMemory(ModuleAllocation *allocation) {
   // gfx946 keeps ttg.async_wait through asyncmark lowering. Expose its
   // rendezvous before Scale analysis, rather than waiting for Shared membar.
   allocation->getModuleOp().walk([&](gpu::AsyncWaitOp wait) {
+    if (isInAbarrierSeqInterval(wait))
+      return;
     auto next = wait->getNextNode();
     auto barrier = dyn_cast_or_null<gpu::BarrierOp>(next);
     if (isa_and_nonnull<mlir::gpu::BarrierOp>(next) ||

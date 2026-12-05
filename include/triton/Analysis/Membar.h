@@ -19,6 +19,10 @@ namespace mlir {
 class OpBuilder;
 struct AllocationSlice;
 
+/// True when a native CFG path reaches op with an unclosed abarrier seq.
+/// At merges, a tracked incoming path makes the operation kernel-owned.
+bool isInAbarrierSeqInterval(Operation *op);
+
 /// Callback to allow backend to provide more information on whether a barrier
 /// is needed between two operations. Even though two operations access the same
 /// shared memory they may not require a barrier in between them.
