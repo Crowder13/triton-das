@@ -6,6 +6,50 @@ import triton.language as tl
 
 
 @triton.jit
+def decode_attention(Q, K, V, Indices, O, TOKENS, HEADS: tl.constexpr):
+    m = tl.arange(0, 16)
+    d = tl.arange(0, 256)
+    n = tl.arange(0, 64)
+    q = tl.load(Q + m[:, None] * 256 + d[None, :],
+                mask=m[:, None] < HEADS, other=0)
+    q = (q * (256**-.5) * 1.4426950408).to(q.dtype)
+    maximum = tl.full((16,), -float('inf'), tl.float32)
+    denominator = tl.zeros((16,), tl.float32)
+    acc = tl.zeros((16, 256), tl.float32)
+    for start in range(0, TOKENS, 64):
+        token = tl.load(Indices + start + n, start + n < TOKENS, other=-1)
+        k = tl.load(K + token[None, :] * 256 + d[:, None], token[None, :] >= 0, other=0)
+        v = tl.load(V + token[:, None] * 256 + d[None, :], token[:, None] >= 0, other=0)
+        score = tl.where(token[None, :] >= 0, tl.dot(q, k), -float('inf'))
+        new_maximum = tl.maximum(maximum, tl.max(score, 1))
+        alpha = tl.exp2(maximum - new_maximum)
+        p = tl.exp2(score - new_maximum[:, None])
+        acc = tl.dot(p.to(v.dtype), v, acc * alpha[:, None])
+        denominator = denominator * alpha + tl.sum(p, 1)
+        maximum = new_maximum
+    tl.store(O + m[:, None] * 256 + d[None, :],
+             acc / denominator[:, None], m[:, None] < HEADS)
+
+
+@pytest.mark.parametrize('heads', [3, 6])
+def test_decode_full_lds_cpu_reference(heads):
+    if not torch.cuda.is_available():
+        pytest.skip('requires an HCU GPU or PMD')
+    torch.manual_seed(2031)
+    q = torch.randn(heads, 256).bfloat16()
+    k = torch.randn(131, 256).bfloat16()
+    v = torch.randn(131, 256).bfloat16()
+    indices = torch.randperm(131, dtype=torch.int32)
+    expected = ((q.float() @ k[indices].float().T) / 16).softmax(-1) @ v[indices].float()
+    output = torch.empty_like(q, device='cuda')
+    compiled = decode_attention[(1,)](
+        q.cuda(), k.cuda(), v.cuda(), indices.cuda(), output, 131, heads,
+        num_warps=2, num_stages=2)
+    assert compiled.metadata.shared <= triton.runtime.driver.active.utils.get_device_properties(0)['max_shared_mem']
+    torch.testing.assert_close(output.cpu().float(), expected, rtol=.01, atol=.004)
+
+
+@triton.jit
 def loop_attention(Q, K, V, O, SPECIALIZE: tl.constexpr):
     m = tl.arange(0, 16)
     k = tl.arange(0, 64)

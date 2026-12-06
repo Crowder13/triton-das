@@ -1,4 +1,5 @@
 #include "TritonAMDGPUToLLVM/TargetUtils.h"
+#include "Dialect/TritonAMDGPU/IR/TargetFeatures.h"
 #include "TritonHCU/BufferLdsConfig.h"
 #include "TritonAMDGPUTransforms/MfmaGroup.h"
 #include "TritonHCU/DsReadMLayout.h"
@@ -415,11 +416,13 @@ FailureOr<ScaleDotElemType> mlirTypeToScaledElemType(Type type) {
       .Case<Float4E2M1FNType>([](Type) { return ScaleDotElemType::E2M1; })
       .Default([](Type) { return failure(); });
 }
-// True when a reduce lies on the path from this dot's result to the A operand
+// Find tails with a reduce on the path from this dot's result to the A operand
 // of a chained dot, i.e. the head dot feeds a softmax-like reduction before
 // the tail dot. Unlike hasReduceInChainDots this ignores unrelated reduces
 // elsewhere in the region (e.g. GDN state-update chains).
-static bool headFeedsReducedChainTail(tt::DotOpInterface head) {
+static SmallVector<tt::DotOpInterface>
+findReducedChainTails(tt::DotOpInterface head) {
+  SmallVector<tt::DotOpInterface> tails;
   auto sameRegion = [&head](Operation *op) {
     return op->getParentRegion() == head->getParentRegion();
   };
@@ -441,10 +444,62 @@ static bool headFeedsReducedChainTail(tt::DotOpInterface head) {
     if (failed(getBackwardSlice(aDef, &bwd, bwdOpt)))
       continue;
     for (Operation *b : bwd)
-      if (isa<tt::ReduceOp>(b) && fwd.contains(b))
-        return true;
+      if (isa<tt::ReduceOp>(b) && fwd.contains(b)) {
+        tails.push_back(tail);
+        break;
+      }
   }
-  return false;
+  return tails;
+}
+
+// Loop pipelining keeps the head and tail B tiles live together. Splitting
+// softmax across N warps also needs LDS for the reduction and for redistributing
+// P to the tail's A operand. Do not spend the last LDS bytes on that optional
+// split. This is a conservative single-buffer estimate, not a pipeline planner.
+static bool hasReducedChainLdsHeadroom(tt::DotOpInterface dot) {
+  if (!isa<scf::ForOp>(dot->getParentOp()))
+    return true;
+  auto arch = getAMDArch(dot->getParentOfType<ModuleOp>());
+  if (!arch)
+    return false;
+  auto profile = getBufferLdsTargetProfile(arch->str());
+  // HCU capacities can differ from the upstream ISA-family default.
+  int64_t capacity =
+      profile ? profile->lds.capacityBytes
+              : tt::amdgpu::TargetFeatures(arch).getSharedMemorySize();
+  auto fits = [&](tt::DotOpInterface head, tt::DotOpInterface tail) {
+    auto bytes = [](Value value) {
+      auto type = cast<RankedTensorType>(value.getType());
+      return type.getNumElements() * type.getElementTypeBitWidth() / 8;
+    };
+    return bytes(head.getB()) + bytes(tail.getB()) + bytes(tail.getA()) <=
+           capacity;
+  };
+  auto headFits = [&](tt::DotOpInterface head) {
+    return llvm::all_of(findReducedChainTails(head), [&](auto tail) {
+      return fits(head, tail);
+    });
+  };
+  if (!headFits(dot))
+    return false;
+
+  // Apply the same decision to the tail, regardless of greedy rewrite order.
+  Operation *aDef = dot.getA().getDefiningOp();
+  if (!aDef)
+    return true;
+  BackwardSliceOptions opt;
+  opt.omitBlockArguments = true;
+  opt.filter = [&](Operation *op) {
+    return op->getParentRegion() == dot->getParentRegion();
+  };
+  SetVector<Operation *> slice;
+  if (failed(getBackwardSlice(aDef, &slice, opt)))
+    return false;
+  for (Operation *op : slice)
+    if (auto head = dyn_cast<tt::DotOpInterface>(op))
+      if (llvm::is_contained(findReducedChainTails(head), dot) && !headFits(head))
+        return false;
+  return true;
 }
 
 SmallVector<unsigned, 3>
@@ -485,9 +540,9 @@ warpsPerTile(Operation *dotOp, ArrayRef<int64_t> shape, int numWarps,
                   !HCU::getWaspSplitPlan(dotOp) && aType == bType &&
                   (aType.isF16() || aType.isBF16());
   if (hasReduction) {
-    bool head = isHeadDot && !isTailDot && headFeedsReducedChainTail(ttDotOp);
+    bool head = isHeadDot && !isTailDot && !findReducedChainTails(ttDotOp).empty();
     bool tail = isTailDot && !isChainDotHeadInSameRegion(ttDotOp, 1);
-    if (eligible && (head || tail)) {
+    if (eligible && (head || tail) && hasReducedChainLdsHeadroom(ttDotOp)) {
       int64_t mTiles = llvm::divideCeil(shape[0], shapePerWarp.first);
       if (head) {
         // Preserve the MR's head/tail conversion-friendly grid: even when
