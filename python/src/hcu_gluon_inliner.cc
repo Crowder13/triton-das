@@ -13,7 +13,8 @@ struct HcuGluonInlinerInterface : DialectInlinerInterface {
                ROCDL::HCUAbarrierInitOp, ROCDL::HCUAbarrierInvOp,
                ROCDL::HCUAbarrierTryWaitOp, ROCDL::HCUAbarrierTestWaitOp,
                ROCDL::HCUAbarrierSeqOp, ROCDL::HCUAbarrierArriveOp,
-               ROCDL::SchedBarrier, ROCDL::SchedGroupBarrier, ROCDL::SetPrioOp>(
+               ROCDL::SchedBarrier, ROCDL::SchedGroupBarrier, ROCDL::SetPrioOp,
+               ROCDL::SBarrierOp>(
         op);
   }
 };

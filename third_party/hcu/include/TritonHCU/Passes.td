@@ -200,6 +200,10 @@ def TritonHCUConsumerPingpong
     "mlir::arith::ArithDialect",
     "mlir::scf::SCFDialect"
   ];
+  let options = [
+    Option<"disableEbarrier", "disable-ebarrier", "bool", /*default*/"false",
+           "Use native abarrier admission and setprio for supported split consumers">
+  ];
 }
 
 def TritonHCUMlsStreamPipeline : Pass<"tritonhcu-mls-stream-pipeline", "mlir::ModuleOp"> {
@@ -273,6 +277,11 @@ def TritonHCUUpdateAsyncWaitCount : Pass<"tritonhcu-update-async-wait-count", "m
 }
 
 // HCU wasp LLVM lowering.
+def TritonHCUDisableEbarrier : Pass<"tritonhcu-disable-ebarrier", "mlir::ModuleOp"> {
+  let summary = "Reject ebarrier operations when ebarrier generation is disabled";
+  let dependentDialects = ["mlir::ROCDL::ROCDLDialect"];
+}
+
 def HCUConvertWarpSpecializeToLLVM : Pass<"triton-hcu-convert-warp-specialize-to-llvm", "mlir::ModuleOp"> {
   let summary = "lower `ttg.warp_specialize` to LLVM (HCU)";
   let constructor = "mlir::triton::createHCUConvertWarpSpecializeToLLVM(\"\", true)";
@@ -280,6 +289,8 @@ def HCUConvertWarpSpecializeToLLVM : Pass<"triton-hcu-convert-warp-specialize-to
   let options = [
     Option<"arch", "arch", "std::string", /*default*/"\"\"", "gfx target device architecture">,
     Option<"wdraEnabled", "wdra-enabled", "bool", /*default*/"true", "flag to indicate wdra is enabled">,
+    Option<"disableEbarrier", "disable-ebarrier", "bool", /*default*/"false",
+           "Disable ebarrier generation">,
   ];
 }
 

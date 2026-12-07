@@ -1522,6 +1522,11 @@ void init_gluon_ir(py::module_ &m) {
                  /*load=*/nullptr, /*store=*/nullptr,
                  /*ds=*/self.getBuilder().getI32IntegerAttr(count));
            })
+      .def("create_hcu_s_barrier",
+           [](GluonOpBuilder &self) {
+             enableHcuGluonInlining(self.getContext());
+             self.create<ROCDL::SBarrierOp>();
+           })
       .def("create_hcu_wave_id",
            [](GluonOpBuilder &self) -> Value {
              constexpr int32_t hwreg = 23 | ((5 - 1) << 11);

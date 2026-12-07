@@ -4,6 +4,8 @@ stages:
   - publish
 
 variables:
+  # Both incremental scanning and the build merge need full branch ancestry.
+  GIT_DEPTH: "0"
   # PYPI_URL、RESOURCE_SERVER_URL、HARBOR_SITE 由 CI Variables 提供；
   # PIP_INDEX_URL / PIP_TRUSTED_HOST 由各 job 按 DTK 版本从 PYPI_URL 推导
   CISMI_TIMEOUT: "3600"
@@ -23,7 +25,7 @@ quality-gate:
     - pip install hygon_quality_gate[scanners] -i "${PIP_INDEX_URL}" --trusted-host "${PIP_TRUSTED_HOST}"
     - python -m hygon_pr_gate.install_tools
     # 拉取目标分支，供 --base 对比
-    - git fetch origin $CI_MERGE_REQUEST_TARGET_BRANCH_NAME
+    - git fetch origin "refs/heads/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}:refs/remotes/origin/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}"
     - quality-pr-scan --base origin/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME} --head ${CI_COMMIT_SHA}
 
 # 版本对应关系: dtk26.10 -> AICC 2.0.0
@@ -65,7 +67,7 @@ build:triton-wheel:
     - export GIT_ASKPASS=/tmp/git-askpass.sh GIT_TERMINAL_PROMPT=0 GIT_TOKEN="${CI_JOB_TOKEN}"
     # 合并目标分支
     - git config user.email "ci@.local" && git config user.name "CI"
-    - git fetch origin $CI_MERGE_REQUEST_TARGET_BRANCH_NAME
+    - git fetch origin "refs/heads/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}:refs/remotes/origin/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}"
     - git merge origin/$CI_MERGE_REQUEST_TARGET_BRANCH_NAME --no-edit
     - pip install -r python/test-requirements.txt -i https://mirrors.cloud.tencent.com/pypi/simple/ --trusted-host mirrors.cloud.tencent.com
     - pip install torch==${TORCH_VERSION} cismi patchelf==0.17.2.4

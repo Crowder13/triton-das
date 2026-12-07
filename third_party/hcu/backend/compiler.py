@@ -18,6 +18,13 @@ import os
 from pathlib import Path
  
 
+def _disable_ebarrier():
+    mode = os.getenv("TRITON_DISABLE_EBARRIER", "0")
+    if mode not in ("0", "1"):
+        raise ValueError("TRITON_DISABLE_EBARRIER must be 0 or 1")
+    return mode == "1"
+
+
 def get_min_dot_size(target: GPUTarget):
     # We fallback to use FMA and cast arguments if certain configurations is
     # not supported natively by matrix core units.
@@ -726,7 +733,8 @@ class HIPBackend(BaseBackend):
                 amd.passes.ttgpuir.add_optimize_epilogue(pm)
             passes.ttgpuir.add_optimize_dot_operands(pm, True)
             amd.passes.ttgpuir.add_hoist_layout_conversions(pm)
-            hcu.passes.ttgpuir.add_consumer_pingpong(pm)
+            # Use native admission gates when execution barriers are disabled.
+            hcu.passes.ttgpuir.add_consumer_pingpong(pm, _disable_ebarrier())
             hcu.passes.ttgpuir.add_scale_pipeline(pm, use_async_copy)
             passes.common.add_canonicalizer(pm)
             passes.ttgpuir.add_remove_layout_conversions(pm, knobs.amd.rlc_enhance)
@@ -795,6 +803,7 @@ class HIPBackend(BaseBackend):
 
     @staticmethod
     def make_llir(src, metadata, options):
+        disable_ebarrier = _disable_ebarrier()
         mod = src
         wasp.configure_partitions(mod, metadata, options)
         # TritonGPU -> LLVM-IR (MLIR)
@@ -841,7 +850,7 @@ class HIPBackend(BaseBackend):
 
         if metadata.get("wasp_enabled", False):
             hcu.passes.ttgpuir.add_warp_specialize_to_llvm(
-                pm, options.arch, metadata["wasp_wdra"])
+                pm, options.arch, metadata["wasp_wdra"], disable_ebarrier)
             passes.convert.add_arith_to_llvmir(pm)
             passes.common.add_canonicalizer(pm)
             passes.common.add_cse(pm)
@@ -857,6 +866,8 @@ class HIPBackend(BaseBackend):
         amd.passes.ttgpuir.add_builtin_func_to_llvmir(pm, options.arch, __HIP_FTZ)
         # TritonDistributed Extension: libdevice -> llvm
         distributed.passes.ttgpuir.amd.add_lib_device_to_llvmir(pm, __HIP_FTZ)
+        if disable_ebarrier:
+            hcu.passes.ttgpuir.add_disable_ebarrier(pm)
         pm.run(mod, 'make_llir')
 
         if knobs.compilation.dump_ir_extract_di_local_variables:

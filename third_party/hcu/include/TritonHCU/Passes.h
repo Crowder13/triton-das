@@ -17,7 +17,8 @@ std::unique_ptr<OperationPass<ModuleOp>>
 createConvertTritonHCUToLLVMPass(StringRef targetArch, bool ftz);
 
 std::unique_ptr<OperationPass<ModuleOp>>
-createHCUConvertWarpSpecializeToLLVM(StringRef targetArch, bool wdraEnabled);
+createHCUConvertWarpSpecializeToLLVM(StringRef targetArch, bool wdraEnabled,
+                                   bool disableEbarrier = false);
 
 } // namespace mlir::triton
 

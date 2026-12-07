@@ -140,6 +140,24 @@ def wait_lgkmcnt(count=0, _semantic=None):
 
 
 @builtin
+def s_barrier(_semantic=None):
+    """Emit an HCU execution barrier without an implicit memory-counter wait.
+
+    Set TRITON_DISABLE_EBARRIER=1 before starting the process to retain
+    this as a whole-CTA s_barrier inside warp-specialized regions. Every
+    launched wave must reach corresponding barriers in the same order.
+    Without preservation, WASP retains its usual partition-barrier lowering.
+    The policy disables compiler-generated ebarriers, including WASP joins.
+    Generic CTA barriers keep their existing acquire/release fences. In
+    supported straight-line preambles, one elected wave initializes barriers
+    and contributes the full initial arrival before the existing CTA entry join. Partial or
+    repeated initial arrivals, observable arrive results, tracked memory,
+    and explicit ebarriers are not supported.
+    """
+    _semantic.builder.create_hcu_s_barrier()
+
+
+@builtin
 def get_wave_id(_semantic=None):
     """Return the HCU CTA-wide hardware wave index as a scalar int32.
 
