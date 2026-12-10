@@ -146,6 +146,20 @@ auto getMlsInsnGroupAttrMap = []() -> const MlsInsnGroupMap & {
       }
     },
 
+    // gfx946 native 32x32 b16 MLS tile. Each tile is read as two K16 slices.
+    {{32, 32, true, 16, MlsElemBitTyKind::None, MlsInterleaveKind::InterleaveNone, 3},
+      {{32, 32, ROCDL::hcu_matrix_load_32X32_b16::getOperationName(), {0}},
+        {32, 16, ROCDL::hcu_ds_read_matrix_trans_format::getOperationName(),
+                MLS_DS_FLAGS_PACK(2, 1, 2, 0), {0, 32}}
+      }
+    },
+    {{32, 32, true, 16, MlsElemBitTyKind::None, MlsInterleaveKind::Interleave2, 3},
+      {{32, 32, ROCDL::hcu_matrix_load_32X32_b16::getOperationName(), {0}},
+        {32, 16, ROCDL::hcu_ds_read_matrix_trans_format::getOperationName(),
+                MLS_DS_FLAGS_PACK(2, 1, 2, 1), {0, 32}}
+      }
+    },
+
     // -------------------------------------- YY and SB --------------------------------------------
     // b16:
     // matrix_load_32x16_b16: AT/BN(transpose = 1), interleave 0,  mnk required elems tile: [16, 16, 32] -> load tile: [16, 16, 32] -> lds tile [16, 16, 32]
