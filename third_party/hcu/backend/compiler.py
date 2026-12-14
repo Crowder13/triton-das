@@ -868,6 +868,12 @@ class HIPBackend(BaseBackend):
         distributed.passes.ttgpuir.amd.add_lib_device_to_llvmir(pm, __HIP_FTZ)
         if disable_ebarrier:
             hcu.passes.ttgpuir.add_disable_ebarrier(pm)
+        # Cleanup leftover unrealized_conversion_casts before converted to LLVM.
+        # Mirrors the AMD backend: add_warp_specialize_to_llvm only runs this
+        # reconcile on kernels that actually have warp-specialize ops, so plain
+        # kernels keep no-op convert_layout chains (struct -> tensorA -> tensorB
+        # -> struct) that reach MLIR->LLVM translation and abort it.
+        passes.convert.add_reconcile_unrealized_casts(pm)
         pm.run(mod, 'make_llir')
 
         if knobs.compilation.dump_ir_extract_di_local_variables:
