@@ -318,3 +318,13 @@ the [triton-dev-containers repository](https://github.com/redhat-et/triton-dev-c
 
 For detailed instructions on how to use the dev containers, please see
 the [dev container user guide](https://github.com/redhat-et/triton-dev-containers/blob/main/.devcontainer/devcontainer.md).
+
+## Hygon Modifications
+
+This repository is based on the [Triton](https://github.com/triton-lang/triton)
+upstream `release/3.9.x` branch at commit
+[`aad2a60d958f945420c5c40936b37d411fb02e89`](https://github.com/triton-lang/triton/commit/aad2a60d958f945420c5c40936b37d411fb02e89).
+The upstream project is licensed under the MIT License; see [LICENSE](LICENSE).
+Additional third-party source notices are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+Modified by Hygon Information Technology Co., Ltd.

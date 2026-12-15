@@ -202,7 +202,9 @@ def _amd_scheduler_kernel():
             "\n".join(arithmetic + stores) + "\n  ret void\n}\n")
 
 
-@pytest.mark.skipif(is_hip_hcu(), reason="HCU does not ship libtriton_amd_codegen.so")
+@pytest.mark.skipif(
+    is_hip_hcu(), reason="The current HCU build does not provide the required code generation component"
+)
 def test_amd_llvm_options_concurrent():
     from triton.backends.compiler import GPUTarget
     from triton.backends.amd import compiler
@@ -305,7 +307,9 @@ def test_amd_codegen_revision_invalidates_backend_hash(fresh_knobs, monkeypatch)
     assert first_hash != second_hash
 
 
-@pytest.mark.skipif(is_hip_hcu(), reason="HCU does not ship libtriton_amd_codegen.so")
+@pytest.mark.skipif(
+    is_hip_hcu(), reason="The current HCU build does not provide the required code generation component"
+)
 def test_amd_codegen_inlines_functions_from_bitcode(fresh_knobs, monkeypatch):
     from triton.backends.compiler import GPUTarget
     from triton.backends.amd import compiler
@@ -346,7 +350,9 @@ define amdgpu_kernel void @inline_kernel(ptr addrspace(1) %out, i32 %value) {
 
 
 @pytest.mark.parametrize("option", ["dump_ir", "enable_timing"])
-@pytest.mark.skipif(is_hip_hcu(), reason="HCU does not ship libtriton_amd_codegen.so")
+@pytest.mark.skipif(
+    is_hip_hcu(), reason="The current HCU build does not provide the required code generation component"
+)
 def test_amd_codegen_options_restored(option, capfd, fresh_knobs):
     from triton.backends.amd import compiler
 
@@ -362,7 +368,9 @@ def test_amd_codegen_options_restored(option, capfd, fresh_knobs):
     assert not capfd.readouterr().err
 
 
-@pytest.mark.skipif(is_hip_hcu(), reason="HCU does not ship libtriton_amd_codegen.so")
+@pytest.mark.skipif(
+    is_hip_hcu(), reason="The current HCU build does not provide the required code generation component"
+)
 def test_amd_codegen_reports_invalid_llvm_ir(fresh_knobs):
     from triton.backends.compiler import GPUTarget
     from triton.backends.amd import compiler
@@ -373,7 +381,9 @@ def test_amd_codegen_reports_invalid_llvm_ir(fresh_knobs):
         backend.make_amdgcn(source, {}, compiler.HIPOptions(arch="gfx942"))
 
 
-@pytest.mark.skipif(is_hip_hcu(), reason="HCU does not ship libtriton_amd_codegen.so")
+@pytest.mark.skipif(
+    is_hip_hcu(), reason="The current HCU build does not provide the required code generation component"
+)
 def test_amd_codegen_assembles_object_with_private_llvm(fresh_knobs):
     from triton.backends.compiler import GPUTarget
     from triton.backends.amd import compiler

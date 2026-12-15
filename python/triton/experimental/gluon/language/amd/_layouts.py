@@ -122,7 +122,7 @@ class AMDMFMALayout(DistributedLayout):
                 arch_name,
             )
         if arch_name in _HCU_ARCHS:
-            raise TypeError("HCU AMDMFMALayout requires an explicit mmac_layout")
+            raise TypeError("HCU matrix layout requires an explicit mmac_layout")
         return builder.get_amd_mfma_layout(
             self.version,
             self.warps_per_cta,

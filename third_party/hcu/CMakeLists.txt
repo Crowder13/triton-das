@@ -1,4 +1,4 @@
-# HCU backend — Hygon DCU-specific passes, lowering, and nanobind module.
+# HCU backend passes, lowering, and nanobind module.
 # Depends on AMD shared libraries (TritonAMDGPUToLLVM, TritonAMDGPUTransforms, etc.).
 
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)

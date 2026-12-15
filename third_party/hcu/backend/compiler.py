@@ -1101,12 +1101,12 @@ class HIPBackend(BaseBackend):
 
         except subprocess.CalledProcessError as e:
             HIPBackend._archive_failed_compilation(
-                "llir->amdgcn", metadata, [llir_file, asm_file], clang_path, asm_command, e.stderr)
+                "llir->gcn", metadata, [llir_file, asm_file], clang_path, asm_command, e.stderr)
             print(f"Compilation failed: {e.stderr}")
             raise HSACOError(f"Compilation failed: {e.stderr}") from e
         except IOError as e:
             HIPBackend._archive_failed_compilation(
-                "llir->amdgcn", metadata, [llir_file, asm_file], clang_path, asm_command, str(e))
+                "llir->gcn", metadata, [llir_file, asm_file], clang_path, asm_command, str(e))
             print(f"File operation failed: {str(e)}")
             raise HSACOError(f"File operation failed: {str(e)}") from e
         finally:
@@ -1115,7 +1115,7 @@ class HIPBackend(BaseBackend):
                 if os.path.exists(file):
                     os.remove(file)
         if knobs.amd.dump_amdgcn:
-            print("// -----// AMDGCN Dump //----- //")
+            print("// -----// HCU GCN Dump //----- //")
             print(amdgcn)
         return amdgcn
 
@@ -1144,12 +1144,12 @@ class HIPBackend(BaseBackend):
 
         except subprocess.CalledProcessError as e:
             HIPBackend._archive_failed_compilation(
-                "amdgcn->hsaco", metadata, [asm_file, hsaco_file], clang_path, hsaco_command, e.stderr)
+                "gcn->hsaco", metadata, [asm_file, hsaco_file], clang_path, hsaco_command, e.stderr)
             print(f"Compilation failed: {e.stderr}")
             raise HSACOError(f"Compilation failed: {e.stderr}") from e
         except IOError as e:
             HIPBackend._archive_failed_compilation(
-                "amdgcn->hsaco", metadata, [asm_file, hsaco_file], clang_path, hsaco_command, str(e))
+                "gcn->hsaco", metadata, [asm_file, hsaco_file], clang_path, hsaco_command, str(e))
             print(f"File operation failed: {str(e)}")
             raise HSACOError(f"File operation failed: {str(e)}") from e
 

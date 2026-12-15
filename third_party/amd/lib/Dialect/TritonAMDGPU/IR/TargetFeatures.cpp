@@ -83,7 +83,7 @@ ISAFamily TargetFeatures::getISAFamily() const {
       return ISAFamily::CDNA1;
     if (minor == 0 && patch == 6)
       return ISAFamily::GCN5_1;
-    // HCU ISA cases (Hygon DCU).
+    // HCU ISA cases.
     if (minor == 2 && patch == 6)
       return ISAFamily::CDNA3; // gfx926 kongming
     if (minor == 2 && patch == 8)

@@ -376,7 +376,9 @@ def test_signature_ordering():
     triton.compile(src=src, target=target)
 
 
-@pytest.mark.skipif(is_hip_hcu(), reason="HCU does not ship libtriton_amd_codegen.so")
+@pytest.mark.skipif(
+    is_hip_hcu(), reason="The current HCU build does not provide the required code generation component"
+)
 def test_fp8_compiles_for_multiple_architectures_hip():
     """
     Validate FP8 compilation succeeds for architectures with different

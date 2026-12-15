@@ -225,7 +225,7 @@ def awq_gemm_kernel_inner(a_ptr, b_ptr, c_ptr, zeros_ptr, scales_ptr, tile_idx, 
 
 @triton.jit
 def awq_gemm_kernel_streamk(a_ptr, b_ptr, c_ptr, zeros_ptr, scales_ptr, M, N, K,
-                    GROUP_SIZE: tl.constexpr, NUM_CUS: tl.constexpr, BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_N: tl.constexpr, 
+                    GROUP_SIZE: tl.constexpr, NUM_CUS: tl.constexpr, BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_N: tl.constexpr,
                     BLOCK_SIZE_K: tl.constexpr, NUM_GROUPS: tl.constexpr, A_LOAD_ORDER: tl.constexpr = 0):
 
     pid = tl.program_id(axis=0)
@@ -299,7 +299,7 @@ def awq_gemm_kernel_splitk(a_ptr, b_ptr, c_ptr, zeros_ptr, scales_ptr, M, N, K,
             # SCHEDULE=1 代表 STREAMK，不需要遍历那么多 SPLITK 的值
             if config.all_kwargs()["SCHEDULER"] == 0 or (config.all_kwargs()["SCHEDULER"] == 1 and config.all_kwargs()["SPLITK"] == 1)
         ]
-    } 
+    }
 )
 '''
 @triton.heuristics(values={

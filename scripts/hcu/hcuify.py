@@ -459,10 +459,9 @@ def process_target_tree_dry_run(src_root: Path, dst_root: Path):
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=(
-            "Copy source tree to destination, then replace file contents and rename "
-            "directories/files recursively: AMDGPU->HCUGPU, amdgpu->hcugpu, "
-            "AMD->HCU, amd->hcu; keep amdgcn unchanged. "
-            "In file contents, llvm::... chains and selected ttg encoding attrs "
+            "Copy source tree to destination, then rewrite identifiers and rename "
+            "files/directories for the HCU backend. LLVM amdgcn tokens are left "
+            "unchanged. In file contents, llvm::... chains and selected ttg encoding "
             "are preserved; for mlir::..., only the token immediately following "
             "mlir:: is preserved."
         )

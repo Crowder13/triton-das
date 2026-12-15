@@ -557,7 +557,7 @@ static bool isHCUCacheModifierArch(StringRef arch) {
       {llvm::StringRef("gfx936"), llvm::StringRef("gfx938")}, arch);
 }
 
-// Create the auxiliary/cachepolicy value for HCU (Hygon DCU) buffer ops.
+// Create the auxiliary/cachepolicy value for HCU buffer ops.
 //
 // HCU currently supports only .ca/.cg/.cs; every other modifier falls back to
 // the default policy so that adding the HCU mapping cannot silently change
