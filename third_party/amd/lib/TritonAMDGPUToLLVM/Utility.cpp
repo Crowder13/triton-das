@@ -551,6 +551,40 @@ getCtrlBitsForCacheModifierOn_CDNA3_CDNA4(triton::CacheModifier cm,
   return aux;
 }
 
+// HCU targets that may override the attached cache modifier.
+static bool isHCUCacheModifierArch(StringRef arch) {
+  return llvm::is_contained(
+      {llvm::StringRef("gfx936"), llvm::StringRef("gfx938")}, arch);
+}
+
+// Create the auxiliary/cachepolicy value for HCU (Hygon DCU) buffer ops.
+//
+// HCU currently supports only .ca/.cg/.cs; every other modifier falls back to
+// the default policy so that adding the HCU mapping cannot silently change
+// unrelated load/store instructions (.cv/.wt/.wb stay unmodified).
+//
+//   .ca load/store -> 0   (L1 HIT_LRU, L2 LRU; same as no modifier)
+//   .cg load       -> 2   (NT only: L1 keeps HIT_LRU, L2 STREAM)
+//   .cs load/store -> 3   (SC0|NT: bypass L1, L2 STREAM)
+//
+// The .cg load deliberately differs from the upstream CDNA3/CDNA4 SC0|NT (3):
+// bypassing L1 regressed the MoE per-token quant 1-D path (+18.8% at
+// 32768x7168), while SLC-only keeps the mamba_state_scatter streaming gain
+// (-2.0% geomean, -10.1% on the single-request window).
+static int32_t getCtrlBitsForCacheModifierOnHCU(triton::CacheModifier cm,
+                                               bool isLoad) {
+  const int sc0Bit = 0b1, ntBit = 0b10;
+  switch (cm) {
+  case triton::CacheModifier::CG:
+    return isLoad ? ntBit : 0;
+  case triton::CacheModifier::CS:
+    return sc0Bit | ntBit;
+  case triton::CacheModifier::CA:
+  default:
+    return 0;
+  }
+}
+
 // Create the auxiliary/cachepolicy value for RDNA3 (and 3.5) buffer ops
 //
 // LLVM CPol bit layout (from SIDefines.h):
@@ -729,6 +763,8 @@ int32_t getCtrlBitsForCacheModifierOnTarget(
   switch (targetInfo.getISAFamily()) {
   case ISAFamily::CDNA3:
   case ISAFamily::CDNA4:
+    if (isHCUCacheModifierArch(targetInfo.getArch()))
+      return getCtrlBitsForCacheModifierOnHCU(cm, isLoad);
     return getCtrlBitsForCacheModifierOn_CDNA3_CDNA4(cm, isLoad);
   case ISAFamily::RDNA3:
   case ISAFamily::RDNA4m:
