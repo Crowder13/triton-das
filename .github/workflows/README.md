@@ -48,3 +48,7 @@ gh pr edit <PR 号> --repo HYGON-AI/triton-das --add-label "ready hcu"
 
 PR 推送新提交触发 `synchronize` 时，工作流会自动移除 `ready hcu` 标签；
 维护者复审最新 commit 后需要重新打标签，才会再次运行构建与测试。
+
+PR 测试的构建矩阵和测试目标由目标分支上的 `.github/ci/pr-test-hcu.json` 定义。
+默认分支的 `pr-test-hcu.yml` 会按 PR 的目标分支读取该文件（不读取 PR head 中的配置），
+因此 `staging` 和 `release/**` 可以使用各自的参数。

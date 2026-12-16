@@ -1,0 +1,30 @@
+{
+  "matrix": {
+    "include": [
+      {
+        "dtk_version": "26.10",
+        "pip_index_suffix": "nightly/dtk2610/+simple/",
+        "torch_version": "2.11.0",
+        "py_version": "3.12",
+        "aicc_major": ""
+      }
+    ]
+  },
+  "tests": [
+    {
+      "name": "regression",
+      "path": "third_party/hcu/test/regression.sh",
+      "junit": "junit-regression.xml"
+    },
+    {
+      "name": "hcutuner",
+      "path": "third_party/hcu/test/test_hcutuner.py",
+      "junit": "junit-hcutuner.xml"
+    },
+    {
+      "name": "fast-jit",
+      "path": "third_party/hcu/test/test_fast_jit.py",
+      "junit": "junit-fast-jit.xml"
+    }
+  ]
+}
