@@ -5,8 +5,6 @@ HCU CI 已从 GitLab (`.gitlab-ci.yml`) 迁移到 GitHub Actions，结构与
 
 ## 工作流
 
-- `quality-gate-hcu.yml`：PR 增量质量门禁，适用于目标分支 `release/**` 和
-  `staging`。
 - `pr-test-hcu.yml`：PR 测试，适用于目标分支 `release/**` 和 `staging`。维护者给
   PR 打上 `ready hcu` 标签后触发：`build` 在 `hygon-build` 池编译 manylinux
   wheel，`test` 在 `hygon-bw1100-1card` 池安装该 wheel 并运行 HCU 回归和
