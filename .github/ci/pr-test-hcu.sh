@@ -6,14 +6,19 @@ PYPI_URL="${PYPI_URL:?PYPI_URL is not set}"
 RESOURCE_SERVER_URL="${RESOURCE_SERVER_URL:?RESOURCE_SERVER_URL is not set}"
 TORCH_VERSION="2.13.0"
 AICC_MAJOR="2.0.0"
-PIP_INDEX_URL="${PYPI_URL}/nightly/dtk2610/+simple/"
-PIP_TRUSTED_HOST="${PYPI_URL#*://}"
 
-export PIP_INDEX_URL PIP_TRUSTED_HOST TORCH_VERSION
+export TORCH_VERSION
 
 source_dtk() {
   # shellcheck disable=SC1091
   source /opt/dtk/env.sh
+}
+
+configure_pip() {
+  local dtk_ver
+  dtk_ver="$(cat /opt/dtk/.info/rocm_version | tr -d '.')"
+  export PIP_INDEX_URL="${PYPI_URL}/nightly/dtk${dtk_ver}/+simple/"
+  export PIP_TRUSTED_HOST="${PYPI_URL#*://}"
 }
 
 install_aicc() {
@@ -23,6 +28,7 @@ install_aicc() {
 
 do_build() {
   source_dtk
+  configure_pip
   install_aicc
   pip install --no-cache-dir torch==${TORCH_VERSION} patchelf==0.17.2.4 wheel
   bash scripts/hcu/build_hcu_wheel.sh
@@ -30,6 +36,7 @@ do_build() {
 
 do_test() {
   source_dtk
+  configure_pip
   install_aicc
   pip install --no-cache-dir --force-reinstall --no-deps dist/*manylinux*.whl
   pip install --no-cache-dir -r python/test-requirements.txt \
