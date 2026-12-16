@@ -14,6 +14,10 @@ HCU CI 已从 GitLab (`.gitlab-ci.yml`) 迁移到 GitHub Actions，结构与
 - `release-pypi.yml`：push 到 `release/**` 或 `staging` 时，按矩阵编译 wheel
   并执行 `CIUpload REPAIR` / `CIUpload NIGHTLY`。
 
+上游 Triton 官方 CI（`ci.yml`、`wheels.yml`、`documentation.yml`、
+`llvm-build.yml`、`create_release.yml`）已关闭自动触发，仅保留手动
+`workflow_dispatch`。
+
 ## 配置
 
 以下仓库/组织变量和密钥需要配置：
