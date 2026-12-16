@@ -9,29 +9,6 @@ on:
       - "release/**"
       - staging
 
-  workflow_dispatch:
-    inputs:
-      triton_version:
-        description: "Triton 版本"
-        required: false
-        default: "3.6.0"
-      dtk_version:
-        description: "DTK 版本"
-        required: false
-        default: "26.10"
-      torch_version:
-        description: "PyTorch 版本"
-        required: false
-        default: "2.11.0"
-      py_version:
-        description: "Python 版本"
-        required: false
-        default: "3.12"
-      commit:
-        description: "要构建的 commit SHA (留空使用触发分支最新提交)"
-        required: false
-        default: ""
-
 permissions:
   contents: read
   pull-requests: read
@@ -51,7 +28,36 @@ jobs:
     strategy:
       fail-fast: false
       # 版本对应关系: triton 3.4.0 <-> torch 2.8.0, 3.5.1 <-> 2.9.0, 3.6.0 <-> 2.10.0/2.11.0/2.13.0
-      matrix: ${{ github.event_name == 'workflow_dispatch' && fromJSON(format('{{"include":[{{"triton_version":"{0}","dtk_version":"{1}","torch_version":"{2}","py_version":"{3}"}}]}}', inputs.triton_version, inputs.dtk_version, inputs.torch_version, inputs.py_version)) || fromJSON('{"include":[{"triton_version":"3.4.0","dtk_version":"26.10","torch_version":"2.8.0","py_version":"3.12"},{"triton_version":"3.5.1","dtk_version":"26.10","torch_version":"2.9.0","py_version":"3.12"},{"triton_version":"3.6.0","dtk_version":"26.04","torch_version":"2.10.0","py_version":"3.10"},{"triton_version":"3.6.0","dtk_version":"26.10","torch_version":"2.10.0","py_version":"3.12"},{"triton_version":"3.6.0","dtk_version":"26.04","torch_version":"2.11.0","py_version":"3.10"},{"triton_version":"3.6.0","dtk_version":"26.10","torch_version":"2.11.0","py_version":"3.12"},{"triton_version":"3.6.0","dtk_version":"27.04","torch_version":"2.13.0","py_version":"3.12"}]}') }}
+      matrix:
+        include:
+          - triton_version: "3.4.0"
+            dtk_version: "26.10"
+            torch_version: "2.8.0"
+            py_version: "3.12"
+          - triton_version: "3.5.1"
+            dtk_version: "26.10"
+            torch_version: "2.9.0"
+            py_version: "3.12"
+          - triton_version: "3.6.0"
+            dtk_version: "26.04"
+            torch_version: "2.10.0"
+            py_version: "3.10"
+          - triton_version: "3.6.0"
+            dtk_version: "26.10"
+            torch_version: "2.10.0"
+            py_version: "3.12"
+          - triton_version: "3.6.0"
+            dtk_version: "26.04"
+            torch_version: "2.11.0"
+            py_version: "3.10"
+          - triton_version: "3.6.0"
+            dtk_version: "26.10"
+            torch_version: "2.11.0"
+            py_version: "3.12"
+          - triton_version: "3.6.0"
+            dtk_version: "27.04"
+            torch_version: "2.13.0"
+            py_version: "3.12"
     env:
       TRITON_VERSION: ${{ matrix.triton_version }}
       TORCH_VERSION: ${{ matrix.torch_version }}
@@ -63,8 +69,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          # 仅手动触发且填写了 commit 时才覆盖; push 一律构建最新提交
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.commit || github.sha }}
           persist-credentials: false
 
       - name: 配置内网 pip 源
@@ -108,7 +112,6 @@ jobs:
             -f dist/*manylinux*.whl
 
       - name: CIUpload NIGHTLY
-        if: github.event_name == 'push'
         shell: bash
         env:
           GITHUB_TOKEN: ${{ github.token }}

@@ -12,8 +12,7 @@ HCU CI 已从 GitLab (`.gitlab-ci.yml`) 迁移到 GitHub Actions，结构与
   wheel，`test` 在 `hygon-bw1100-1card` 池安装该 wheel 并运行 HCU 回归，
   `report` 把 JUnit XML 发布到 PR。
 - `release-pypi.yml`：push 到 `release/**` 或 `staging` 时，按矩阵编译 wheel
-  并执行 `CIUpload REPAIR` / `CIUpload NIGHTLY`；手动 `workflow_dispatch`
-  只构建并归档 artifact，不上传 nightly。
+  并执行 `CIUpload REPAIR` / `CIUpload NIGHTLY`。
 
 ## 配置
 
