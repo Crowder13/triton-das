@@ -133,7 +133,7 @@ jobs:
     name: test (dtk${{ matrix.dtk_version }}, torch${{ matrix.torch_version }})
     needs: build
     # 测试套件均为单卡用例；test_hcutuner 的 4 进程用例显式共用同一张卡，
-    # 与原 GitLab CI 的 CIsmi need 1 一致，无需多卡池
+    # 无需多卡池
     runs-on: hygon-bw1100-1card
     timeout-minutes: 120
     strategy:
@@ -190,7 +190,7 @@ jobs:
             -i https://mirrors.cloud.tencent.com/pypi/simple/ \
             --trusted-host mirrors.cloud.tencent.com
           pip install --no-cache-dir torch==${TORCH_VERSION} \
-            numpy==2.1.0 cismi patchelf==0.17.2.4 \
+            numpy==2.1.0 patchelf==0.17.2.4 \
             "amdsmi==1.0.0+630c16a6.dirty"
 
       - name: 运行 HCU 回归与测试
