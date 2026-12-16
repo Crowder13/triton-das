@@ -19,7 +19,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: pr-test-hcu-${{ github.event.pull_request.number }}
+  # 只有 ready hcu 标签事件和 synchronize 共享并发组并互相取消；
+  # 其他标签、opened、reopened 使用独立组，不能取消正在进行的 HCU 测试
+  group: "pr-test-hcu-${{ github.event.pull_request.number }}-${{ ((github.event.action == 'labeled' && github.event.label.name != 'ready hcu') || github.event.action == 'opened' || github.event.action == 'reopened') && github.run_id || 'checks' }}"
   cancel-in-progress: true
 
 env:
