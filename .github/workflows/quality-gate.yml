@@ -4,7 +4,8 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     branches:
-      - release/3.6.x
+      - "release/**"
+      - staging
 
 permissions:
   contents: read

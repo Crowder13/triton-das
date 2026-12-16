@@ -52,15 +52,16 @@ source /opt/dtk/env.sh
 bash scripts/hcu/build_hcu_wheel.sh
 ```
 
-内网/CI 构建（确保 LLVM 预编译包存在，默认做 manylinux 修复）：
+GitHub Actions CI 中直接使用预编译 LLVM（由 setup.py 从内网文件服务下载），
+默认做 manylinux 修复：
 
 ```bash
-bash scripts/hcu/build_hcu_wheel.sh \
-  --llvm-repo "http://gitlab-ci-token:${CI_JOB_TOKEN}@${HCU_LLVM_TRITON_GIT_URL}" \
-  --file-server-ip "${FILE_SERVER_IP}" \
-  --file-server-user "${FILE_SERVER_USER}" \
-  --file-server-pwd "${FILE_SERVER_PWD}"
+source /opt/dtk/env.sh
+bash scripts/hcu/build_hcu_wheel.sh
 ```
+
+若预编译包缺失、需要在 CI 中回退到源码编译，再显式传入 `--llvm-repo` 与
+文件服务器参数（见上方选项）。
 
 仅本地调试、跳过 manylinux 修复：
 
