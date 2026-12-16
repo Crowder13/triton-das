@@ -134,7 +134,8 @@ jobs:
   test:
     name: test (dtk${{ matrix.dtk_version }}, torch${{ matrix.torch_version }})
     needs: build
-    # 单卡池; 依赖第 2 张卡的用例会 skip
+    # 测试套件均为单卡用例；test_hcutuner 的 4 进程用例显式共用同一张卡，
+    # 与原 GitLab CI 的 CIsmi need 1 一致，无需多卡池
     runs-on: hygon-bw1100-1card
     timeout-minutes: 120
     strategy:
