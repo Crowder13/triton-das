@@ -101,6 +101,19 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: 校验 PR head 与事件一致
+        shell: bash
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          actual_head="$(git rev-parse HEAD)"
+          if [[ "${actual_head}" != "${EXPECTED_HEAD}" ]]; then
+            echo "PR head changed after event: expected ${EXPECTED_HEAD}, got ${actual_head}" >&2
+            exit 1
+          fi
+          echo "PR head ${actual_head} matches event"
+
       - name: 合入最新目标分支
         shell: bash
         env:
@@ -146,6 +159,19 @@ jobs:
           ref: refs/pull/${{ github.event.pull_request.number }}/head
           fetch-depth: 0
           persist-credentials: false
+
+      - name: 校验 PR head 与事件一致
+        shell: bash
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          actual_head="$(git rev-parse HEAD)"
+          if [[ "${actual_head}" != "${EXPECTED_HEAD}" ]]; then
+            echo "PR head changed after event: expected ${EXPECTED_HEAD}, got ${actual_head}" >&2
+            exit 1
+          fi
+          echo "PR head ${actual_head} matches event"
 
       - name: 合入最新目标分支
         shell: bash
