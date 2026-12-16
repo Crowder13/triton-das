@@ -1,11 +1,10 @@
-name: Quality Gate (HCU)
+name: Quality Gate
 
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     branches:
-      - "release/**"
-      - staging
+      - release/3.6.x
 
 permissions:
   contents: read
