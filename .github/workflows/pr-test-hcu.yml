@@ -27,12 +27,34 @@ env:
   RESOURCE_SERVER_URL: ${{ vars.RESOURCE_SERVER_URL }}
 
 jobs:
+  revoke:
+    name: revoke ready hcu
+    # 新提交 push 后自动撤销 ready hcu，要求维护者复审最新 commit 后重新打标签
+    if: github.event.action == 'synchronize'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: 移除 ready hcu 标签
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          labels="$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels" --jq '.[].name')"
+          if grep -qxF 'ready hcu' <<<"${labels}"; then
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels/ready%20hcu"
+            echo "Removed 'ready hcu' label; new commits require a new label."
+          else
+            echo "'ready hcu' label is not present; nothing to remove."
+          fi
+
   build:
     name: build (dtk${{ matrix.dtk_version }}, torch${{ matrix.torch_version }})
-    # 只有打了 ready hcu 标签的 PR 才跑; 打其它标签或未加标签时不触发
-    if: >-
-      contains(github.event.pull_request.labels.*.name, 'ready hcu') &&
-      (github.event.action != 'labeled' || github.event.label.name == 'ready hcu')
+    # 只有本次事件是新打上 ready hcu 标签时才跑；synchronize 等事件不会执行 PR 代码
+    if: github.event.action == 'labeled' && github.event.label.name == 'ready hcu'
     # 编译不占卡, 使用 hygon-build 池
     runs-on: hygon-build
     timeout-minutes: 180

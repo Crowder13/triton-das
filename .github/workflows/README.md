@@ -46,3 +46,6 @@ gh pr edit <PR 号> --repo HYGON-AI/triton-das --add-label "ready hcu"
 ```
 
 未打该标签的推送不会触发 HCU PR 测试。
+
+PR 推送新提交触发 `synchronize` 时，工作流会自动移除 `ready hcu` 标签；
+维护者复审最新 commit 后需要重新打标签，才会再次运行构建与测试。
