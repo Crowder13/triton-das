@@ -51,8 +51,39 @@ jobs:
             echo "'ready hcu' label is not present; nothing to remove."
           fi
 
+  config:
+    name: read pr-test config
+    # 与 build/test 一样只在打标签事件运行
+    if: github.event.action == 'labeled' && github.event.label.name == 'ready hcu'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      image: ${{ steps.read.outputs.image }}
+    steps:
+      - name: 检出目标分支配置
+        uses: actions/checkout@v4
+        with:
+          # 从 PR 的目标分支读取镜像配置，不能使用 PR head 中的配置
+          ref: ${{ github.event.pull_request.base.ref }}
+          sparse-checkout: .github/ci
+          persist-credentials: false
+
+      - name: 读取 DTK 镜像
+        id: read
+        shell: bash
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          source .github/ci/pr-test-hcu.env
+          [[ -n "${DTK_IMAGE:-}" ]] || {
+            echo "DTK_IMAGE is not set in .github/ci/pr-test-hcu.env" >&2
+            exit 1
+          }
+          echo "image=${DTK_IMAGE}" >> "$GITHUB_OUTPUT"
+
   build:
     name: build
+    needs: config
     # 只有本次事件是新打上 ready hcu 标签时才跑；synchronize 等事件不会执行 PR 代码
     if: github.event.action == 'labeled' && github.event.label.name == 'ready hcu'
     # 编译不占卡, 使用 hygon-build 池
@@ -60,7 +91,7 @@ jobs:
     timeout-minutes: 180
     container:
       # DTK 基础镜像, 自带 /opt/dtk; 设备与共享内存由 ARC job 模板注入
-      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:26.10-rockylinux8.6-py3.12
+      image: ${{ vars.HARBOR_SITE }}/${{ needs.config.outputs.image }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -99,14 +130,14 @@ jobs:
 
   test:
     name: test
-    needs: build
+    needs: [config, build]
     # 测试套件均为单卡用例；test_hcutuner 的 4 进程用例显式共用同一张卡，
     # 无需多卡池
     runs-on: hygon-bw1100-1card
     timeout-minutes: 120
     container:
       # DTK 基础镜像, 自带 /opt/dtk; 设备由 ARC job 模板注入
-      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:26.10-rockylinux8.6-py3.12
+      image: ${{ vars.HARBOR_SITE }}/${{ needs.config.outputs.image }}
     steps:
       - name: Checkout 测试用例
         uses: actions/checkout@v4
