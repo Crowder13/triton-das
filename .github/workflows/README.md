@@ -5,13 +5,13 @@ HCU CI 已从 GitLab (`.gitlab-ci.yml`) 迁移到 GitHub Actions，结构与
 
 ## 工作流
 
-- `quality-gate.yml`：PR 增量质量门禁，适用于目标分支 `release/**` 和
+- `quality-gate-hcu.yml`：PR 增量质量门禁，适用于目标分支 `release/**` 和
   `staging`。
-- `pr-test.yml`：PR 测试，适用于目标分支 `release/**` 和 `staging`。维护者给
+- `pr-test-hcu.yml`：PR 测试，适用于目标分支 `release/**` 和 `staging`。维护者给
   PR 打上 `ready hcu` 标签后触发：`build` 在 `hygon-build` 池编译 manylinux
   wheel，`test` 在 `hygon-bw1100-1card` 池安装该 wheel 并运行 HCU 回归，
   `report` 把 JUnit XML 发布到 PR。
-- `release-pypi.yml`：push 到 `release/**` 或 `staging` 时，按矩阵编译 wheel
+- `release-pypi-hcu.yml`：push 到 `release/**` 或 `staging` 时，按矩阵编译 wheel
   并执行 `CIUpload REPAIR` / `CIUpload NIGHTLY`。
 
 上游 Triton 官方 CI（`ci.yml`、`wheels.yml`、`documentation.yml`、
@@ -33,7 +33,7 @@ HCU CI 已从 GitLab (`.gitlab-ci.yml`) 迁移到 GitHub Actions，结构与
 `FILE_SERVER_USER`、`FILE_SERVER_PWD`、`devpi_nightly_password`、
 `GITHUB_MIRROR_TOKEN`、`GITHUB_MIRROR_REPO` 不再需要。
 
-`pr-test.yml` 使用 `pull_request_target` 以便 fork PR 也能触发并读取仓库变量。
+`pr-test-hcu.yml` 使用 `pull_request_target` 以便 fork PR 也能触发并读取仓库变量。
 公开仓库首次启用时，管理员需在 Settings → Actions → rules 中放行该事件，
 否则运行会 `startup_failure`、不产生任何 job。
 

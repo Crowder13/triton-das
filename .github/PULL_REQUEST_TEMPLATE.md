@@ -31,4 +31,4 @@ Complete the following tasks before sending your PR, and replace `[ ]` with
 
 ## HCU CI
 
-- [ ] 已打上 `ready hcu` 标签（`pr-test` 只在标签存在时运行，未打标签的推送不会触发）。
+- [ ] 已打上 `ready hcu` 标签（`pr-test-hcu` 只在标签存在时运行，未打标签的推送不会触发）。

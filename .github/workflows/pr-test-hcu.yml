@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 
-name: pr-test
+name: PR Test (HCU)
 
 on:
   # pull_request_target 在 base 仓库上下文运行, fork PR 才能读取仓库/组织变量
@@ -19,7 +19,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: pr-test-${{ github.event.pull_request.number }}
+  group: pr-test-hcu-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 env:
