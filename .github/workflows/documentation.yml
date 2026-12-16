@@ -1,8 +1,7 @@
 name: Documentation
 on:
+  # 上游 Triton 官方文档构建默认关闭，仅保留手动触发。
   workflow_dispatch:
-  schedule:
-    - cron: "0 0 * * *"
 
 permissions:
   contents: write
