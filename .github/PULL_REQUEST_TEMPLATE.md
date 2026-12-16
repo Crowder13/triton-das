@@ -28,7 +28,3 @@ Complete the following tasks before sending your PR, and replace `[ ]` with
   - [ ] The `lit` tests I have added follow these [best practices](https://mlir.llvm.org/getting_started/TestingGuide/#filecheck-best-practices),
     including the "tests should be minimal" section. (Usually running Python code
     and using the instructions it generates is not minimal.)
-
-## HCU CI
-
-- [ ] 已打上 `ready hcu` 标签（`pr-test-hcu` 只在标签存在时运行，未打标签的推送不会触发）。
