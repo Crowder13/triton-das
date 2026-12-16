@@ -1,6 +1,6 @@
 name: Integration Tests
 on:
-  # 上游 Triton 官方 CI 默认关闭，仅保留手动触发；HCU CI 见 pr-test.yml。
+  # 上游 Triton 官方 CI 默认关闭，仅保留手动触发；HCU CI 见 pr-test-hcu.yml。
   workflow_dispatch:
 concurrency:
   group: ${{ github.ref }}
