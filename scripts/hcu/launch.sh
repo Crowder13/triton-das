@@ -226,19 +226,38 @@ function build_llvm() {
       popd
       return 0
     fi
+    # Authenticate to internal GitLab with a per-command Authorization header.
+    # LLVM's GenerateVersionFromVCS rejects URLs with embedded passwords, so
+    # never store the credential in the remote URL.
+    local gitlab_repo_regex='^http://([^/@]+@)?42\.228\.13\.241:10068/'
+    local gitlab_git=(git)
+    if [[ -n "${GITLAB_TOKEN:-}" && "${repo}" =~ ${gitlab_repo_regex} ]]; then
+      local credential="oauth2:${GITLAB_TOKEN}"
+      local auth_header
+      auth_header="$(base64 -w0 <(head -c -1 <<< "${credential}"))"
+      gitlab_git=(env "GIT_CONFIG_COUNT=1"
+        "GIT_CONFIG_KEY_0=http.http://42.228.13.241:10068/.extraHeader"
+        "GIT_CONFIG_VALUE_0=Authorization: Basic ${auth_header}"
+        GIT_TERMINAL_PROMPT=0
+        git)
+    fi
     # git repo already exist
     if [ -d "llvm-project" ] && [ -d "llvm-project/.git" ]; then
       cd llvm-project
-      git fetch
+      # A trusted prefetch step may have already fetched the pinned commit
+      # without handing GITLAB_TOKEN to the PR build.
+      if ! git cat-file -e "${hash}^{commit}" 2>/dev/null; then
+        "${gitlab_git[@]}" fetch
+      fi
     # git repo not exist, reclone
     else
       rm -rf llvm-project
-      git clone "${repo}" llvm-project
+      "${gitlab_git[@]}" clone "${repo}" llvm-project
       cd llvm-project
     fi
     # LLVM's GenerateVersionFromVCS refuses a remote URL with an embedded
-    # password and stops the build at VCSRevision.h. Drop userinfo after
-    # clone/fetch; GIT_ASKPASS still authenticates later fetches.
+    # password and stops the build at VCSRevision.h. Drop any userinfo after
+    # clone/fetch; authentication uses a transient header without storing it.
     public_repo="$(printf '%s' "${repo}" | sed -E 's#^(https?://)[^/@]+:[^/@]+@#\1#')"
     git remote set-url origin "${public_repo}"
     git reset ${hash} --hard

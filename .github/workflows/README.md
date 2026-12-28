@@ -9,8 +9,9 @@ HCU CI 已从 GitLab (`.gitlab-ci.yml`) 迁移到 GitHub Actions，结构与
   `staging`。
 - `pr-test-hcu.yml`：PR 测试，适用于目标分支 `release/**` 和 `staging`。维护者给
   PR 打上 `ready hcu` 标签后触发：`build` 在 `hygon-build` 池编译 manylinux
-  wheel，`test` 在 `hygon-bw1100-1card` 池安装该 wheel 并运行 HCU 回归和
-  `test_fast_jit`，`report` 把 JUnit XML 发布到 PR。
+  wheel（缺少预编译 LLVM 时，先由不执行 PR 代码的可信步骤用 `GITLAB_TOKEN`
+  预取源码，token 不传入 PR 的 wheel 构建步骤），`test` 在 `hygon-bw1100-1card`
+  池安装该 wheel 并运行 HCU 回归和 `test_fast_jit`，`report` 把 JUnit XML 发布到 PR。
 - `release-pypi-hcu.yml`：push 到 `release/**` 或 `staging` 时，按矩阵编译 wheel
   并执行 `CIUpload REPAIR` / `CIUpload NIGHTLY`。
 
@@ -28,6 +29,7 @@ HCU CI 已从 GitLab (`.gitlab-ci.yml`) 迁移到 GitHub Actions，结构与
 | `HARBOR_SITE` | variable | 镜像仓库地址前缀 |
 | `RESOURCE_SERVER_URL` | variable | AICC 安装脚本下载地址 |
 | `PYPI_PASSWORD` | secret | `CIUpload NIGHTLY` 上传密码 |
+| `GITLAB_TOKEN` | secret | 内网 GitLab 共享令牌，仅在发布编译步骤或 PR 测试的可信预取步骤使用，不传递给 PR 代码 |
 
 旧 GitLab CI 专用的 `HCU_LLVM_TRITON_GIT_URL`、`FILE_SERVER_IP`、
 `FILE_SERVER_USER`、`FILE_SERVER_PWD`、`devpi_nightly_password`

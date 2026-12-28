@@ -79,6 +79,8 @@ jobs:
 
       - name: 编译 manylinux wheel
         shell: bash
+        env:
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
         run: |
           # shellcheck disable=SC1091
           source /opt/dtk/env.sh

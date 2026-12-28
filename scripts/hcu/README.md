@@ -31,6 +31,8 @@ bash scripts/hcu/build_hcu_wheel.sh
 ```
 The wheel is manylinux-repaired by default; pass `--no-manylinux` to skip it. See `bash scripts/hcu/build_hcu_wheel.sh --help` for all options.
 
+When the file server does not have a prebuilt LLVM package, the script builds LLVM from the internal GitLab repository. Set `GITLAB_TOKEN` to the shared token to authenticate that clone/fetch; the script passes it to Git only as a transient per-command HTTP Basic header and does not store it in the git remote URL. CI only exposes this token to trusted steps, not to PR-controlled build code.
+
 # Regression
 
 If you want to update llvm package, please modify llvm_hash in cmake/llvm-info.json to a new git commit hash.
