@@ -90,6 +90,9 @@ class HIPOptions:
     fpsan_homomorphic_casts: bool = False
     # 3.6 defaults this off. parse_options still applies OPTIMIZE_EPILOGUE.
     optimize_epilogue: bool = False
+    # Opt back into 3.9's general runtime unrolling in the embedded LLVM.
+    # When false, use the target's default policy.
+    enable_runtime_unroll: bool = False
     # Prime translations for eligible large dense GEMM operands.
     utc_warmup: bool = False
     # 0: mfma
@@ -1010,7 +1013,9 @@ class HIPBackend(BaseBackend):
             default_libdir = Path(__file__).parent / 'lib'
             llvm.link_extern_libs(llvm_mod, [str(default_libdir / "libnvshmem_device.bc")])
 
-        llvm.optimize_module(llvm_mod, llvm.OPTIMIZE_O3, options.arch, '', [], options.enable_fp_fusion)
+        opt_flags = ["hcu-enable-runtime-unroll"] if options.enable_runtime_unroll else []
+        llvm.optimize_module(llvm_mod, llvm.OPTIMIZE_O3, options.arch, '', opt_flags,
+                             options.enable_fp_fusion)
 
         # Architectures with architected SGPRs store the workgroup id in ttmp9 (X) and ttmp7 (Y[15:0], Z[31:16]).
         # These attributes are used to determine if Z should be masked out when loading Y. They are inferred during

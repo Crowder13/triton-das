@@ -182,6 +182,28 @@ def _compile_empty_hip_kernel(arch, warp_size):
     return triton.compile(triton.compiler.ASTSource(empty_kernel, {}), target=GPUTarget("hip", arch, warp_size))
 
 
+@pytest.mark.skipif(not is_hip_hcu(), reason="Requires HCU code generation")
+def test_hcu_runtime_unroll_opt_in(fresh_triton_cache):
+    import triton.language as tl
+    from triton.backends.compiler import GPUTarget
+
+    @triton.jit
+    def kernel(out, n):
+        for i in range(n):
+            tl.store(out + i, i)
+
+    target = GPUTarget("hip", "gfx938", 64)
+    src = triton.compiler.ASTSource(kernel, {"out": "*i32", "n": "i32"})
+    default = triton.compile(src, target=target)
+    enabled = triton.compile(src, target=target, options={"enable_runtime_unroll": True})
+    disabled = triton.compile(src, target=target, options={"enable_runtime_unroll": False})
+
+    assert default.hash != enabled.hash
+    assert "%xtraiter" not in default.asm["llir"]
+    assert "%xtraiter" in enabled.asm["llir"]
+    assert "%xtraiter" not in disabled.asm["llir"]
+
+
 def _amd_scheduler_kernel():
     arithmetic = []
     stores = []
