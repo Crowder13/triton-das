@@ -12,6 +12,7 @@
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "third_party/amd/include/Dialect/TritonAMDGPU/IR/Dialect.h"
 #include "third_party/amd/lib/TritonAMDGPUToLLVM/TargetInfo.h"
+#include "llvm/IR/InlineAsm.h"
 #include "triton/Conversion/TritonGPUToLLVM/Passes.h"
 #include "triton/Conversion/TritonGPUToLLVM/TypeConverter.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
@@ -328,13 +329,59 @@ static LogicalResult reclaimWaspCaptureStorage(ModuleOp mod) {
 // lowerWarpSpecialize
 //===----------------------------------------------------------------------===//
 
-// Assign hardware barriers to each warp group and rewrite warp group barriers
-// into `ebarrier` instructions. There is a maximum number of barriers.
-static LogicalResult rewriteWarpGroupBarriers(LLVM::LLVMFuncOp func,
-                                              ArrayRef<WarpSpecializeOp> wsOps,
-                                              unsigned defaultNumWarps,
-                                              unsigned mmaNumWarps,
-                                              bool disableEbarrier) {
+struct PartitionBarrierGroup {
+  unsigned ebarrierId;
+  unsigned numWarps;
+  SmallVector<Operation *> barriers;
+};
+
+// EB and AB use the same rendezvous groups for explicit partitions.
+// Reuse one group per partition index across multiple WarpSpecializeOps (which
+// share identical partitionNumWarps). In both modes, only rewrite
+// compiler-inserted partition barriers (`hcu.partition_barrier` from membar or
+// LLVM lowering, plus `hcu.consumer_pingpong`), leaving user-authored barriers
+// (`hcu.s_barrier`, `gl.thread_barrier`, `tl.debug_barrier`) untouched.
+static SmallVector<PartitionBarrierGroup>
+collectPartitionBarriers(ArrayRef<WarpSpecializeOp> wsOps,
+                         unsigned mmaNumWarps) {
+  WarpSpecializeOp firstWs = wsOps.front();
+  auto firstWarps = firstWs.getPartitionNumWarps();
+  SmallVector<PartitionBarrierGroup> perPartition;
+  perPartition.reserve(firstWarps.size());
+  for (auto [idx, numWarps] : llvm::enumerate(firstWarps)) {
+    perPartition.push_back(PartitionBarrierGroup{
+        static_cast<unsigned>(idx) + kNumReservedBarriers,
+        static_cast<unsigned>(numWarps),
+        {}});
+  }
+  PartitionBarrierGroup pingpong{kConsumerPingpongBarrierIdx, mmaNumWarps, {}};
+  for (WarpSpecializeOp ws : wsOps) {
+    for (auto [idx, partition] : llvm::enumerate(ws.getPartitionRegions())) {
+      partition->walk([&](Operation *op) {
+        if (!isWarpGroupBarrierOp(op))
+          return;
+        if (op->hasAttr(triton::HCU::kConsumerPingpongBarrierAttrName)) {
+          pingpong.barriers.push_back(op);
+          return;
+        }
+        if (!op->hasAttr(triton::HCU::kPartitionBarrierAttrName))
+          return;
+        perPartition[idx].barriers.push_back(op);
+      });
+    }
+  }
+  SmallVector<PartitionBarrierGroup> groups;
+  for (auto &group : perPartition)
+    if (!group.barriers.empty())
+      groups.push_back(std::move(group));
+  if (!pingpong.barriers.empty())
+    groups.push_back(std::move(pingpong));
+  return groups;
+}
+
+static LogicalResult rewriteWarpGroupBarriers(
+    LLVM::LLVMFuncOp func, ArrayRef<PartitionBarrierGroup> partitionBarriers,
+    unsigned defaultNumWarps, bool disableEbarrier) {
   if (disableEbarrier)
     return success();
   func.walk<mlir::WalkOrder::PreOrder>([&](Operation *op) {
@@ -351,28 +398,185 @@ static LogicalResult rewriteWarpGroupBarriers(LLVM::LLVMFuncOp func,
     return WalkResult::advance();
   });
 
-  // Each partition executes simultaneously, so each will get a different
-  // barrier ID, but note this means there is a maximum of 16 barriers.
-  for (WarpSpecializeOp op : wsOps) {
-    for (auto [idx, partition] : llvm::enumerate(op.getPartitionRegions())) {
-      unsigned barIdx = idx + kNumReservedBarriers;
-      if (barIdx >= kNumBarriers) {
-        return func.emitError("cannot support more than ")
-               << (kNumBarriers - kNumReservedBarriers)
-               << " warp group partitions";
-      }
-      unsigned warpGroupSize = op.getPartitionNumWarps()[idx];
-      partition->walk([&](Operation *bar) {
-        if (!isWarpGroupBarrierOp(bar))
-          return;
-        if (bar->hasAttr(triton::HCU::kConsumerPingpongBarrierAttrName)) {
-          rewriteBarrierOp(bar, kConsumerPingpongBarrierIdx, mmaNumWarps,
-                           disableEbarrier);
-          return;
-        }
-        rewriteBarrierOp(bar, barIdx, warpGroupSize, disableEbarrier);
-      });
+  for (const auto &group : partitionBarriers) {
+    if (group.ebarrierId >= kNumBarriers) {
+      return func.emitError("cannot support more than ")
+             << (kNumBarriers - kNumReservedBarriers)
+             << " warp group partitions";
     }
+    for (Operation *barrier : group.barriers)
+      rewriteBarrierOp(barrier, group.ebarrierId, group.numWarps,
+                       disableEbarrier);
+  }
+  return success();
+}
+
+// The Abarrier spec requires initialization before use and a constant
+// initialization ID. Collect occupied IDs from ROCDL, LLVM intrinsics, and
+// inline assembly initializers, including those inside WASP partitions.
+static FailureOr<llvm::BitVector>
+collectUserAbarriers(LLVM::LLVMFuncOp func) {
+  llvm::BitVector used(16);
+  auto reserve = [&](Operation *op, Value id) {
+    APInt constant;
+    if (!id || !matchPattern(id, m_ConstantInt(&constant)) ||
+        constant.isNegative() || constant.getActiveBits() > 4) {
+      op->emitError("Abarrier initialization requires a constant ID in [0, 16)");
+      return WalkResult::interrupt();
+    }
+    used.set(constant.getZExtValue());
+    return WalkResult::advance();
+  };
+
+  WalkResult result = func.walk([&](Operation *op) -> WalkResult {
+    if (auto init = dyn_cast<ROCDL::HCUAbarrierInitOp>(op))
+      return reserve(op, init.getBarId());
+    if (auto intrinsic = dyn_cast<LLVM::CallIntrinsicOp>(op))
+      if (intrinsic.getIntrin() == "llvm.hcu.s.abarrier.init")
+        return reserve(op, op->getNumOperands() > 0 ? op->getOperand(0) : Value());
+
+    auto assembly = dyn_cast<LLVM::InlineAsmOp>(op);
+    if (!assembly || !assembly.getAsmString().contains("s_abarrier_init"))
+      return WalkResult::advance();
+
+    auto constraints =
+        llvm::InlineAsm::ParseConstraints(assembly.getConstraints());
+    SmallVector<StringRef> lines;
+    assembly.getAsmString().split(lines, '\n');
+    for (StringRef line : lines) {
+      line = line.split(';').first.split("//").first.trim();
+      size_t init = line.find("s_abarrier_init");
+      if (init == StringRef::npos)
+        continue;
+      auto isSpace = [](char c) { return c == ' ' || c == '\t'; };
+      if (init > 0 && !isSpace(line[init - 1]))
+        continue;
+      StringRef rest = line.drop_front(init + 15);
+      if (!rest.empty() && !isSpace(rest.front()))
+        continue;
+      StringRef idText = rest.trim().split(',').first.trim();
+      unsigned id;
+      if (!idText.getAsInteger(0, id) && id < 16) {
+        used.set(id);
+        continue;
+      }
+
+      // $N / ${N} numbers the constraints. Only constraints with arguments
+      // contribute operands to the LLVM inline asm op.
+      Value input;
+      if (idText.consume_front("$")) {
+        if (idText.starts_with("{") && idText.ends_with("}"))
+          idText = idText.drop_front().drop_back();
+        if (!idText.getAsInteger(10, id) && id < constraints.size() &&
+            constraints[id].Type == llvm::InlineAsm::isInput) {
+          unsigned index = llvm::count_if(
+              ArrayRef(constraints).take_front(id),
+              [](const auto &constraint) { return constraint.hasArg(); });
+          if (index < op->getNumOperands())
+            input = op->getOperand(index);
+        }
+      }
+      if (reserve(op, input).wasInterrupted())
+        return WalkResult::interrupt();
+    }
+    return WalkResult::advance();
+  });
+  if (result.wasInterrupted())
+    return failure();
+  return used;
+}
+
+// Every participant arrives once and waits on the phase returned by *that*
+// arrival. This remains correct across loops and different CFG paths without
+// a per-static-site phase counter. Existing memory completion waits stay in place.
+// Wave priority remains under kernel control throughout the rendezvous.
+static void rewriteWithAbarrier(Operation *op, unsigned id) {
+  TritonLLVMIRRewriter b(op->getLoc(), op);
+  Value barrier = b.i32_val(id);
+  Value phase = ROCDL::HCUAbarrierArriveOp::create(b, b.getLoc(), barrier, 1).getResult();
+  // Let the backend expand the wait after code sinking. An early polling
+  // loop can sink MMACs past the wait and extend operand live ranges.
+  ROCDL::HCUAbarrierTryWaitOp::create(b, b.getLoc(), barrier, phase);
+  op->erase();
+}
+
+// Allocate, initialize and invalidate the ABs added by partition lowering.
+static LogicalResult initDeinitAbarriers(
+    LLVM::LLVMFuncOp func, Block *entry, Value wid, unsigned firstPartitionStart,
+    ArrayRef<LLVM::ReturnOp> partition0Returns,
+    ArrayRef<PartitionBarrierGroup> groups) {
+  auto used = collectUserAbarriers(func);
+  if (failed(used))
+    return failure();
+  // Fall back cleanly if not all groups fit: never mix CTA and
+  // partition-local synchronization for the same kernel.
+  if (groups.size() > used->size() - used->count()) {
+    for (const auto &group : groups)
+      for (Operation *barrier : group.barriers)
+        barrier->removeAttr(triton::HCU::kPartitionBarrierAttrName);
+    return success();
+  }
+
+  SmallVector<unsigned> abarrierIds;
+  for (size_t i = 0; i < groups.size(); ++i) {
+    int id = used->find_first_unset();
+    used->set(id);
+    abarrierIds.push_back(id);
+  }
+  for (auto [group, id] : llvm::zip(groups, abarrierIds))
+    for (Operation *barrier : group.barriers)
+      rewriteWithAbarrier(barrier, id);
+
+  TritonLLVMIRRewriter b(wid.getLoc(), wid.getContext());
+  // Initialize on the same elected wave as the user preamble. Keep any leading
+  // HCUSetVgprSizeOp in `entry` so partition 0 retains a unique WDRA dispatch
+  // target containing its register-setting op. The existing partition-entry CTA
+  // barrier publishes these initializations.
+  auto splitIt = entry->begin();
+  for (Operation &op : *entry) {
+    if (isa<ROCDL::HCUSetVgprSizeOp>(op)) {
+      splitIt = std::next(op.getIterator());
+      break;
+    }
+  }
+  Block *after = entry->splitBlock(splitIt);
+  Block *initialize = b.createBlock(after);
+  b.setInsertionPointToEnd(entry);
+  LLVM::CondBrOp::create(b, b.getLoc(),
+                         b.icmp_eq(wid, b.i32_val(firstPartitionStart)),
+                         initialize, after);
+  b.setInsertionPointToEnd(initialize);
+  for (auto [group, id] : llvm::zip(groups, abarrierIds))
+    ROCDL::HCUAbarrierInitOp::create(b, b.getLoc(), id, group.numWarps);
+  LLVM::BrOp::create(b, b.getLoc(), after);
+
+  // Every return already has the kReturnBarrierIdx CTA join before it.
+  // Only partition 0 contains the elected wave `firstPartitionStart`; keep other
+  // partitions' epilogues and returns independent to preserve WDRA branch
+  // isolation and avoid extending `wid` live ranges into MMA partitions.
+  if (!partition0Returns.empty()) {
+    auto insertPt =
+        std::next(partition0Returns.back()->getBlock()->getIterator());
+    Block *finish = b.createBlock(&func.getBody(), insertPt);
+    Block *invalidate =
+        b.createBlock(&func.getBody(), std::next(finish->getIterator()));
+    Block *done =
+        b.createBlock(&func.getBody(), std::next(invalidate->getIterator()));
+    for (LLVM::ReturnOp ret : partition0Returns) {
+      b.setInsertionPoint(ret);
+      LLVM::BrOp::create(b, b.getLoc(), finish);
+      ret.erase();
+    }
+    b.setInsertionPointToEnd(finish);
+    LLVM::CondBrOp::create(b, b.getLoc(),
+                           b.icmp_eq(wid, b.i32_val(firstPartitionStart)),
+                           invalidate, done);
+    b.setInsertionPointToEnd(invalidate);
+    for (unsigned id : abarrierIds)
+      ROCDL::HCUAbarrierInvOp::create(b, b.getLoc(), id);
+    LLVM::BrOp::create(b, b.getLoc(), done);
+    b.setInsertionPointToEnd(done);
+    LLVM::ReturnOp::create(b, b.getLoc(), ValueRange{});
   }
 
   return success();
@@ -593,10 +797,10 @@ static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
       return func.emitError("WASP quotas exceed SIMD capacity or violate alignment");
   }
 
-  // Replace the s_barrier in each partition with ebarrier.
-  if (failed(rewriteWarpGroupBarriers(func, wsOps, defaultNumWarps,
-                                     topology->getTotalConsumerWarps(),
-                                         disableEbarrier)))
+  auto partitionBarriers =
+      collectPartitionBarriers(wsOps, topology->getTotalConsumerWarps());
+  if (failed(rewriteWarpGroupBarriers(func, partitionBarriers, defaultNumWarps,
+                                      disableEbarrier)))
     return failure();
   // Kernel parameters are available to every partition through the ABI.
   // Remove their explicit captures here, immediately before flattening the
@@ -807,15 +1011,23 @@ static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
     }
   };
 
+  SmallVector<LLVM::ReturnOp> partition0Returns;
   for (unsigned index = 0; index < numPartitions; ++index) {
     if (Block *block = vgprSettingBlocks[index]) {
       block->getParent()->getBlocks().remove(block);
       funcBlocks.insert(funcBlocks.end(), block);
     }
     for (auto ws : wsOps) {
+      if (index >= ws.getPartitionRegions().size())
+        continue;
       auto region = ws.getPartitionRegions()[index];
       if (topology->isMmaPartition(index))
         tagMmaPartitionBlocks(region, index);
+      if (index == 0) {
+        region->walk([&](LLVM::ReturnOp ret) {
+          partition0Returns.push_back(ret);
+        });
+      }
       funcBlocks.splice(funcBlocks.end(), region->getBlocks());
     }
   }
@@ -823,6 +1035,11 @@ static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
   for (auto ws : wsOps) {
     ws.erase();
   }
+
+  if (disableEbarrier && !partitionBarriers.empty() &&
+      failed(initDeinitAbarriers(func, entry, wid, firstPartitionStart,
+                                 partition0Returns, partitionBarriers)))
+    return failure();
 
   return success();
 }

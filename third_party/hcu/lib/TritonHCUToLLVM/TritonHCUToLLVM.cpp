@@ -198,25 +198,101 @@ public:
   }
 };
 
-// A publication barrier whose LDS drain was already proven redundant by the
-// BufferLds scheduler must lower to a bare execution barrier. The default
-// ttg.barrier conversion emits a local memory fence, which the AMDGPU memory
-// legalizer turns into `s_waitcnt lgkmcnt(0)`; keeping that here would serialize
-// every ring generation. DeferredPublicationConversion only claims the barrier
-// when ScheduleBufferToLds marked it, so unproved publications stay conservative.
-struct DeferredPublicationConversion
-    : ConvertOpToLLVMPattern<triton::gpu::BarrierOp> {
-  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+//===----------------------------------------------------------------------===//
+// WASP partition barrier classification and HCU barrier conversion overrides
+//===----------------------------------------------------------------------===//
+// Distinguish user-authored barriers from compiler-inserted barriers inside
+// WASP partitions across ConvertTritonHCUToLLVM:
+//   1. markUserWaspBarriers(): before membar and LLVM lowering run, mark
+//      pre-existing user barriers (gpu.barrier / ttg.barrier all /
+//      rocdl.barrier / unmarked rocdl.s.barrier) with temporary
+//      `hcu.user_barrier`.
+//   2. populateHCUBarrierConversionPatterns():
+//      - Lower deferred-publication `ttg.barrier` (kDropPublicationLgkmcnt) to
+//        bare `rocdl.s.barrier` without local memory fences.
+//      - Preserve `hcu.user_barrier` across `ttg.barrier -> fences +
+//        rocdl.s.barrier` and `gpu.barrier -> rocdl.barrier` so user-authored
+//        gl.thread_barrier() / tl.debug_barrier() ops stay distinct from
+//        compiler-inserted barriers.
+//   3. tagHCUCompilerWaspPartitionBarriers(): after applyPartialConversion,
+//      strip `hcu.user_barrier` and tag all remaining (compiler-inserted)
+//      barriers inside WASP partitions with `hcu.partition_barrier`.
+
+constexpr llvm::StringLiteral kUserBarrierAttrName = "hcu.user_barrier";
+
+template <typename OpT>
+struct HCUBarrierConversion : ConvertOpToLLVMPattern<OpT> {
+  using ConvertOpToLLVMPattern<OpT>::ConvertOpToLLVMPattern;
 
   LogicalResult
-  matchAndRewrite(triton::gpu::BarrierOp op, OpAdaptor,
+  matchAndRewrite(OpT op, typename OpT::Adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    if (!op->hasAttr(triton::HCU::kDropPublicationLgkmcnt))
-      return failure();
-    rewriter.replaceOpWithNewOp<ROCDL::SBarrierOp>(op);
-    return success();
+    if constexpr (std::is_same_v<OpT, triton::gpu::BarrierOp>) {
+      if (op->hasAttr(triton::HCU::kDropPublicationLgkmcnt)) {
+        rewriter.replaceOpWithNewOp<ROCDL::SBarrierOp>(op);
+        return success();
+      }
+      if (!op->hasAttr(kUserBarrierAttrName))
+        return failure();
+      Location loc = op->getLoc();
+      LLVM::FenceOp::create(rewriter, loc, LLVM::AtomicOrdering::release,
+                            /*syncscope=*/"workgroup");
+      auto bar = ROCDL::SBarrierOp::create(rewriter, loc);
+      bar->setAttr(kUserBarrierAttrName, rewriter.getUnitAttr());
+      LLVM::FenceOp::create(rewriter, loc, LLVM::AtomicOrdering::acquire,
+                            /*syncscope=*/"workgroup");
+      rewriter.eraseOp(op);
+      return success();
+    } else {
+      static_assert(std::is_same_v<OpT, mlir::gpu::BarrierOp>);
+      if (!op->hasAttr(kUserBarrierAttrName))
+        return failure();
+      auto bar = rewriter.replaceOpWithNewOp<ROCDL::BarrierOp>(op);
+      bar->setAttr(kUserBarrierAttrName, rewriter.getUnitAttr());
+      return success();
+    }
   }
 };
+
+static void markUserWaspBarriers(ModuleOp mod, MLIRContext *context) {
+  mod->walk([&](triton::gpu::WarpSpecializePartitionsOp partitions) {
+    partitions->walk([&](Operation *op) {
+      auto ttgBar = dyn_cast<triton::gpu::BarrierOp>(op);
+      if (isa<mlir::gpu::BarrierOp, ROCDL::BarrierOp>(op) ||
+          (ttgBar && ttgBar.getAddrSpace() == triton::gpu::AddrSpace::All) ||
+          (isa<ROCDL::SBarrierOp>(op) &&
+           !op->hasAttr(triton::HCU::kConsumerPingpongBarrierAttrName))) {
+        op->setAttr(kUserBarrierAttrName, UnitAttr::get(context));
+      }
+    });
+  });
+}
+
+static void populateHCUBarrierConversionPatterns(
+    LLVMTypeConverter &typeConverter, RewritePatternSet &patterns,
+    PatternBenefit benefit) {
+  patterns.add<HCUBarrierConversion<triton::gpu::BarrierOp>,
+               HCUBarrierConversion<mlir::gpu::BarrierOp>>(typeConverter,
+                                                           benefit);
+}
+
+static void tagHCUCompilerWaspPartitionBarriers(ModuleOp mod,
+                                                MLIRContext *context) {
+  mod->walk([&](triton::gpu::WarpSpecializePartitionsOp partitions) {
+    partitions->walk([&](Operation *op) {
+      if (!isa<ROCDL::BarrierOp, ROCDL::SBarrierOp>(op))
+        return;
+      if (op->hasAttr(kUserBarrierAttrName)) {
+        op->removeAttr(kUserBarrierAttrName);
+        return;
+      }
+      if (op->hasAttr(triton::HCU::kConsumerPingpongBarrierAttrName))
+        return;
+      op->setAttr(triton::HCU::kPartitionBarrierAttrName,
+                  UnitAttr::get(context));
+    });
+  });
+}
 
 struct ConvertTritonHCUToLLVM
     : public triton::impl::ConvertTritonHCUToLLVMBase<
@@ -311,6 +387,8 @@ struct ConvertTritonHCUToLLVM
                    DictionaryAttr::get(context, extents));
     }
 
+    markUserWaspBarriers(mod, context);
+
     if (targetInfo.requiresAliasInfoForAsyncOps())
       AMD::annotateLocalLoadsSyncedViaAsyncWait(mod);
 
@@ -372,6 +450,8 @@ struct ConvertTritonHCUToLLVM
     // support) is used for MFMA dot ops. AMD's patterns (lower benefit)
     // handle WMMA and FMA fallback.
     int HCUBenefit = AMDBenefit + 1;
+    populateHCUBarrierConversionPatterns(typeConverter, patterns,
+                                         HCUBenefit + 1);
     auto populatePatterns1 = [&](auto populateFunc, int benefit) {
       populateFunc(typeConverter, patterns, axisInfoAnalysis, allocation,
                    benefit);
@@ -415,7 +495,6 @@ struct ConvertTritonHCUToLLVM
                                            AMDBenefit);
     AMD::populateMaskedOpsToLLVMPatterns(patterns, targetInfo);
     AMD::populateBarrierOpToLLVMPatterns(typeConverter, patterns, AMDBenefit);
-    patterns.add<DeferredPublicationConversion>(typeConverter, HCUBenefit + 1);
     AMD::populateTensorPtrOpsToLLVMPatterns(typeConverter, patterns,
                                             AMDBenefit);
     int MLSBenefit = AMDBenefit + 10;
@@ -485,6 +564,8 @@ struct ConvertTritonHCUToLLVM
     if (failed(applyPartialConversion(mod, convTarget, std::move(patterns)))) {
       return signalPassFailure();
     }
+
+    tagHCUCompilerWaspPartitionBarriers(mod, context);
 
     HCU::adjustModeRegister(mod, targetInfo);
     fixUpLoopAnnotation(mod);
