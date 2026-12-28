@@ -37,6 +37,8 @@ jobs:
     timeout-minutes: 5
     permissions:
       issues: write
+      # PR 标签通过 issues API 删除，GITHUB_TOKEN 还必须具备 PR 写权限。
+      pull-requests: write
     steps:
       - name: 移除 ready hcu 标签
         shell: bash
