@@ -102,8 +102,13 @@ def _assert_partial_wait(asm, pending_dwords):
         read = re.search(r"^\s*ds_read\w*\s", asm[wait.end():], re.MULTILINE)
         assert read, "Missing LDS read after the MLS wait"
         after = asm[wait.end():wait.end() + read.start()]
-        assert re.search(r"^\s*s_barrier\s*$", after, re.MULTILINE), after
-        counts = [int(n) for n in re.findall(r"\bvmcnt\((\d+)\)", after)]
+        # The partial wait is required before the barrier.  Subsequent
+        # vmcnt waits belong to ordinary buffer loads issued after the
+        # barrier and may legitimately drain to smaller values or zero.
+        barrier = re.search(r"^\s*s_barrier\s*$", after, re.MULTILINE)
+        assert barrier, after
+        before_barrier = after[:barrier.start()]
+        counts = [int(n) for n in re.findall(r"\bvmcnt\((\d+)\)", before_barrier)]
         assert counts and all(n == pending_transactions for n in counts), after
         checked += 1
     assert checked, f"No MLS wait retained {pending_dwords} ordinary load dwords"
