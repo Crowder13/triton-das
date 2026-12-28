@@ -971,3 +971,92 @@ def test_gluon_register_hints_do_not_enable_wdra(tmp_path):
     wasp.configure_partitions(mod, metadata, opts)
     assert not metadata["wasp_wdra"]
     assert "wasp_partition_regs" not in metadata
+
+
+def test_wasp_wdra_partition_abarrier_supports_update_llir_regs(tmp_path):
+    """WDRA partition 0 must keep a unique dispatch target with set_vgpr_size."""
+    path = tmp_path / "wdra_ab.mlir"
+    path.write_text("""module attributes {
+      "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32,
+      "ttg.total-num-warps" = 8 : i32,
+      "ttg.threads-per-warp" = 64 : i32,
+      hcu.wasp_partition_regs = array<i32: 64, 192>,
+      ttg.target = "hip:gfx946"
+    } {
+      llvm.func @test() {
+        ttg.warp_specialize() attributes {warpGroupStartIds = array<i32: 0, 4>}
+        default { ttg.warp_yield }
+        partition0() num_warps(4) {
+          rocdl.s.barrier {hcu.partition_barrier}
+          ttg.warp_return
+        }
+        partition1() num_warps(4) {
+          rocdl.s.barrier {hcu.partition_barrier}
+          ttg.warp_return
+        }
+        : () -> ()
+        llvm.return
+      }
+    }""")
+    from triton._C.libtriton import llvm as llvm_mod_api
+
+    mod = parse_module(path)
+    pm = ir.pass_manager(mod.context)
+    hcu.passes.ttgpuir.add_warp_specialize_to_llvm(pm, "gfx946", True, True)
+    pm.run(mod, "test_wdra_ab")
+    llvm_ctx = llvm_mod_api.context()
+    llir = str(llvm_mod_api.to_module(mod, llvm_ctx))
+    updated = wasp.update_llir_regs(llir, (64, 192), (80, 176))
+    assert "call void @llvm.hcu.wdra.init(i16 80, i16 176, i16 0, i16 0)" in updated
+    assert "call void @llvm.hcu.s.set.vgpr.size(i16 80)" in updated
+    assert "call void @llvm.hcu.s.set.vgpr.size(i16 176)" in updated
+
+
+@pytest.mark.parametrize("disable_ebarrier", [True, False])
+def test_wasp_membar_barriers_lower_while_user_barriers_stay_cta(tmp_path, disable_ebarrier):
+    """Compiler ttg.local_barrier lowers to abarrier/ebarrier; user barriers stay CTA."""
+    path = tmp_path / "barrier_origin.mlir"
+    path.write_text("""module attributes {
+      "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32,
+      "ttg.total-num-warps" = 8 : i32,
+      "ttg.threads-per-warp" = 64 : i32,
+      ttg.target = "hip:gfx946"
+    } {
+      tt.func public @test() {
+        ttg.warp_specialize() attributes {warpGroupStartIds = array<i32: 0, 4>}
+        default { ttg.warp_yield }
+        partition0() num_warps(4) {
+          ttg.local_barrier
+          gpu.barrier
+          rocdl.s.barrier
+          ttg.warp_return
+        }
+        partition1() num_warps(4) {
+          gpu.barrier
+          rocdl.s.barrier
+          ttg.warp_return
+        }
+        : () -> ()
+        tt.return
+      }
+    }""")
+    mod = parse_module(path)
+    pm = ir.pass_manager(mod.context)
+    hcu.passes.ttgpuir.add_to_llvmir(pm, "gfx946", False)
+    hcu.passes.ttgpuir.add_warp_specialize_to_llvm(pm, "gfx946", False, disable_ebarrier)
+    pm.run(mod, "test_barrier_origin")
+    out = str(mod)
+    if disable_ebarrier:
+        # Only partition0 had a compiler ttg.local_barrier -> exactly 1 compiler AB.
+        assert out.count("rocdl.hcu.s.abarrier.init") == 1
+        assert out.count("rocdl.hcu.s.abarrier.arrive") == 1
+        assert out.count("rocdl.hcu.s.abarrier.try.wait") == 1
+        assert out.count("rocdl.hcu.s.abarrier.inv") == 1
+    else:
+        # Only partition0's compiler ttg.local_barrier becomes a 4-wave ebarrier.
+        assert out.count("rocdl.hcu.s.ebarrier.sync") >= 1
+        import re
+        assert len(re.findall(r"rocdl\.hcu\.s\.ebarrier\.sync\s+%\w+,\s*4\b", out)) == 1
+        assert out.count("rocdl.s.barrier") == 2
+    # Both user gpu.barrier ops stay as rocdl.barrier in both modes.
+    assert out.count("rocdl.barrier") == 2

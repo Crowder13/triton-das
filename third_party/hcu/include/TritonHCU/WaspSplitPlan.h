@@ -36,6 +36,13 @@ inline constexpr StringLiteral kSchedBarrierBetweenABLoadsAttrName =
 // MMA consumers actually meet (per-partition barriers would not).
 inline constexpr StringLiteral kConsumerPingpongBarrierAttrName =
     "hcu.consumer_pingpong";
+// Unit attr on `rocdl.barrier` / `rocdl.s.barrier` inserted by compiler
+// analysis or lowering (membar, ScaleMembar, async wait, ConvertLayout/Reduce,
+// etc.) inside a WASP partition. ConvertWarpSpecializeToLLVM only lowers tagged
+// compiler barriers (and `hcu.consumer_pingpong`) to partition-local abarriers
+// or ebarriers, leaving user-authored barriers untouched in both modes.
+inline constexpr StringLiteral kPartitionBarrierAttrName =
+    "hcu.partition_barrier";
 
 struct WaspSplitPlan {
   // C dimension to partition: 0=M, 1=N.
